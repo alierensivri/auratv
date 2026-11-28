@@ -1,0 +1,797 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../models/media_models.dart';
+import '../../state/app_controller.dart';
+import '../theme/aura_theme.dart';
+
+class SyncAndProfilesView extends StatefulWidget {
+  final AppController controller;
+
+  const SyncAndProfilesView({super.key, required this.controller});
+
+  @override
+  State<SyncAndProfilesView> createState() => _SyncAndProfilesViewState();
+}
+
+class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
+  final _lanHostCtrl = TextEditingController();
+  final _lanPinCtrl = TextEditingController();
+
+  late final TextEditingController _cloudUrlCtrl;
+  late final TextEditingController _cloudKeyCtrl;
+  late final TextEditingController _cloudTokenCtrl;
+  bool _includeIptvInCloud = false;
+  bool _includeIptvInLan = true;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final cfg = widget.controller.cloudSyncConfig;
+    _cloudUrlCtrl = TextEditingController(text: cfg?.endpointUrl ?? '');
+    _cloudKeyCtrl = TextEditingController(text: cfg?.syncGroupKey ?? '');
+    _cloudTokenCtrl = TextEditingController(text: cfg?.authToken ?? '');
+    _includeIptvInCloud = cfg?.includeIptvCredentials ?? false;
+  }
+
+  @override
+  void dispose() {
+    _lanHostCtrl.dispose();
+    _lanPinCtrl.dispose();
+    _cloudUrlCtrl.dispose();
+    _cloudKeyCtrl.dispose();
+    _cloudTokenCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _promptSwitchProfile(UserProfile profile) async {
+    String? pin;
+    if (profile.hasPin) {
+      final pinCtrl = TextEditingController();
+      pin = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: AuraColors.bgSurface,
+          title: Text('${profile.name} PIN Kilidi'),
+          content: TextField(
+            controller: pinCtrl,
+            obscureText: true,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: 'PIN Kodunu Girin'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('İptal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(pinCtrl.text),
+              child: const Text('Giriş'),
+            ),
+          ],
+        ),
+      );
+      if (pin == null) return;
+    }
+    final ok = widget.controller.syncService
+        .switchProfile(profile.id, enteredPin: pin);
+    if (!mounted) return;
+    if (ok) {
+      widget.controller.notifyProfileChanged();
+      setState(() {});
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('PIN kodu hatalı!')),
+      );
+    }
+  }
+
+  Future<void> _showAddProfileDialog() async {
+    final nameCtrl = TextEditingController();
+    final pinCtrl = TextEditingController();
+    bool restrictAdult = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: AuraColors.bgSurface,
+          title: const Text('Yeni Profil Oluştur'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(labelText: 'Profil Adı'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: pinCtrl,
+                obscureText: true,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'İsteğe Bağlı PIN Kilidi',
+                ),
+              ),
+              const SizedBox(height: 10),
+              SwitchListTile(
+                value: restrictAdult,
+                onChanged: (v) => setDlg(() => restrictAdult = v),
+                title: const Text('+18 / Yetişkin Kategorileri Gizle'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('İptal'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                if (nameCtrl.text.trim().isEmpty) return;
+                await widget.controller.syncService.addProfile(
+                  name: nameCtrl.text,
+                  avatarColorHex: '#00D2D3',
+                  pin: pinCtrl.text,
+                  restrictAdult: restrictAdult,
+                );
+                if (ctx.mounted) Navigator.of(ctx).pop();
+                setState(() {});
+              },
+              child: const Text('Oluştur'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sync = widget.controller.syncService;
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        const Text(
+          'Profiller ve Çoklu Cihaz Eşitleme',
+          style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'PC, Android Telefon ve Google TV kutusu arasında kaldığınız yeri, favorilerinizi ve dilerseniz IPTV hesabınızı üçüncü parti sunuculara vermeden eşitleyin.',
+          style: TextStyle(color: AuraColors.textSecondary),
+        ),
+        const SizedBox(height: 22),
+
+        // 1. Profiller
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Text(
+                      'Profiller',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    ),
+                    const Spacer(),
+                    FilledButton.tonalIcon(
+                      onPressed: _showAddProfileDialog,
+                      icon: const Icon(Icons.person_add_alt_1_rounded),
+                      label: const Text('Profil Ekle'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  children: sync.profiles.map((p) {
+                    final active = p.id == sync.activeProfile.id;
+                    return InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () => _promptSwitchProfile(p),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AuraColors.bgElevated,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: active
+                                ? AuraColors.accentCyan
+                                : Colors.transparent,
+                            width: 2,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            CircleAvatar(
+                              radius: 16,
+                              backgroundColor:
+                                  AuraTheme.parseHexColor(p.avatarColorHex),
+                              child: Text(
+                                p.name.characters.first.toUpperCase(),
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Text(
+                              p.name,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            if (p.hasPin) ...[
+                              const SizedBox(width: 6),
+                              const Icon(Icons.lock_rounded, size: 15),
+                            ],
+                          ],
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        // 2. Ev İçi Wi-Fi (Google TV Hızlı Eşleştirme)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.tv_rounded, color: AuraColors.accentCyan),
+                    SizedBox(width: 10),
+                    Text(
+                      'Ev İçi Wi-Fi ile Google TV / Telefon Hızlı Eşleştirme',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'TV kumandasıyla uzun IPTV adresleri yazmak yerine; bu cihazda geçici eşleştirme başlatın ve Google TV\'de görünen 6 haneli PIN kodunu girin. Yalnızca ev Wi-Fi ağınızda şifreli çalışır.',
+                  style: TextStyle(color: AuraColors.textSecondary),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _includeIptvInLan,
+                  onChanged: (v) => setState(() => _includeIptvInLan = v),
+                  title: const Text('IPTV Hesap Bilgilerini de TV\'ye Aktar'),
+                ),
+                if (sync.isLanPairingActive)
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: AuraColors.bgElevated,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Adres: ${sync.lanPairingAddress}',
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              Text(
+                                '6 Haneli PIN: ${sync.lanPairingPin}',
+                                style: const TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w800,
+                                  color: AuraColors.accentCyan,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        OutlinedButton(
+                          onPressed: () async {
+                            await sync.stopLanPairingHost();
+                            setState(() {});
+                          },
+                          child: const Text('Durdur'),
+                        ),
+                      ],
+                    ),
+                  )
+                else
+                  FilledButton.icon(
+                    onPressed: () async {
+                      await sync.startLanPairingHost(
+                        includeCredentials: _includeIptvInLan,
+                      );
+                      setState(() {});
+                    },
+                    icon: const Icon(Icons.wifi_tethering_rounded),
+                    label: const Text('Bu Cihazı Eşleştirmeye Aç (PIN Üret)'),
+                  ),
+                const Divider(height: 28),
+                const Text(
+                  'Başka Bir Cihazdan Veri Çek (Alıcı Cihaz / Google TV)',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    SizedBox(
+                      width: 240,
+                      child: TextField(
+                        controller: _lanHostCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Cihaz IP:Port (ör. 192.168.1.25:54120)',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 150,
+                      child: TextField(
+                        controller: _lanPinCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '6 Haneli PIN',
+                        ),
+                      ),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: _busy
+                          ? null
+                          : () async {
+                              setState(() => _busy = true);
+                              try {
+                                await widget.controller.pullFromLanAndReload(
+                                  hostAndPort: _lanHostCtrl.text,
+                                  pin: _lanPinCtrl.text,
+                                );
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Eşleştirme tamamlandı! Tüm veriler ve hesap aktarıldı.',
+                                      ),
+                                    ),
+                                  );
+                                }
+                              } catch (e) {
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text('Hata: $e')),
+                                  );
+                                }
+                              } finally {
+                                if (mounted) setState(() => _busy = false);
+                              }
+                            },
+                      icon: const Icon(Icons.sync_rounded),
+                      label: const Text('Eşleştir ve Çek'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        // 3. Kişisel Bulut Eşitleme
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.cloud_sync_rounded, color: AuraColors.accent),
+                    SizedBox(width: 10),
+                    Text(
+                      'Uçtan Uca Şifreli Kişisel Bulut Eşitleme (İsteğe Bağlı)',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Evin dışındayken de eşitleme yapmak isterseniz kendi ücretsiz Firebase Realtime Database adresinizi girin. Veriler cihazınızdan çıkmadan önce grup parolanızla (HMAC-SHA256) şifrelenir.',
+                  style: TextStyle(color: AuraColors.textSecondary),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _cloudUrlCtrl,
+                  decoration: const InputDecoration(
+                    labelText:
+                        'Kişisel Firebase / REST URL (ör. https://projem-default-rtdb.firebaseio.com)',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _cloudKeyCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Gizli Grup Şifreleme Parolanız',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _cloudTokenCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'İsteğe Bağlı Yetki Anahtarı (Bearer Token)',
+                  ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _includeIptvInCloud,
+                  onChanged: (v) => setState(() => _includeIptvInCloud = v),
+                  title:
+                      const Text('IPTV Hesabını da Şifreli Pakete Dahil Et'),
+                ),
+                Row(
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () async {
+                              setState(() => _busy = true);
+                              try {
+                                final cfg = CloudSyncConfig(
+                                  endpointUrl: _cloudUrlCtrl.text,
+                                  syncGroupKey: _cloudKeyCtrl.text,
+                                  authToken: _cloudTokenCtrl.text.isEmpty
+                                      ? null
+                                      : _cloudTokenCtrl.text,
+                                  includeIptvCredentials: _includeIptvInCloud,
+                                );
+                                await widget.controller.saveCloudSync(
+                                  cfg.isConfigured ? cfg : null,
+                                );
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Bulut eşitleme kaydedildi ve senkronize edildi.',
+                                      ),
+                                    ),
+                                  );
+                                }
+                              } catch (e) {
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text('Eşitleme hatası: $e')),
+                                  );
+                                }
+                              } finally {
+                                if (mounted) setState(() => _busy = false);
+                              }
+                            },
+                      icon: const Icon(Icons.save_rounded),
+                      label: const Text('Kaydet ve Şimdi Eşitle'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class SettingsAndIptvView extends StatefulWidget {
+  final AppController controller;
+
+  const SettingsAndIptvView({super.key, required this.controller});
+
+  @override
+  State<SettingsAndIptvView> createState() => _SettingsAndIptvViewState();
+}
+
+class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
+  final _nameCtrl = TextEditingController(text: 'IPTV Hesabım');
+  final _serverCtrl = TextEditingController();
+  final _userCtrl = TextEditingController();
+  final _passCtrl = TextEditingController();
+  final _m3uCtrl = TextEditingController();
+  final _tmdbCtrl = TextEditingController();
+  final _openSubCtrl = TextEditingController();
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final creds = widget.controller.credentials;
+    if (creds != null) {
+      _nameCtrl.text = creds.name;
+      _serverCtrl.text = creds.serverUrl;
+      _userCtrl.text = creds.username;
+      _passCtrl.text = creds.password;
+      _m3uCtrl.text = creds.m3uUrl ?? '';
+    }
+    _loadApiKeys();
+  }
+
+  Future<void> _loadApiKeys() async {
+    final tmdb = await widget.controller.vault.loadTmdbApiKey();
+    final osub = await widget.controller.vault.loadOpenSubtitlesApiKey();
+    if (!mounted) return;
+    setState(() {
+      _tmdbCtrl.text = tmdb ?? '';
+      _openSubCtrl.text = osub ?? '';
+    });
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _serverCtrl.dispose();
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    _m3uCtrl.dispose();
+    _tmdbCtrl.dispose();
+    _openSubCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final status = widget.controller.accountStatus;
+
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        const Text(
+          'Xtream Codes / M3U ve Güvenlik Ayarları',
+          style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 16),
+
+        // Güvenlik Şeffaflık Özeti
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: AuraColors.success.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: AuraColors.success.withValues(alpha: 0.4),
+            ),
+          ),
+          child: const Row(
+            children: [
+              Icon(Icons.verified_user_rounded,
+                  color: AuraColors.success, size: 30),
+              SizedBox(width: 14),
+              Expanded(
+                child: Text(
+                  ' %100 Güvenli Mimari: Arka plan başlangıç kaydı (CurrentVersion\\Run) YOK • Gizli WebView YOK • Exit-Node / Proxy Tüneli YOK • Kapattığınız anda tamamen kapanır ve şifreleriniz cihazınızda donanım destekli (DPAPI/Keystore) şifreli tutulur.',
+                  style: TextStyle(fontSize: 13.5, height: 1.4),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+
+        // Xtream Codes Hesap Kartı
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Text(
+                      'Xtream Codes veya M3U Bağlantısı',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    ),
+                    const Spacer(),
+                    if (status != null)
+                      Chip(
+                        backgroundColor: status.isActive
+                            ? AuraColors.success.withValues(alpha: 0.2)
+                            : AuraColors.danger.withValues(alpha: 0.2),
+                        label: Text(
+                          'Durum: ${status.status} (${status.activeConnections}/${status.maxConnections} aktif)',
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: _nameCtrl,
+                  decoration: const InputDecoration(labelText: 'Hesap Başlığı'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _serverCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Xtream Sunucu Adresi (ör. http://ornekpanel.com:8080)',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _userCtrl,
+                        decoration:
+                            const InputDecoration(labelText: 'Kullanıcı Adı'),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextField(
+                        controller: _passCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(labelText: 'Şifre'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _m3uCtrl,
+                  decoration: const InputDecoration(
+                    labelText:
+                        'Veya Doğrudan M3U / M3U8 Linki (Xtream yerine kullanmak isterseniz)',
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 12,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _saving
+                          ? null
+                          : () async {
+                              final creds = XtreamCredentials(
+                                name: _nameCtrl.text,
+                                serverUrl: _serverCtrl.text,
+                                username: _userCtrl.text,
+                                password: _passCtrl.text,
+                                m3uUrl: _m3uCtrl.text.trim().isEmpty
+                                    ? null
+                                    : _m3uCtrl.text.trim(),
+                              );
+                              if (!creds.isValid) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Lütfen Xtream bilgilerini veya geçerli bir M3U adresini girin.',
+                                    ),
+                                  ),
+                                );
+                                return;
+                              }
+                              setState(() => _saving = true);
+                              try {
+                                await widget.controller
+                                    .saveAndConnectXtream(creds);
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'IPTV bağlantısı doğrulandı ve katalog yüklendi!',
+                                      ),
+                                    ),
+                                  );
+                                }
+                              } catch (e) {
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text('$e')),
+                                  );
+                                }
+                              } finally {
+                                if (mounted) setState(() => _saving = false);
+                              }
+                            },
+                      icon: _saving
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.link_rounded),
+                      label: Text(_saving ? 'Bağlanıyor...' : 'Doğrula ve Bağlan'),
+                    ),
+                    if (widget.controller.hasIptvAccount)
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          await widget.controller.disconnectXtream();
+                          setState(() {});
+                        },
+                        icon: const Icon(Icons.delete_outline_rounded),
+                        label: const Text('Hesabı Kaldır'),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        // İsteğe Bağlı TMDB & OpenSubtitles Anahtarları
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Zengin Afiş (TMDB) ve Çevrimiçi Altyazı (OpenSubtitles) Anahtarları',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'İsteğe bağlıdır. Kendi ücretsiz API anahtarlarınızı girdiğinizde Türkçe özetler, yüksek çözünürlüklü afişler ve oynatıcı içi altyazı indirme etkinleşir.',
+                  style: TextStyle(color: AuraColors.textSecondary),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _tmdbCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'TMDB API Key (v3)',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _openSubCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'OpenSubtitles.com REST API Key',
+                  ),
+                ),
+                const SizedBox(height: 14),
+                FilledButton.tonalIcon(
+                  onPressed: () async {
+                    await widget.controller.vault.saveTmdbApiKey(_tmdbCtrl.text);
+                    await widget.controller.vault
+                        .saveOpenSubtitlesApiKey(_openSubCtrl.text);
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('API anahtarları şifreli kasaya kaydedildi.'),
+                        ),
+                      );
+                    }
+                  },
+                  icon: const Icon(Icons.key_rounded),
+                  label: const Text('Anahtarları Kaydet'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}

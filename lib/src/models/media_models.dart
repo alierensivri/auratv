@@ -1,0 +1,541 @@
+import 'dart:convert';
+
+enum MediaKind { live, movie, series, publicDomain }
+
+class XtreamCredentials {
+  final String name;
+  final String serverUrl;
+  final String username;
+  final String password;
+  final String? m3uUrl;
+
+  const XtreamCredentials({
+    required this.name,
+    required this.serverUrl,
+    required this.username,
+    required this.password,
+    this.m3uUrl,
+  });
+
+  String get normalizedServerUrl {
+    var s = serverUrl.trim();
+    while (s.endsWith('/')) {
+      s = s.substring(0, s.length - 1);
+    }
+    if (s.isNotEmpty && !s.startsWith('http://') && !s.startsWith('https://')) {
+      s = 'http://$s';
+    }
+    return s;
+  }
+
+  bool get isM3uOnly =>
+      (m3uUrl != null && m3uUrl!.trim().isNotEmpty) &&
+      (username.trim().isEmpty || serverUrl.trim().isEmpty);
+
+  bool get isValid =>
+      isM3uOnly ||
+      (normalizedServerUrl.isNotEmpty &&
+          username.trim().isNotEmpty &&
+          password.trim().isNotEmpty);
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'serverUrl': normalizedServerUrl,
+        'username': username.trim(),
+        'password': password,
+        if (m3uUrl != null) 'm3uUrl': m3uUrl!.trim(),
+      };
+
+  factory XtreamCredentials.fromJson(Map<String, dynamic> json) {
+    return XtreamCredentials(
+      name: _asString(json['name'], fallback: 'IPTV Hesabım'),
+      serverUrl: _asString(json['serverUrl']),
+      username: _asString(json['username']),
+      password: _asString(json['password']),
+      m3uUrl: _asNullableString(json['m3uUrl']),
+    );
+  }
+}
+
+class XtreamAccountStatus {
+  final String status;
+  final DateTime? expDate;
+  final int activeConnections;
+  final int maxConnections;
+  final String? serverTimezone;
+
+  const XtreamAccountStatus({
+    required this.status,
+    this.expDate,
+    required this.activeConnections,
+    required this.maxConnections,
+    this.serverTimezone,
+  });
+
+  bool get isActive => status.toLowerCase() == 'active';
+}
+
+class MediaCategory {
+  final String id;
+  final String name;
+  final MediaKind kind;
+
+  const MediaCategory({
+    required this.id,
+    required this.name,
+    required this.kind,
+  });
+
+  bool get isAdultHeuristic {
+    final lower = name.toLowerCase();
+    return lower.contains('adult') ||
+        lower.contains('+18') ||
+        lower.contains('18+') ||
+        lower.contains('xxx');
+  }
+}
+
+class MediaItem {
+  final String id;
+  final String title;
+  final MediaKind kind;
+  final String categoryId;
+  final String categoryName;
+  final String? posterUrl;
+  final String? backdropUrl;
+  final String? overview;
+  final double? rating;
+  final String? year;
+  final String? containerExtension;
+  final String? directStreamUrl;
+  final String? directDownloadUrl;
+  final String? epgChannelId;
+  final int? tmdbId;
+
+  const MediaItem({
+    required this.id,
+    required this.title,
+    required this.kind,
+    required this.categoryId,
+    this.categoryName = '',
+    this.posterUrl,
+    this.backdropUrl,
+    this.overview,
+    this.rating,
+    this.year,
+    this.containerExtension,
+    this.directStreamUrl,
+    this.directDownloadUrl,
+    this.epgChannelId,
+    this.tmdbId,
+  });
+
+  MediaItem copyWith({
+    String? posterUrl,
+    String? backdropUrl,
+    String? overview,
+    double? rating,
+    String? year,
+    String? containerExtension,
+    String? directStreamUrl,
+    String? directDownloadUrl,
+    int? tmdbId,
+  }) {
+    return MediaItem(
+      id: id,
+      title: title,
+      kind: kind,
+      categoryId: categoryId,
+      categoryName: categoryName,
+      posterUrl: posterUrl ?? this.posterUrl,
+      backdropUrl: backdropUrl ?? this.backdropUrl,
+      overview: overview ?? this.overview,
+      rating: rating ?? this.rating,
+      year: year ?? this.year,
+      containerExtension: containerExtension ?? this.containerExtension,
+      directStreamUrl: directStreamUrl ?? this.directStreamUrl,
+      directDownloadUrl: directDownloadUrl ?? this.directDownloadUrl,
+      epgChannelId: epgChannelId,
+      tmdbId: tmdbId ?? this.tmdbId,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'kind': kind.name,
+        'categoryId': categoryId,
+        'categoryName': categoryName,
+        'posterUrl': posterUrl,
+        'backdropUrl': backdropUrl,
+        'overview': overview,
+        'rating': rating,
+        'year': year,
+        'containerExtension': containerExtension,
+        'directStreamUrl': directStreamUrl,
+        'directDownloadUrl': directDownloadUrl,
+        'epgChannelId': epgChannelId,
+        'tmdbId': tmdbId,
+      };
+
+  factory MediaItem.fromJson(Map<String, dynamic> json) {
+    final kindStr = _asString(json['kind'], fallback: 'movie');
+    final kind = MediaKind.values.firstWhere(
+      (k) => k.name == kindStr,
+      orElse: () => MediaKind.movie,
+    );
+    return MediaItem(
+      id: _asString(json['id']),
+      title: _asString(json['title']),
+      kind: kind,
+      categoryId: _asString(json['categoryId']),
+      categoryName: _asString(json['categoryName']),
+      posterUrl: _asNullableString(json['posterUrl']),
+      backdropUrl: _asNullableString(json['backdropUrl']),
+      overview: _asNullableString(json['overview']),
+      rating: _asDouble(json['rating']),
+      year: _asNullableString(json['year']),
+      containerExtension: _asNullableString(json['containerExtension']),
+      directStreamUrl: _asNullableString(json['directStreamUrl']),
+      directDownloadUrl: _asNullableString(json['directDownloadUrl']),
+      epgChannelId: _asNullableString(json['epgChannelId']),
+      tmdbId: _asInt(json['tmdbId']),
+    );
+  }
+}
+
+class EpisodeItem {
+  final String id;
+  final int seasonNumber;
+  final int episodeNumber;
+  final String title;
+  final String? overview;
+  final String? stillUrl;
+  final String containerExtension;
+  final int? durationSeconds;
+  final String? directUrl;
+
+  const EpisodeItem({
+    required this.id,
+    required this.seasonNumber,
+    required this.episodeNumber,
+    required this.title,
+    this.overview,
+    this.stillUrl,
+    this.containerExtension = 'mp4',
+    this.durationSeconds,
+    this.directUrl,
+  });
+}
+
+class SeriesDetails {
+  final MediaItem series;
+  final String? cast;
+  final String? director;
+  final String? genre;
+  final Map<int, List<EpisodeItem>> seasons;
+
+  const SeriesDetails({
+    required this.series,
+    this.cast,
+    this.director,
+    this.genre,
+    required this.seasons,
+  });
+}
+
+class EpgEntry {
+  final String title;
+  final String description;
+  final DateTime? start;
+  final DateTime? end;
+
+  const EpgEntry({
+    required this.title,
+    this.description = '',
+    this.start,
+    this.end,
+  });
+}
+
+class WatchProgress {
+  final String contentKey;
+  final MediaItem item;
+  final int positionSeconds;
+  final int durationSeconds;
+  final int? seasonNumber;
+  final int? episodeNumber;
+  final String? episodeId;
+  final String? episodeTitle;
+  final DateTime updatedAt;
+
+  const WatchProgress({
+    required this.contentKey,
+    required this.item,
+    required this.positionSeconds,
+    required this.durationSeconds,
+    this.seasonNumber,
+    this.episodeNumber,
+    this.episodeId,
+    this.episodeTitle,
+    required this.updatedAt,
+  });
+
+  double get ratio {
+    if (durationSeconds <= 0) return 0.0;
+    final r = positionSeconds / durationSeconds;
+    return r.clamp(0.0, 1.0);
+  }
+
+  bool get isFinished => durationSeconds > 60 && ratio >= 0.94;
+
+  Map<String, dynamic> toJson() => {
+        'contentKey': contentKey,
+        'item': item.toJson(),
+        'positionSeconds': positionSeconds,
+        'durationSeconds': durationSeconds,
+        'seasonNumber': seasonNumber,
+        'episodeNumber': episodeNumber,
+        'episodeId': episodeId,
+        'episodeTitle': episodeTitle,
+        'updatedAt': updatedAt.toUtc().toIso8601String(),
+      };
+
+  factory WatchProgress.fromJson(Map<String, dynamic> json) {
+    return WatchProgress(
+      contentKey: _asString(json['contentKey']),
+      item: MediaItem.fromJson(
+        Map<String, dynamic>.from(json['item'] as Map? ?? const {}),
+      ),
+      positionSeconds: _asInt(json['positionSeconds']) ?? 0,
+      durationSeconds: _asInt(json['durationSeconds']) ?? 0,
+      seasonNumber: _asInt(json['seasonNumber']),
+      episodeNumber: _asInt(json['episodeNumber']),
+      episodeId: _asNullableString(json['episodeId']),
+      episodeTitle: _asNullableString(json['episodeTitle']),
+      updatedAt: DateTime.tryParse(_asString(json['updatedAt']))?.toUtc() ??
+          DateTime.now().toUtc(),
+    );
+  }
+}
+
+enum DownloadStatus { queued, downloading, paused, completed, failed }
+
+class DownloadTaskItem {
+  final String id;
+  final String title;
+  final String? subtitle;
+  final String? posterUrl;
+  final String sourceUrl;
+  final String localFilePath;
+  final DownloadStatus status;
+  final int receivedBytes;
+  final int totalBytes;
+  final String? errorMessage;
+  final DateTime createdAt;
+
+  const DownloadTaskItem({
+    required this.id,
+    required this.title,
+    this.subtitle,
+    this.posterUrl,
+    required this.sourceUrl,
+    required this.localFilePath,
+    required this.status,
+    this.receivedBytes = 0,
+    this.totalBytes = 0,
+    this.errorMessage,
+    required this.createdAt,
+  });
+
+  double get progress {
+    if (status == DownloadStatus.completed) return 1.0;
+    if (totalBytes <= 0) return 0.0;
+    return (receivedBytes / totalBytes).clamp(0.0, 1.0);
+  }
+
+  DownloadTaskItem copyWith({
+    DownloadStatus? status,
+    int? receivedBytes,
+    int? totalBytes,
+    String? errorMessage,
+  }) {
+    return DownloadTaskItem(
+      id: id,
+      title: title,
+      subtitle: subtitle,
+      posterUrl: posterUrl,
+      sourceUrl: sourceUrl,
+      localFilePath: localFilePath,
+      status: status ?? this.status,
+      receivedBytes: receivedBytes ?? this.receivedBytes,
+      totalBytes: totalBytes ?? this.totalBytes,
+      errorMessage: errorMessage,
+      createdAt: createdAt,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'subtitle': subtitle,
+        'posterUrl': posterUrl,
+        'sourceUrl': sourceUrl,
+        'localFilePath': localFilePath,
+        'status': status.name,
+        'receivedBytes': receivedBytes,
+        'totalBytes': totalBytes,
+        'errorMessage': errorMessage,
+        'createdAt': createdAt.toUtc().toIso8601String(),
+      };
+
+  factory DownloadTaskItem.fromJson(Map<String, dynamic> json) {
+    final stName = _asString(json['status'], fallback: 'queued');
+    final st = DownloadStatus.values.firstWhere(
+      (s) => s.name == stName,
+      orElse: () => DownloadStatus.failed,
+    );
+    return DownloadTaskItem(
+      id: _asString(json['id']),
+      title: _asString(json['title']),
+      subtitle: _asNullableString(json['subtitle']),
+      posterUrl: _asNullableString(json['posterUrl']),
+      sourceUrl: _asString(json['sourceUrl']),
+      localFilePath: _asString(json['localFilePath']),
+      status: st == DownloadStatus.downloading ? DownloadStatus.paused : st,
+      receivedBytes: _asInt(json['receivedBytes']) ?? 0,
+      totalBytes: _asInt(json['totalBytes']) ?? 0,
+      errorMessage: _asNullableString(json['errorMessage']),
+      createdAt: DateTime.tryParse(_asString(json['createdAt']))?.toUtc() ??
+          DateTime.now().toUtc(),
+    );
+  }
+}
+
+class UserProfile {
+  final String id;
+  final String name;
+  final String avatarColorHex;
+  final String? pinSalt;
+  final String? pinSha256;
+  final bool restrictAdultCategories;
+
+  const UserProfile({
+    required this.id,
+    required this.name,
+    this.avatarColorHex = '#6C5CE7',
+    this.pinSalt,
+    this.pinSha256,
+    this.restrictAdultCategories = false,
+  });
+
+  bool get hasPin => pinSha256 != null && pinSha256!.isNotEmpty;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'avatarColorHex': avatarColorHex,
+        'pinSalt': pinSalt,
+        'pinSha256': pinSha256,
+        'restrictAdultCategories': restrictAdultCategories,
+      };
+
+  factory UserProfile.fromJson(Map<String, dynamic> json) {
+    return UserProfile(
+      id: _asString(json['id'], fallback: 'main'),
+      name: _asString(json['name'], fallback: 'Ana Profil'),
+      avatarColorHex: _asString(json['avatarColorHex'], fallback: '#6C5CE7'),
+      pinSalt: _asNullableString(json['pinSalt']),
+      pinSha256: _asNullableString(json['pinSha256']),
+      restrictAdultCategories: json['restrictAdultCategories'] == true,
+    );
+  }
+}
+
+class CloudSyncConfig {
+  final String endpointUrl;
+  final String syncGroupKey;
+  final String? authToken;
+  final bool includeIptvCredentials;
+
+  const CloudSyncConfig({
+    required this.endpointUrl,
+    required this.syncGroupKey,
+    this.authToken,
+    this.includeIptvCredentials = false,
+  });
+
+  bool get isConfigured =>
+      endpointUrl.trim().isNotEmpty && syncGroupKey.trim().isNotEmpty;
+
+  Map<String, dynamic> toJson() => {
+        'endpointUrl': endpointUrl.trim(),
+        'syncGroupKey': syncGroupKey.trim(),
+        'authToken': authToken?.trim(),
+        'includeIptvCredentials': includeIptvCredentials,
+      };
+
+  factory CloudSyncConfig.fromJson(Map<String, dynamic> json) {
+    return CloudSyncConfig(
+      endpointUrl: _asString(json['endpointUrl']),
+      syncGroupKey: _asString(json['syncGroupKey']),
+      authToken: _asNullableString(json['authToken']),
+      includeIptvCredentials: json['includeIptvCredentials'] == true,
+    );
+  }
+}
+
+class SubtitleSearchResult {
+  final String id;
+  final String fileId;
+  final String language;
+  final String releaseName;
+  final int downloadCount;
+
+  const SubtitleSearchResult({
+    required this.id,
+    required this.fileId,
+    required this.language,
+    required this.releaseName,
+    this.downloadCount = 0,
+  });
+}
+
+String _asString(Object? v, {String fallback = ''}) {
+  if (v == null) return fallback;
+  final s = v.toString().trim();
+  return s.isEmpty ? fallback : s;
+}
+
+String? _asNullableString(Object? v) {
+  if (v == null) return null;
+  final s = v.toString().trim();
+  if (s.isEmpty || s.toLowerCase() == 'null') return null;
+  return s;
+}
+
+int? _asInt(Object? v) {
+  if (v == null) return null;
+  if (v is int) return v;
+  if (v is num) return v.toInt();
+  return int.tryParse(v.toString().trim());
+}
+
+double? _asDouble(Object? v) {
+  if (v == null) return null;
+  if (v is double) return v;
+  if (v is num) return v.toDouble();
+  return double.tryParse(v.toString().trim().replaceAll(',', '.'));
+}
+
+String decodeMaybeBase64(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return '';
+  try {
+    final normalized = base64.normalize(trimmed);
+    final bytes = base64Decode(normalized);
+    return utf8.decode(bytes, allowMalformed: true);
+  } catch (_) {
+    return trimmed;
+  }
+}
