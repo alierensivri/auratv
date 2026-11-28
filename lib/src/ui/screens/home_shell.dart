@@ -454,11 +454,11 @@ class _HomeShellState extends State<HomeShell> {
                     label: const Text('Klasörlere Dön'),
                   ),
                 Text(
-                  insideFolder
-                      ? (showingAllInLang
+                  activeFolder != null
+                      ? '${activeFolder.cleanFolderName} (${countByCat[activeFolder.id] ?? 0})'
+                      : (showingAllInLang
                           ? 'Tüm Kanallar (${langStreams.length})'
-                          : '${activeFolder.cleanFolderName} (${countByCat[activeFolder.id] ?? 0})')
-                      : 'Canlı TV Klasörleri (${folders.length})',
+                          : 'Canlı TV Klasörleri (${folders.length})'),
                   style: const TextStyle(
                     fontSize: 24,
                     fontWeight: FontWeight.w800,
@@ -576,11 +576,11 @@ class _HomeShellState extends State<HomeShell> {
                     )
                   : Builder(
                       builder: (context) {
-                        final baseList = showingAllInLang || !insideFolder
+                        final baseList = activeFolder != null
                             ? langStreams
-                            : langStreams
                                 .where((i) => i.categoryId == activeFolder.id)
-                                .toList();
+                                .toList()
+                            : langStreams;
                         final visibleStreams = q.isEmpty
                             ? baseList
                             : baseList
