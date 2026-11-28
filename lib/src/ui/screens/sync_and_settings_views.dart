@@ -670,15 +670,17 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
                       onPressed: _saving
                           ? null
                           : () async {
-                              final creds = XtreamCredentials(
+                              final creds = XtreamCredentials.smartParse(
                                 name: _nameCtrl.text,
                                 serverUrl: _serverCtrl.text,
                                 username: _userCtrl.text,
                                 password: _passCtrl.text,
-                                m3uUrl: _m3uCtrl.text.trim().isEmpty
-                                    ? null
-                                    : _m3uCtrl.text.trim(),
+                                m3uUrl: _m3uCtrl.text,
                               );
+                              _serverCtrl.text = creds.serverUrl;
+                              _userCtrl.text = creds.username;
+                              _passCtrl.text = creds.password;
+                              _m3uCtrl.text = creds.m3uUrl ?? '';
                               if (!creds.isValid) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(

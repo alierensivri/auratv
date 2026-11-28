@@ -32,6 +32,19 @@ void main() {
     );
     expect(creds.isValid, isTrue);
     expect(creds.normalizedServerUrl, 'http://ornekpanel.com:8080');
+
+    final fromGetPhp = XtreamCredentials.smartParse(
+      name: 'Otomatik',
+      serverUrl: '',
+      username: '',
+      password: '',
+      m3uUrl:
+          'https://ornek.xyz:8080/get.php?username=deneme&password=sifre123&type=m3u_plus&output=mpegts',
+    );
+    expect(fromGetPhp.isM3uOnly, isFalse);
+    expect(fromGetPhp.normalizedServerUrl, 'http://ornek.xyz:8080');
+    expect(fromGetPhp.username, 'deneme');
+    expect(fromGetPhp.password, 'sifre123');
   });
 
   test('M3U ayrıştırıcı canlı kanalları ve VOD filmleri doğru ayırır', () {
@@ -140,5 +153,11 @@ http://panel.example.com:8080/movie/u/p/555.mp4
       findsOneWidget,
     );
     expect(find.textContaining('Big Buck Bunny'), findsWidgets);
+    // Sol barda tüm sekme isimleri seçili olmasa bile sürekli görünür olmalı
+    expect(find.text('Keşfet'), findsOneWidget);
+    expect(find.text('Canlı TV'), findsOneWidget);
+    expect(find.text('Filmler'), findsOneWidget);
+    expect(find.text('Diziler'), findsOneWidget);
+    expect(find.text('İndirilenler'), findsOneWidget);
   });
 }

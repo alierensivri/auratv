@@ -125,7 +125,8 @@ class XtreamAndCatalogClient {
         categoryName: categoryNames[catId] ?? '',
         posterUrl: _cleanUrl(m['stream_icon']),
         epgChannelId: m['epg_channel_id']?.toString(),
-        directStreamUrl: '$base/live/$u/$p/$streamId.m3u8',
+        // Çoğu Xtream/XUI paneli allowed_output_formats: ['ts'] kullandığı için doğrudan MPEG-TS ile başlar
+        directStreamUrl: '$base/live/$u/$p/$streamId.ts',
       );
     }).where((i) => i.id.isNotEmpty).toList();
   }
@@ -134,7 +135,7 @@ class XtreamAndCatalogClient {
     final base = creds.normalizedServerUrl;
     final u = Uri.encodeComponent(creds.username.trim());
     final p = Uri.encodeComponent(creds.password);
-    return '$base/live/$u/$p/$streamId.ts';
+    return '$base/live/$u/$p/$streamId.m3u8';
   }
 
   Future<List<MediaItem>> fetchVodMovies(

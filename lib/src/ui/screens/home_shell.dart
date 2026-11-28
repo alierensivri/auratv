@@ -21,6 +21,7 @@ class _HomeShellState extends State<HomeShell> {
   String? _selectedLiveCat;
   String? _selectedMovieCat;
   String? _selectedSeriesCat;
+  String _catalogFilter = '';
   final _searchCtrl = TextEditingController();
   String _searchQuery = '';
 
@@ -98,101 +99,7 @@ class _HomeShellState extends State<HomeShell> {
           return Scaffold(
             body: Row(
               children: [
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    return SingleChildScrollView(
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          minHeight: constraints.maxHeight,
-                        ),
-                        child: IntrinsicHeight(
-                          child: NavigationRail(
-                            backgroundColor: AuraColors.bgSurface,
-                            selectedIndex: _tabIndex,
-                            onDestinationSelected: (idx) =>
-                                setState(() => _tabIndex = idx),
-                            labelType: NavigationRailLabelType.selected,
-                            leading: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              child: Column(
-                                children: [
-                                  Container(
-                                    padding: const EdgeInsets.all(10),
-                                    decoration: BoxDecoration(
-                                      gradient: const LinearGradient(
-                                        colors: [
-                                          AuraColors.accent,
-                                          AuraColors.accentCyan,
-                                        ],
-                                      ),
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: const Icon(
-                                      Icons.play_lesson_rounded,
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  const Text(
-                                    'AuraTV',
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: 0.6,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            destinations: const [
-                              NavigationRailDestination(
-                                icon: Icon(Icons.home_outlined),
-                                selectedIcon: Icon(Icons.home_rounded),
-                                label: Text('Keşfet'),
-                              ),
-                              NavigationRailDestination(
-                                icon: Icon(Icons.live_tv_outlined),
-                                selectedIcon: Icon(Icons.live_tv_rounded),
-                                label: Text('Canlı TV'),
-                              ),
-                              NavigationRailDestination(
-                                icon: Icon(Icons.movie_outlined),
-                                selectedIcon: Icon(Icons.movie_rounded),
-                                label: Text('Filmler'),
-                              ),
-                              NavigationRailDestination(
-                                icon: Icon(Icons.video_library_outlined),
-                                selectedIcon: Icon(Icons.video_library_rounded),
-                                label: Text('Diziler'),
-                              ),
-                              NavigationRailDestination(
-                                icon: Icon(
-                                    Icons.download_for_offline_outlined),
-                                selectedIcon:
-                                    Icon(Icons.download_for_offline_rounded),
-                                label: Text('İndirilenler'),
-                              ),
-                              NavigationRailDestination(
-                                icon: Icon(Icons.search_rounded),
-                                selectedIcon: Icon(Icons.search_rounded),
-                                label: Text('Ara'),
-                              ),
-                              NavigationRailDestination(
-                                icon: Icon(Icons.devices_rounded),
-                                selectedIcon: Icon(Icons.devices_rounded),
-                                label: Text('Eşitle'),
-                              ),
-                              NavigationRailDestination(
-                                icon: Icon(Icons.settings_outlined),
-                                selectedIcon: Icon(Icons.settings_rounded),
-                                label: Text('IPTV / Ayar'),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                _buildAlwaysLabeledSidebar(),
                 const VerticalDivider(width: 1, color: Colors.white10),
                 Expanded(child: body),
               ],
@@ -258,6 +165,69 @@ class _HomeShellState extends State<HomeShell> {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildAlwaysLabeledSidebar() {
+    const items = <({IconData icon, IconData activeIcon, String label})>[
+      (icon: Icons.home_outlined, activeIcon: Icons.home_rounded, label: 'Keşfet'),
+      (icon: Icons.live_tv_outlined, activeIcon: Icons.live_tv_rounded, label: 'Canlı TV'),
+      (icon: Icons.movie_outlined, activeIcon: Icons.movie_rounded, label: 'Filmler'),
+      (icon: Icons.video_library_outlined, activeIcon: Icons.video_library_rounded, label: 'Diziler'),
+      (icon: Icons.download_for_offline_outlined, activeIcon: Icons.download_for_offline_rounded, label: 'İndirilenler'),
+      (icon: Icons.search_rounded, activeIcon: Icons.search_rounded, label: 'Ara'),
+      (icon: Icons.devices_rounded, activeIcon: Icons.devices_rounded, label: 'Eşitle'),
+      (icon: Icons.settings_outlined, activeIcon: Icons.settings_rounded, label: 'IPTV / Ayar'),
+    ];
+
+    return Container(
+      width: 96,
+      color: AuraColors.bgSurface,
+      child: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
+          children: [
+            Column(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [AuraColors.accent, AuraColors.accentCyan],
+                    ),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Icon(
+                    Icons.play_lesson_rounded,
+                    color: Colors.white,
+                    size: 22,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'AuraTV',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            for (var i = 0; i < items.length; i++)
+              _SideNavTile(
+                icon: _tabIndex == i ? items[i].activeIcon : items[i].icon,
+                label: items[i].label,
+                selected: _tabIndex == i,
+                onTap: () => setState(() {
+                  _tabIndex = i;
+                  _catalogFilter = '';
+                }),
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -444,18 +414,51 @@ class _HomeShellState extends State<HomeShell> {
       );
     }
 
-    final filtered = selectedCat == null
+    final catFiltered = selectedCat == null
         ? items
         : items.where((i) => i.categoryId == selectedCat).toList();
+    final q = _catalogFilter.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? catFiltered
+        : catFiltered
+            .where((i) =>
+                i.title.toLowerCase().contains(q) ||
+                i.categoryName.toLowerCase().contains(q))
+            .toList();
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 18, 24, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            '$title (${filtered.length})',
-            style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '$title (${filtered.length})',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              SizedBox(
+                width: 240,
+                height: 42,
+                child: TextField(
+                  key: ValueKey('filter_$title'),
+                  decoration: const InputDecoration(
+                    prefixIcon: Icon(Icons.filter_list_rounded, size: 18),
+                    hintText: 'Hızlı filtrele...',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                  onChanged: (v) => setState(() => _catalogFilter = v),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 12),
           if (categories.isNotEmpty)
@@ -706,6 +709,100 @@ class _HomeShellState extends State<HomeShell> {
                   ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _SideNavTile extends StatefulWidget {
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _SideNavTile({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  State<_SideNavTile> createState() => _SideNavTileState();
+}
+
+class _SideNavTileState extends State<_SideNavTile> {
+  bool _focused = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = widget.selected;
+    final highlighted = _focused || _hovered;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: FocusableActionDetector(
+        onShowFocusHighlight: (v) => setState(() => _focused = v),
+        onShowHoverHighlight: (v) => setState(() => _hovered = v),
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onTap();
+              return null;
+            },
+          ),
+        },
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+            decoration: BoxDecoration(
+              color: active
+                  ? AuraColors.accent.withValues(alpha: 0.22)
+                  : (highlighted
+                      ? Colors.white.withValues(alpha: 0.06)
+                      : Colors.transparent),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _focused
+                    ? AuraColors.accentCyan
+                    : (active
+                        ? AuraColors.accent.withValues(alpha: 0.6)
+                        : Colors.transparent),
+                width: _focused ? 2 : 1,
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  widget.icon,
+                  size: 24,
+                  color: active
+                      ? AuraColors.accentCyan
+                      : (highlighted
+                          ? Colors.white
+                          : AuraColors.textSecondary),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                    color: active ? Colors.white : AuraColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

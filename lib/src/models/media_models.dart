@@ -17,6 +17,44 @@ class XtreamCredentials {
     this.m3uUrl,
   });
 
+  /// Kullanıcı get.php?username=...&password=... içeren bir M3U linkini
+  /// sunucu veya M3U kutusuna yapıştırdığında otomatik olarak tam Xtream moduna dönüştürür.
+  factory XtreamCredentials.smartParse({
+    required String name,
+    required String serverUrl,
+    required String username,
+    required String password,
+    String? m3uUrl,
+  }) {
+    for (final candidate in [m3uUrl, serverUrl]) {
+      if (candidate == null || !candidate.contains('get.php')) continue;
+      final uri = Uri.tryParse(candidate.trim());
+      if (uri == null) continue;
+      final qUser = uri.queryParameters['username']?.trim() ?? '';
+      final qPass = uri.queryParameters['password']?.trim() ?? '';
+      if (qUser.isNotEmpty && qPass.isNotEmpty) {
+        final portPart = uri.hasPort ? ':${uri.port}' : '';
+        final scheme =
+            (uri.port == 8080 && uri.scheme == 'https') ? 'http' : uri.scheme;
+        final extractedServer = '$scheme://${uri.host}$portPart';
+        return XtreamCredentials(
+          name: name.trim().isEmpty ? 'IPTV Hesabım' : name.trim(),
+          serverUrl: extractedServer,
+          username: qUser,
+          password: qPass,
+          m3uUrl: null,
+        );
+      }
+    }
+    return XtreamCredentials(
+      name: name.trim().isEmpty ? 'IPTV Hesabım' : name.trim(),
+      serverUrl: serverUrl,
+      username: username,
+      password: password,
+      m3uUrl: (m3uUrl == null || m3uUrl.trim().isEmpty) ? null : m3uUrl.trim(),
+    );
+  }
+
   String get normalizedServerUrl {
     var s = serverUrl.trim();
     while (s.endsWith('/')) {
