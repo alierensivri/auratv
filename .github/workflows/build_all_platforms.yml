@@ -5,39 +5,76 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+# En düşük yetki ilkesi: iş akışı depoya hiçbir şey yazamaz, yalnızca kodu okur.
+permissions:
+  contents: read
+
 jobs:
   build-windows:
     name: Windows x64 Portable EXE
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: subosito/flutter-action@v2
         with:
-          channel: stable
-      - run: flutter pub get
-      - run: flutter analyze
-      - run: flutter test
-      - run: flutter build windows --release
+          flutter-version: '3.50.1'
+          channel: 'stable'
+
+      - name: Install dependencies & verify code
+        run: |
+          flutter config --no-analytics
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Build Windows x64 Release
+        run: flutter build windows --release
+
+      - name: Generate SHA-256 Checksum
+        shell: pwsh
+        run: |
+          $exeHash = (Get-FileHash "build/windows/x64/runner/Release/auratv.exe" -Algorithm SHA256).Hash
+          "auratv.exe SHA256: $exeHash" | Tee-Object -FilePath "build/windows/x64/runner/Release/SHA256.txt"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: AuraTV-Windows-x64
+          name: AuraTV-Windows-x64-Portable
           path: build/windows/x64/runner/Release/
+          retention-days: 14
 
   build-android-and-googletv:
     name: Android Phone & Google TV Universal APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: subosito/flutter-action@v2
         with:
-          channel: stable
-      - run: flutter pub get
-      - run: flutter build apk --release
+          flutter-version: '3.50.1'
+          channel: 'stable'
+
+      - name: Install dependencies & build APK
+        run: |
+          flutter config --no-analytics
+          flutter pub get
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk AuraTV-Phone-and-GoogleTV.apk
+          sha256sum AuraTV-Phone-and-GoogleTV.apk | tee SHA256-APK.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: AuraTV-Android-Phone-and-GoogleTV-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: |
+            AuraTV-Phone-and-GoogleTV.apk
+            SHA256-APK.txt
+          retention-days: 14
