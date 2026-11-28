@@ -131,6 +131,58 @@ class MediaCategory {
         lower.contains('18+') ||
         lower.contains('xxx');
   }
+
+  /// Kategori adındaki ülke/dil önekini çözümler (ör. "TR: ULUSAL HD" -> "TR").
+  String get languageCode {
+    final trimmed = name.trim();
+    final prefixMatch =
+        RegExp(r'^([A-Za-z]{2,3})\s*[:|\-]').firstMatch(trimmed);
+    if (prefixMatch != null) {
+      return prefixMatch.group(1)!.toUpperCase();
+    }
+    final upper = trimmed.toUpperCase();
+    if (upper.startsWith('TR ') ||
+        upper.contains('TURK') ||
+        upper.contains('TÜRK') ||
+        upper.contains('ULUSAL')) {
+      return 'TR';
+    }
+    return 'OTHER';
+  }
+
+  /// Dil önekini temizleyerek sade klasör adını döndürür (ör. "TR: BEIN SPOR" -> "BEIN SPOR").
+  String get cleanFolderName {
+    final cleaned =
+        name.trim().replaceFirst(RegExp(r'^[A-Za-z]{2,3}\s*[:|\-]\s*'), '');
+    return cleaned.isEmpty ? name.trim() : cleaned;
+  }
+
+  static String languageLabel(String code) {
+    return switch (code.toUpperCase()) {
+      'ALL' => 'Tüm Diller',
+      'TR' => 'Türkçe (TR)',
+      'AZ' => 'Azerbaycan (AZ)',
+      'UK' => 'İngiltere (UK)',
+      'USA' || 'US' => 'Amerika (USA)',
+      'DE' => 'Almanca (DE)',
+      'AT' => 'Avusturya (AT)',
+      'FR' => 'Fransızca (FR)',
+      'IT' => 'İtalyanca (IT)',
+      'ES' => 'İspanyolca (ES)',
+      'NL' => 'Hollandaca (NL)',
+      'PT' => 'Portekizce (PT)',
+      'RU' => 'Rusça (RU)',
+      'AR' => 'Arapça (AR)',
+      'KRD' => 'Kürtçe (KRD)',
+      'BG' => 'Bulgarca (BG)',
+      'RO' => 'Romence (RO)',
+      'PL' => 'Lehçe (PL)',
+      'GR' => 'Yunanca (GR)',
+      'EX' => 'Balkan / Ex-Yu (EX)',
+      'OTHER' => 'Genel / Diğer',
+      _ => code.toUpperCase(),
+    };
+  }
 }
 
 class MediaItem {

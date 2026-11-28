@@ -8,6 +8,8 @@ import '../services/xtream_client.dart';
 import '../storage/secure_vault.dart';
 
 class AppController extends ChangeNotifier {
+  static const _kUiPrefsFile = 'ui_prefs_v1.json';
+
   final SecureVault vault;
   final XtreamAndCatalogClient xtreamClient;
   final DownloadManager downloads;
@@ -17,6 +19,8 @@ class AppController extends ChangeNotifier {
   XtreamCredentials? _credentials;
   XtreamAccountStatus? _accountStatus;
   CloudSyncConfig? _cloudSyncConfig;
+
+  String _liveLanguageFilter = 'TR';
 
   bool _initializing = true;
   bool _loadingCatalog = false;
@@ -69,6 +73,58 @@ class AppController extends ChangeNotifier {
   List<MediaItem> get series => _filterItems(_series);
   List<MediaItem> get openArchiveItems => _openArchiveItems;
 
+  String get liveLanguageFilter => _liveLanguageFilter;
+
+  /// Sunucudaki mevcut canlı TV dil kodlarını listeler ('TR' ve 'ALL' her zaman en üsttedir).
+  List<String> get availableLiveLanguages {
+    final codes = <String>{};
+    for (final c in liveCategories) {
+      codes.add(c.languageCode);
+    }
+    final rest = codes.where((c) => c != 'TR' && c != 'ALL').toList()..sort();
+    return [
+      if (codes.contains('TR') || _liveLanguageFilter == 'TR') 'TR',
+      ...rest,
+      'ALL',
+    ];
+  }
+
+  /// Seçili kalıcı dil filtresine uyan canlı TV klasörlerini (kategorilerini) döndürür.
+  List<MediaCategory> get languageFilteredLiveCategories {
+    final allCats = liveCategories;
+    if (_liveLanguageFilter == 'ALL' || allCats.isEmpty) return allCats;
+    final exact =
+        allCats.where((c) => c.languageCode == _liveLanguageFilter).toList();
+    if (exact.isNotEmpty) return exact;
+    // M3U gibi dil öneki olmayan listelerde boş kalmaması için genel kategorileri göster
+    if (_liveLanguageFilter == 'TR') {
+      final generic = allCats.where((c) => c.languageCode == 'OTHER').toList();
+      if (generic.isNotEmpty) return generic;
+    }
+    return exact;
+  }
+
+  /// Seçili kalıcı dil filtresine uyan canlı TV kanallarını döndürür.
+  List<MediaItem> get languageFilteredLiveStreams {
+    if (_liveLanguageFilter == 'ALL') return liveStreams;
+    final allowedCatIds =
+        languageFilteredLiveCategories.map((c) => c.id).toSet();
+    if (allowedCatIds.isEmpty && liveCategories.isEmpty) {
+      return liveStreams;
+    }
+    return liveStreams.where((s) => allowedCatIds.contains(s.categoryId)).toList();
+  }
+
+  Future<void> setLiveLanguageFilter(String languageCode) async {
+    final normalized = languageCode.trim().toUpperCase();
+    if (normalized.isEmpty || _liveLanguageFilter == normalized) return;
+    _liveLanguageFilter = normalized;
+    final prefs = await vault.readJsonMap(_kUiPrefsFile);
+    prefs['liveLanguageFilter'] = _liveLanguageFilter;
+    await vault.writeJsonMap(_kUiPrefsFile, prefs);
+    notifyListeners();
+  }
+
   List<MediaCategory> _filterCategories(List<MediaCategory> source) {
     if (!syncService.activeProfile.restrictAdultCategories) return source;
     return source.where((c) => !c.isAdultHeuristic).toList();
@@ -89,6 +145,11 @@ class AppController extends ChangeNotifier {
     _initializing = true;
     notifyListeners();
     try {
+      final prefs = await vault.readJsonMap(_kUiPrefsFile);
+      final savedLang = prefs['liveLanguageFilter']?.toString().trim();
+      if (savedLang != null && savedLang.isNotEmpty) {
+        _liveLanguageFilter = savedLang.toUpperCase();
+      }
       await syncService.initialize();
       await downloads.initialize();
       _credentials = await vault.loadXtreamCredentials();

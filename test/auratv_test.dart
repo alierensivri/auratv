@@ -138,6 +138,37 @@ http://panel.example.com:8080/movie/u/p/555.mp4
     }
   });
 
+  test('Canlı TV kategori dil kodu ayrıştırma ve kalıcı dil tercihi çalışır',
+      () async {
+    const trCat = MediaCategory(
+      id: '1135',
+      name: 'TR: ULUSAL HD',
+      kind: MediaKind.live,
+    );
+    const deCat = MediaCategory(
+      id: '11',
+      name: 'DE: NATIONAL',
+      kind: MediaKind.live,
+    );
+    expect(trCat.languageCode, 'TR');
+    expect(trCat.cleanFolderName, 'ULUSAL HD');
+    expect(deCat.languageCode, 'DE');
+    expect(deCat.cleanFolderName, 'NATIONAL');
+
+    final vault1 = SecureVault(supportDirectory: tempDir);
+    final ctrl1 = AppController(vault: vault1);
+    await ctrl1.initialize();
+    expect(ctrl1.liveLanguageFilter, 'TR'); // Varsayılan Türkçe
+
+    await ctrl1.setLiveLanguageFilter('DE');
+    expect(ctrl1.liveLanguageFilter, 'DE');
+
+    // Uygulama yeniden başlatıldığında seçilen dil kalıcı olarak yüklenmeli
+    final ctrl2 = AppController(vault: vault1);
+    await ctrl2.initialize();
+    expect(ctrl2.liveLanguageFilter, 'DE');
+  });
+
   testWidgets('AuraTvApp ana ekranı ve açık sinema seçkisini hatasız çizer',
       (tester) async {
     final vault = SecureVault(supportDirectory: tempDir);

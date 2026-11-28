@@ -68,13 +68,7 @@ class _HomeShellState extends State<HomeShell> {
         final isWide = MediaQuery.sizeOf(context).width >= 760;
         final body = switch (_tabIndex) {
           0 => _buildDiscoverTab(),
-          1 => _buildCatalogTab(
-              title: 'Canlı TV Kanalları',
-              categories: widget.controller.liveCategories,
-              items: widget.controller.liveStreams,
-              selectedCat: _selectedLiveCat,
-              onSelectCat: (c) => setState(() => _selectedLiveCat = c),
-            ),
+          1 => _buildLiveTvFoldersTab(),
           2 => _buildCatalogTab(
               title: 'Filmler (VOD)',
               categories: widget.controller.movieCategories,
@@ -313,10 +307,11 @@ class _HomeShellState extends State<HomeShell> {
             onSeeAll: () => setState(() => _tabIndex = 3),
           ),
 
-        if (ctrl.liveStreams.isNotEmpty)
+        if (ctrl.languageFilteredLiveStreams.isNotEmpty)
           _buildHorizontalSection(
-            title: 'Canlı TV Kanalları',
-            items: ctrl.liveStreams.take(25).toList(),
+            title:
+                'Canlı TV Kanalları (${MediaCategory.languageLabel(ctrl.liveLanguageFilter)})',
+            items: ctrl.languageFilteredLiveStreams.take(25).toList(),
             onSeeAll: () => setState(() => _tabIndex = 1),
           ),
 
@@ -385,6 +380,291 @@ class _HomeShellState extends State<HomeShell> {
         ],
       ),
     );
+  }
+
+  Widget _buildLiveTvFoldersTab() {
+    final ctrl = widget.controller;
+    if (!ctrl.hasIptvAccount) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.tv_off_rounded,
+                size: 56, color: AuraColors.textSecondary),
+            const SizedBox(height: 12),
+            const Text('Canlı TV Kanalları için önce Xtream / M3U hesabınızı bağlayın.'),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: () => setState(() => _tabIndex = 7),
+              icon: const Icon(Icons.settings_rounded),
+              label: const Text('IPTV Ayarlarına Git'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final folders = ctrl.languageFilteredLiveCategories;
+    final langStreams = ctrl.languageFilteredLiveStreams;
+    final availableLangs = ctrl.availableLiveLanguages;
+
+    // Her klasördeki kanal sayısını önceden hesapla
+    final countByCat = <String, int>{};
+    for (final s in langStreams) {
+      countByCat[s.categoryId] = (countByCat[s.categoryId] ?? 0) + 1;
+    }
+
+    // Seçili klasör dil değiştiğinde artık listede yoksa klasör görünümüne dön
+    final activeFolder = (_selectedLiveCat == null || _selectedLiveCat == '__ALL__')
+        ? null
+        : folders.where((f) => f.id == _selectedLiveCat).firstOrNull;
+    final showingAllInLang = _selectedLiveCat == '__ALL__';
+    final insideFolder = activeFolder != null || showingAllInLang;
+
+    final q = _catalogFilter.trim().toLowerCase();
+
+    return PopScope(
+      canPop: !insideFolder,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && insideFolder) {
+          setState(() {
+            _selectedLiveCat = null;
+            _catalogFilter = '';
+          });
+        }
+      },
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 18, 24, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Üst Başlık + Geri Tuşu + Kalıcı Dil Seçici + Hızlı Arama
+            Wrap(
+              spacing: 12,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (insideFolder)
+                  FilledButton.tonalIcon(
+                    onPressed: () => setState(() {
+                      _selectedLiveCat = null;
+                      _catalogFilter = '';
+                    }),
+                    icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                    label: const Text('Klasörlere Dön'),
+                  ),
+                Text(
+                  insideFolder
+                      ? (showingAllInLang
+                          ? 'Tüm Kanallar (${langStreams.length})'
+                          : '${activeFolder.cleanFolderName} (${countByCat[activeFolder.id] ?? 0})')
+                      : 'Canlı TV Klasörleri (${folders.length})',
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                // Kalıcı Dil Filtresi Seçici
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  decoration: BoxDecoration(
+                    color: AuraColors.bgElevated,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: AuraColors.accent.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      value: availableLangs.contains(ctrl.liveLanguageFilter)
+                          ? ctrl.liveLanguageFilter
+                          : 'ALL',
+                      dropdownColor: AuraColors.bgElevated,
+                      icon: const Icon(
+                        Icons.language_rounded,
+                        size: 18,
+                        color: AuraColors.accentCyan,
+                      ),
+                      items: availableLangs.map((code) {
+                        return DropdownMenuItem<String>(
+                          value: code,
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: Text(
+                              'Dil: ${MediaCategory.languageLabel(code)}',
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                      onChanged: (newCode) {
+                        if (newCode == null) return;
+                        setState(() {
+                          _selectedLiveCat = null;
+                          _catalogFilter = '';
+                        });
+                        ctrl.setLiveLanguageFilter(newCode);
+                      },
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 240,
+                  height: 42,
+                  child: TextField(
+                    key: ValueKey('live_filter_${_selectedLiveCat ?? 'root'}'),
+                    decoration: InputDecoration(
+                      prefixIcon:
+                          const Icon(Icons.filter_list_rounded, size: 18),
+                      hintText: insideFolder
+                          ? 'Klasörde kanal ara...'
+                          : 'Tüm kanallarda hızlı ara...',
+                      contentPadding:
+                          const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    onChanged: (v) => setState(() => _catalogFilter = v),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+
+            // Eğer arama kutusuna yazı yazıldıysa veya bir klasörün içindeysek kanalları göster,
+            // aksi halde düzenli Kategori Klasörlerini göster!
+            Expanded(
+              child: (!insideFolder && q.isEmpty && folders.isNotEmpty)
+                  ? GridView.builder(
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 260,
+                        mainAxisExtent: 112,
+                        crossAxisSpacing: 14,
+                        mainAxisSpacing: 14,
+                      ),
+                      itemCount: folders.length + 1,
+                      itemBuilder: (context, idx) {
+                        if (idx == 0) {
+                          return _LiveFolderCard(
+                            title: 'TÜM KANALLAR',
+                            subtitle:
+                                '${MediaCategory.languageLabel(ctrl.liveLanguageFilter)} • ${langStreams.length} kanal',
+                            icon: Icons.grid_view_rounded,
+                            accentColor: AuraColors.accentCyan,
+                            onTap: () => setState(() {
+                              _selectedLiveCat = '__ALL__';
+                              _catalogFilter = '';
+                            }),
+                          );
+                        }
+                        final folder = folders[idx - 1];
+                        final count = countByCat[folder.id] ?? 0;
+                        final visual = _folderVisualFor(folder.cleanFolderName);
+                        return _LiveFolderCard(
+                          title: folder.cleanFolderName,
+                          subtitle: '$count kanal',
+                          icon: visual.icon,
+                          accentColor: visual.color,
+                          onTap: () => setState(() {
+                            _selectedLiveCat = folder.id;
+                            _catalogFilter = '';
+                          }),
+                        );
+                      },
+                    )
+                  : Builder(
+                      builder: (context) {
+                        final baseList = showingAllInLang || !insideFolder
+                            ? langStreams
+                            : langStreams
+                                .where((i) => i.categoryId == activeFolder.id)
+                                .toList();
+                        final visibleStreams = q.isEmpty
+                            ? baseList
+                            : baseList
+                                .where((i) =>
+                                    i.title.toLowerCase().contains(q) ||
+                                    i.categoryName.toLowerCase().contains(q))
+                                .toList();
+
+                        if (visibleStreams.isEmpty) {
+                          return const Center(
+                            child: Text(
+                              'Bu filtreye uygun canlı kanal bulunamadı.',
+                              style: TextStyle(color: AuraColors.textSecondary),
+                            ),
+                          );
+                        }
+
+                        return GridView.builder(
+                          gridDelegate:
+                              const SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 185,
+                            mainAxisExtent: 250,
+                            crossAxisSpacing: 14,
+                            mainAxisSpacing: 14,
+                          ),
+                          itemCount: visibleStreams.length,
+                          itemBuilder: (context, idx) {
+                            final item = visibleStreams[idx];
+                            return AuraPosterCard(
+                              item: item,
+                              height: 190,
+                              isFavorite:
+                                  ctrl.syncService.isFavorite(item.id),
+                              onTap: () => _openItem(item),
+                            );
+                          },
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static ({IconData icon, Color color}) _folderVisualFor(String name) {
+    final u = name.toUpperCase();
+    if (u.contains('SPOR') ||
+        u.contains('BEIN') ||
+        u.contains('EXXEN') ||
+        u.contains('TABII') ||
+        u.contains('DAZN') ||
+        u.contains('BUNDESLIGA') ||
+        u.contains('UEFA')) {
+      return (icon: Icons.sports_soccer_rounded, color: AuraColors.success);
+    }
+    if (u.contains('HABER') || u.contains('NEWS')) {
+      return (icon: Icons.newspaper_rounded, color: const Color(0xFF54A0FF));
+    }
+    if (u.contains('SINEMA') || u.contains('SİNEMA') || u.contains('CINEMA')) {
+      return (icon: Icons.local_movies_rounded, color: AuraColors.accent);
+    }
+    if (u.contains('BELGESEL') ||
+        u.contains('DOKU') ||
+        u.contains('DOCUMENTARY')) {
+      return (icon: Icons.public_rounded, color: const Color(0xFF00D2D3));
+    }
+    if (u.contains('COCUK') || u.contains('ÇOCUK') || u.contains('KIDS')) {
+      return (icon: Icons.toys_rounded, color: AuraColors.warning);
+    }
+    if (u.contains('MUZIK') || u.contains('MÜZİK') || u.contains('MUSIC')) {
+      return (icon: Icons.music_note_rounded, color: const Color(0xFFFF9FF3));
+    }
+    if (u.contains('ULUSAL') || u.contains('NATIONAL')) {
+      return (icon: Icons.live_tv_rounded, color: AuraColors.accentCyan);
+    }
+    if (u.contains('YEREL')) {
+      return (
+        icon: Icons.location_city_rounded,
+        color: const Color(0xFF48DBFB),
+      );
+    }
+    return (icon: Icons.folder_special_rounded, color: AuraColors.accent);
   }
 
   Widget _buildCatalogTab({
@@ -709,6 +989,137 @@ class _HomeShellState extends State<HomeShell> {
                   ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _LiveFolderCard extends StatefulWidget {
+  final String title;
+  final String subtitle;
+  final IconData icon;
+  final Color accentColor;
+  final VoidCallback onTap;
+
+  const _LiveFolderCard({
+    required this.title,
+    required this.subtitle,
+    required this.icon,
+    required this.accentColor,
+    required this.onTap,
+  });
+
+  @override
+  State<_LiveFolderCard> createState() => _LiveFolderCardState();
+}
+
+class _LiveFolderCardState extends State<_LiveFolderCard> {
+  bool _focused = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final highlighted = _focused || _hovered;
+    return FocusableActionDetector(
+      onShowFocusHighlight: (v) {
+        setState(() => _focused = v);
+        if (v) {
+          Scrollable.ensureVisible(
+            context,
+            alignment: 0.3,
+            duration: const Duration(milliseconds: 200),
+          );
+        }
+      },
+      onShowHoverHighlight: (v) => setState(() => _hovered = v),
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            widget.onTap();
+            return null;
+          },
+        ),
+      },
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: widget.onTap,
+        child: AnimatedScale(
+          scale: highlighted ? 1.03 : 1.0,
+          duration: const Duration(milliseconds: 140),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            decoration: BoxDecoration(
+              color: AuraColors.bgSurface,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: highlighted
+                    ? widget.accentColor
+                    : Colors.white.withValues(alpha: 0.08),
+                width: highlighted ? 2.2 : 1.0,
+              ),
+              boxShadow: highlighted
+                  ? [
+                      BoxShadow(
+                        color: widget.accentColor.withValues(alpha: 0.3),
+                        blurRadius: 14,
+                      ),
+                    ]
+                  : null,
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                    color: widget.accentColor.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    widget.icon,
+                    color: widget.accentColor,
+                    size: 26,
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        widget.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          color: AuraColors.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        widget.subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AuraColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  color: highlighted
+                      ? widget.accentColor
+                      : AuraColors.textSecondary,
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
