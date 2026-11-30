@@ -22,8 +22,14 @@ void main() {
   });
 
   tearDown(() async {
-    if (await tempDir.exists()) {
-      await tempDir.delete(recursive: true);
+    for (var attempt = 0; attempt < 6; attempt++) {
+      if (!await tempDir.exists()) break;
+      try {
+        await tempDir.delete(recursive: true);
+        break;
+      } catch (_) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
     }
   });
 

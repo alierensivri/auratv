@@ -258,13 +258,16 @@ class DownloadManager extends ChangeNotifier {
           receivedBytes: finalLen,
           totalBytes: finalLen,
         ),
+        persist: false,
       );
+      await _persist();
     } on DioException catch (e) {
       _activeTokens.remove(item.id);
       if (CancelToken.isCancel(e)) {
         _updateItem(
           item.id,
           (old) => old.copyWith(status: DownloadStatus.paused),
+          persist: false,
         );
       } else {
         _updateItem(
@@ -273,8 +276,10 @@ class DownloadManager extends ChangeNotifier {
             status: DownloadStatus.failed,
             errorMessage: e.message ?? 'İndirme sırasında ağ hatası oluştu.',
           ),
+          persist: false,
         );
       }
+      await _persist();
     } catch (e) {
       _activeTokens.remove(item.id);
       _updateItem(
@@ -283,7 +288,9 @@ class DownloadManager extends ChangeNotifier {
           status: DownloadStatus.failed,
           errorMessage: e.toString(),
         ),
+        persist: false,
       );
+      await _persist();
     }
   }
 
@@ -376,6 +383,7 @@ class DownloadManager extends ChangeNotifier {
   }
 
   Future<void> _persist() async {
+    if (_disposed) return;
     await _vault.writeJsonMap(_kDownloadsFile, {
       'items': _tasks.map((t) => t.toJson()).toList(),
     });
