@@ -26,6 +26,20 @@ class XtreamCredentials {
     required String password,
     String? m3uUrl,
   }) {
+    final cleanTitle = name.trim().isEmpty ? 'IPTV Hesabım' : name.trim();
+    // Açıkça sunucu + kullanıcı adı + şifre girilmişse doğrudan tam Xtream modunu kullan
+    if (serverUrl.trim().isNotEmpty &&
+        !serverUrl.contains('get.php') &&
+        username.trim().isNotEmpty &&
+        password.trim().isNotEmpty) {
+      return XtreamCredentials(
+        name: cleanTitle,
+        serverUrl: serverUrl.trim(),
+        username: username.trim(),
+        password: password,
+        m3uUrl: null,
+      );
+    }
     for (final candidate in [m3uUrl, serverUrl]) {
       if (candidate == null || !candidate.contains('get.php')) continue;
       final uri = Uri.tryParse(candidate.trim());
@@ -38,7 +52,7 @@ class XtreamCredentials {
             (uri.port == 8080 && uri.scheme == 'https') ? 'http' : uri.scheme;
         final extractedServer = '$scheme://${uri.host}$portPart';
         return XtreamCredentials(
-          name: name.trim().isEmpty ? 'IPTV Hesabım' : name.trim(),
+          name: cleanTitle,
           serverUrl: extractedServer,
           username: qUser,
           password: qPass,
@@ -47,7 +61,7 @@ class XtreamCredentials {
       }
     }
     return XtreamCredentials(
-      name: name.trim().isEmpty ? 'IPTV Hesabım' : name.trim(),
+      name: cleanTitle,
       serverUrl: serverUrl,
       username: username,
       password: password,
@@ -85,7 +99,7 @@ class XtreamCredentials {
       };
 
   factory XtreamCredentials.fromJson(Map<String, dynamic> json) {
-    return XtreamCredentials(
+    return XtreamCredentials.smartParse(
       name: _asString(json['name'], fallback: 'IPTV Hesabım'),
       serverUrl: _asString(json['serverUrl']),
       username: _asString(json['username']),
@@ -124,6 +138,25 @@ class MediaCategory {
     required this.kind,
   });
 
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'kind': kind.name,
+      };
+
+  factory MediaCategory.fromJson(Map<String, dynamic> json) {
+    final kName = _asString(json['kind'], fallback: 'live');
+    final kind = MediaKind.values.firstWhere(
+      (k) => k.name == kName,
+      orElse: () => MediaKind.live,
+    );
+    return MediaCategory(
+      id: _asString(json['id']),
+      name: _asString(json['name']),
+      kind: kind,
+    );
+  }
+
   bool get isAdultHeuristic {
     final lower = name.toLowerCase();
     return lower.contains('adult') ||
@@ -132,7 +165,7 @@ class MediaCategory {
         lower.contains('xxx');
   }
 
-  /// Kategori adındaki ülke/dil önekini çözümler (ör. "TR: ULUSAL HD" -> "TR").
+  /// Kategori adındaki ülke/dil önekini çözümler (ör. "TR: ULUSAL HD" -> "TR", "DE MOVIE" -> "DE").
   String get languageCode {
     final trimmed = name.trim();
     final prefixMatch =
@@ -140,10 +173,18 @@ class MediaCategory {
     if (prefixMatch != null) {
       return prefixMatch.group(1)!.toUpperCase();
     }
+    final spacePrefix = RegExp(
+      r'^(TR|DE|FR|UK|USA|US|NL|IT|ES|PT|RU|AR|AZ|KRD|BG|RO|PL|GR|AT|EX)\s+',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (spacePrefix != null) {
+      return spacePrefix.group(1)!.toUpperCase();
+    }
     final upper = trimmed.toUpperCase();
-    if (upper.startsWith('TR ') ||
-        upper.contains('TURK') ||
+    if (upper.contains('TURK') ||
         upper.contains('TÜRK') ||
+        upper.contains('YERLİ') ||
+        upper.contains('YERLI') ||
         upper.contains('ULUSAL')) {
       return 'TR';
     }
@@ -152,8 +193,16 @@ class MediaCategory {
 
   /// Dil önekini temizleyerek sade klasör adını döndürür (ör. "TR: BEIN SPOR" -> "BEIN SPOR").
   String get cleanFolderName {
-    final cleaned =
-        name.trim().replaceFirst(RegExp(r'^[A-Za-z]{2,3}\s*[:|\-]\s*'), '');
+    final cleaned = name
+        .trim()
+        .replaceFirst(RegExp(r'^[A-Za-z]{2,3}\s*[:|\-]\s*'), '')
+        .replaceFirst(
+          RegExp(
+            r'^(TR|DE|FR|UK|USA|US|NL|IT|ES|PT|RU|AR|AZ|KRD|BG|RO|PL|GR|AT|EX)\s+',
+            caseSensitive: false,
+          ),
+          '',
+        );
     return cleaned.isEmpty ? name.trim() : cleaned;
   }
 
@@ -201,6 +250,10 @@ class MediaItem {
   final String? directDownloadUrl;
   final String? epgChannelId;
   final int? tmdbId;
+  final int? sizeBytes;
+  final bool isEstimatedSize;
+  final String? qualityBadge;
+  final int? durationSeconds;
 
   const MediaItem({
     required this.id,
@@ -218,7 +271,26 @@ class MediaItem {
     this.directDownloadUrl,
     this.epgChannelId,
     this.tmdbId,
+    this.sizeBytes,
+    this.isEstimatedSize = false,
+    this.qualityBadge,
+    this.durationSeconds,
   });
+
+  bool get isAdultContent {
+    final c = categoryName.toLowerCase();
+    if (c.contains('+18') ||
+        c.contains('18+') ||
+        c.contains('adult') ||
+        c.contains('xxx')) {
+      return true;
+    }
+    final t = title.toLowerCase();
+    return t.contains('+18') ||
+        t.contains('18+') ||
+        t.contains('adult') ||
+        t.contains('xxx');
+  }
 
   MediaItem copyWith({
     String? posterUrl,
@@ -230,6 +302,10 @@ class MediaItem {
     String? directStreamUrl,
     String? directDownloadUrl,
     int? tmdbId,
+    int? sizeBytes,
+    bool? isEstimatedSize,
+    String? qualityBadge,
+    int? durationSeconds,
   }) {
     return MediaItem(
       id: id,
@@ -247,6 +323,10 @@ class MediaItem {
       directDownloadUrl: directDownloadUrl ?? this.directDownloadUrl,
       epgChannelId: epgChannelId,
       tmdbId: tmdbId ?? this.tmdbId,
+      sizeBytes: sizeBytes ?? this.sizeBytes,
+      isEstimatedSize: isEstimatedSize ?? this.isEstimatedSize,
+      qualityBadge: qualityBadge ?? this.qualityBadge,
+      durationSeconds: durationSeconds ?? this.durationSeconds,
     );
   }
 
@@ -304,6 +384,10 @@ class EpisodeItem {
   final String containerExtension;
   final int? durationSeconds;
   final String? directUrl;
+  final int? sizeBytes;
+  final bool isEstimatedSize;
+  final String? qualityBadge;
+  final String? codecDetail;
 
   const EpisodeItem({
     required this.id,
@@ -315,6 +399,10 @@ class EpisodeItem {
     this.containerExtension = 'mp4',
     this.durationSeconds,
     this.directUrl,
+    this.sizeBytes,
+    this.isEstimatedSize = false,
+    this.qualityBadge,
+    this.codecDetail,
   });
 }
 
@@ -573,6 +661,80 @@ class CloudSyncConfig {
       includeIptvCredentials: json['includeIptvCredentials'] == true,
     );
   }
+}
+
+class DownloadQualityOption {
+  final String label;
+  final String detail;
+  final String url;
+  final String extension;
+  final int? sizeBytes;
+  final bool isEstimatedSize;
+
+  const DownloadQualityOption({
+    required this.label,
+    required this.detail,
+    required this.url,
+    required this.extension,
+    this.sizeBytes,
+    this.isEstimatedSize = false,
+  });
+
+  String get formattedSize =>
+      formatByteSize(sizeBytes, isEstimated: isEstimatedSize);
+
+  static String formatByteSize(int? bytes, {bool isEstimated = false}) {
+    if (bytes == null || bytes <= 0) return 'Boyut hesaplanamadı';
+    final mb = bytes / (1024 * 1024);
+    final core = mb >= 1024
+        ? '${(mb / 1024).toStringAsFixed(2)} GB'
+        : (mb < 100
+            ? '${mb.toStringAsFixed(1)} MB'
+            : '${mb.toStringAsFixed(0)} MB');
+    return isEstimated ? '~$core (Tahmini)' : core;
+  }
+}
+
+class ExternalSourceEntry {
+  final String id;
+  final String name;
+  final String url;
+
+  const ExternalSourceEntry({
+    required this.id,
+    required this.name,
+    required this.url,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'url': url,
+      };
+
+  factory ExternalSourceEntry.fromJson(Map<String, dynamic> json) {
+    return ExternalSourceEntry(
+      id: _asString(json['id']),
+      name: _asString(json['name'], fallback: 'Harici Kaynak'),
+      url: _asString(json['url']),
+    );
+  }
+}
+
+class PlatformFolderBucket {
+  final String id;
+  final String name;
+  final String subtitle;
+  final int colorHex;
+  final List<MediaItem> items;
+
+  const PlatformFolderBucket({
+    required this.id,
+    required this.name,
+    required this.subtitle,
+    required this.colorHex,
+    required this.items,
+  });
 }
 
 class SubtitleSearchResult {

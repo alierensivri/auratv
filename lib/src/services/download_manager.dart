@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -6,18 +7,35 @@ import 'package:flutter/foundation.dart';
 import '../models/media_models.dart';
 import '../storage/secure_vault.dart';
 
-/// Çevrimdışı izleme için arka plan indirme yöneticisi.
+typedef BatchDownloadRequest = ({
+  String id,
+  String title,
+  String? subtitle,
+  String? posterUrl,
+  String sourceUrl,
+  String extension,
+  int? expectedBytes,
+});
+
+/// Çevrimdışı izleme için kesin sıralı (FIFO, aynı anda en fazla 1 aktif indirme) arka plan yöneticisi.
 /// Dosyaları önce `.part` uzantısıyla indirir, tamamlandığında atomik olarak yeniden adlandırır.
 class DownloadManager extends ChangeNotifier {
   static const _kDownloadsFile = 'downloads_v1.json';
 
   final SecureVault _vault;
   final Dio _dio;
+  final Duration queueCooldown;
   final Map<String, CancelToken> _activeTokens = {};
   final List<DownloadTaskItem> _tasks = [];
 
-  DownloadManager({required this._vault, Dio? dio})
-      : _dio = dio ??
+  bool _processingQueue = false;
+  bool _disposed = false;
+
+  DownloadManager({
+    required this._vault,
+    Dio? dio,
+    this.queueCooldown = const Duration(milliseconds: 450),
+  }) : _dio = dio ??
             Dio(
               BaseOptions(
                 connectTimeout: const Duration(seconds: 20),
@@ -30,6 +48,24 @@ class DownloadManager extends ChangeNotifier {
 
   List<DownloadTaskItem> get tasks => List.unmodifiable(_tasks);
 
+  bool get hasActiveOrQueued => _tasks.any(
+        (t) =>
+            t.status == DownloadStatus.downloading ||
+            t.status == DownloadStatus.queued,
+      );
+
+  /// Sırada bekleyen bir görevin kaçıncı sırada olduğunu (1, 2, 3...) döndürür.
+  int? queuePositionFor(String id) {
+    var pos = 0;
+    for (final t in _tasks) {
+      if (t.status == DownloadStatus.queued) {
+        pos++;
+        if (t.id == id) return pos;
+      }
+    }
+    return null;
+  }
+
   Future<void> initialize() async {
     final map = await _vault.readJsonMap(_kDownloadsFile);
     final rawList = map['items'];
@@ -37,11 +73,16 @@ class DownloadManager extends ChangeNotifier {
     if (rawList is List) {
       for (final entry in rawList) {
         if (entry is Map) {
-          final task =
+          var task =
               DownloadTaskItem.fromJson(Map<String, dynamic>.from(entry));
           if (task.status == DownloadStatus.completed &&
               !File(task.localFilePath).existsSync()) {
             continue;
+          }
+          // Önceki oturumdan yarım kalan aktif/sırada görevleri güvenli şekilde duraklatılmışa çek
+          if (task.status == DownloadStatus.downloading ||
+              task.status == DownloadStatus.queued) {
+            task = task.copyWith(status: DownloadStatus.paused);
           }
           _tasks.add(task);
         }
@@ -69,48 +110,105 @@ class DownloadManager extends ChangeNotifier {
     return null;
   }
 
-  Future<void> enqueueDownload({
+  Future<int> enqueueDownload({
     required String id,
     required String title,
     String? subtitle,
     String? posterUrl,
     required String sourceUrl,
     String extension = 'mp4',
-  }) async {
-    final existingIdx = _tasks.indexWhere((t) => t.id == id);
-    if (existingIdx >= 0) {
-      final existing = _tasks[existingIdx];
-      if (existing.status == DownloadStatus.downloading ||
-          existing.status == DownloadStatus.completed) {
-        return;
+    int? expectedBytes,
+  }) {
+    return enqueueBatchSequential([
+      (
+        id: id,
+        title: title,
+        subtitle: subtitle,
+        posterUrl: posterUrl,
+        sourceUrl: sourceUrl,
+        extension: extension,
+        expectedBytes: expectedBytes,
+      ),
+    ]);
+  }
+
+  /// Birden fazla bölümü veya tüm sezonu kesin FIFO sırasıyla kuyruğa ekler ve tek tek indirir.
+  Future<int> enqueueBatchSequential(List<BatchDownloadRequest> batch) async {
+    if (batch.isEmpty || _disposed) return 0;
+    final dlDir = await _vault.getDownloadsDirectory();
+    var addedCount = 0;
+
+    for (final req in batch) {
+      final existingIdx = _tasks.indexWhere((t) => t.id == req.id);
+      if (existingIdx >= 0) {
+        final existing = _tasks[existingIdx];
+        if (existing.status == DownloadStatus.downloading ||
+            existing.status == DownloadStatus.queued ||
+            (existing.status == DownloadStatus.completed &&
+                File(existing.localFilePath).existsSync())) {
+          continue;
+        }
+        _tasks.removeAt(existingIdx);
       }
-      _tasks.removeAt(existingIdx);
+
+      final safeTitle = _sanitizeFileName(req.title);
+      final safeId = _sanitizeFileName(req.id);
+      final cleanExt = req.extension.replaceAll('.', '').trim().isEmpty
+          ? 'mp4'
+          : req.extension.replaceAll('.', '').trim();
+      final filePath =
+          '${dlDir.path}${Platform.pathSeparator}${safeTitle}_$safeId.$cleanExt';
+
+      final item = DownloadTaskItem(
+        id: req.id,
+        title: req.title,
+        subtitle: req.subtitle,
+        posterUrl: req.posterUrl,
+        sourceUrl: req.sourceUrl,
+        localFilePath: filePath,
+        totalBytes: (req.expectedBytes != null && req.expectedBytes! > 0)
+            ? req.expectedBytes!
+            : 0,
+        status: DownloadStatus.queued,
+        createdAt: DateTime.now().toUtc(),
+      );
+
+      _tasks.add(item);
+      addedCount++;
     }
 
-    final dlDir = await _vault.getDownloadsDirectory();
-    final safeTitle = _sanitizeFileName(title);
-    final safeId = _sanitizeFileName(id);
-    final cleanExt = extension.replaceAll('.', '').trim().isEmpty
-        ? 'mp4'
-        : extension.replaceAll('.', '').trim();
-    final filePath =
-        '${dlDir.path}${Platform.pathSeparator}${safeTitle}_$safeId.$cleanExt';
+    if (addedCount > 0) {
+      await _persist();
+      notifyListeners();
+      unawaited(_pumpQueue());
+    }
+    return addedCount;
+  }
 
-    final item = DownloadTaskItem(
-      id: id,
-      title: title,
-      subtitle: subtitle,
-      posterUrl: posterUrl,
-      sourceUrl: sourceUrl,
-      localFilePath: filePath,
-      status: DownloadStatus.queued,
-      createdAt: DateTime.now().toUtc(),
-    );
+  Future<void> _pumpQueue() async {
+    if (_processingQueue || _disposed) return;
+    _processingQueue = true;
+    try {
+      while (!_disposed) {
+        if (_activeTokens.isNotEmpty) break;
+        final nextIdx =
+            _tasks.indexWhere((t) => t.status == DownloadStatus.queued);
+        if (nextIdx < 0) break;
 
-    _tasks.insert(0, item);
-    await _persist();
-    notifyListeners();
-    await _startDownloadInternal(item);
+        final nextItem = _tasks[nextIdx];
+        await _startDownloadInternal(nextItem);
+
+        // Tek bağlantılı (max_connections: 1) IPTV panellerinde önceki soketin
+        // tamamen kapanması için sıradaki bölüme geçmeden önce güvenli bekleme
+        if (!_disposed &&
+            queueCooldown > Duration.zero &&
+            _tasks.any((t) => t.status == DownloadStatus.queued)) {
+          await Future<void>.delayed(queueCooldown);
+        }
+      }
+    } finally {
+      _processingQueue = false;
+    }
   }
 
   Future<void> _startDownloadInternal(DownloadTaskItem item) async {
@@ -198,10 +296,48 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
+  Future<void> pauseAllActiveAndQueued() async {
+    for (var i = 0; i < _tasks.length; i++) {
+      if (_tasks[i].status == DownloadStatus.queued) {
+        _tasks[i] = _tasks[i].copyWith(status: DownloadStatus.paused);
+      }
+    }
+    final tokens = List<CancelToken>.from(_activeTokens.values);
+    _activeTokens.clear();
+    for (final tok in tokens) {
+      if (!tok.isCancelled) {
+        tok.cancel('Tüm kuyruk duraklatıldı');
+      }
+    }
+    await _persist();
+    notifyListeners();
+  }
+
   Future<void> retryDownload(String id) async {
     final item = taskFor(id);
-    if (item == null) return;
-    await _startDownloadInternal(item);
+    if (item == null || _disposed) return;
+    if (item.status == DownloadStatus.downloading ||
+        item.status == DownloadStatus.queued) {
+      return;
+    }
+    _updateItem(id, (old) => old.copyWith(status: DownloadStatus.queued));
+    unawaited(_pumpQueue());
+  }
+
+  Future<void> resumeAllPaused() async {
+    var changed = false;
+    for (var i = 0; i < _tasks.length; i++) {
+      if (_tasks[i].status == DownloadStatus.paused ||
+          _tasks[i].status == DownloadStatus.failed) {
+        _tasks[i] = _tasks[i].copyWith(status: DownloadStatus.queued);
+        changed = true;
+      }
+    }
+    if (changed) {
+      await _persist();
+      notifyListeners();
+      unawaited(_pumpQueue());
+    }
   }
 
   Future<void> deleteDownload(String id) async {
@@ -256,6 +392,7 @@ class DownloadManager extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     for (final token in _activeTokens.values) {
       if (!token.isCancelled) {
         token.cancel('Uygulama kapatıldı');

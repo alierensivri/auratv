@@ -70,6 +70,7 @@ class AuraPosterCard extends StatefulWidget {
   final double? progressRatio;
   final bool isDownloaded;
   final bool isFavorite;
+  final bool lowResourceMode;
   final double width;
   final double height;
 
@@ -80,6 +81,7 @@ class AuraPosterCard extends StatefulWidget {
     this.progressRatio,
     this.isDownloaded = false,
     this.isFavorite = false,
+    this.lowResourceMode = true,
     this.width = 165,
     this.height = 245,
   });
@@ -97,65 +99,37 @@ class _AuraPosterCardState extends State<AuraPosterCard> {
   @override
   Widget build(BuildContext context) {
     final isLive = widget.item.kind == MediaKind.live;
-    return FocusableActionDetector(
-      onShowFocusHighlight: (v) {
-        setState(() => _focused = v);
-        if (v) {
-          Scrollable.ensureVisible(
-            context,
-            alignment: 0.35,
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-          );
-        }
-      },
-      onShowHoverHighlight: (v) => setState(() => _hovered = v),
-      actions: <Type, Action<Intent>>{
-        ActivateIntent: CallbackAction<ActivateIntent>(
-          onInvoke: (_) {
-            widget.onTap();
-            return null;
-          },
-        ),
-      },
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: AnimatedScale(
-          scale: _highlighted ? 1.05 : 1.0,
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          child: SizedBox(
+    final cardBody = SizedBox(
+      width: widget.width,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
             width: widget.width,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            height: widget.height,
+            decoration: BoxDecoration(
+              color: AuraColors.bgSurface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: _highlighted
+                    ? AuraColors.accentCyan
+                    : Colors.white.withValues(alpha: 0.07),
+                width: _highlighted ? 2.5 : 1.0,
+              ),
+              boxShadow: (_highlighted && !widget.lowResourceMode)
+                  ? [
+                      BoxShadow(
+                        color: AuraColors.accent.withValues(alpha: 0.45),
+                        blurRadius: 16,
+                      ),
+                    ]
+                  : null,
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              fit: StackFit.expand,
               children: [
-                Container(
-                  width: widget.width,
-                  height: widget.height,
-                  decoration: BoxDecoration(
-                    color: AuraColors.bgSurface,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: _highlighted
-                          ? AuraColors.accentCyan
-                          : Colors.white.withValues(alpha: 0.07),
-                      width: _highlighted ? 2.5 : 1.0,
-                    ),
-                    boxShadow: _highlighted
-                        ? [
-                            BoxShadow(
-                              color: AuraColors.accent.withValues(alpha: 0.45),
-                              blurRadius: 18,
-                              spreadRadius: 1,
-                            ),
-                          ]
-                        : null,
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      _buildPosterImage(isLive),
+                _buildPosterImage(isLive),
                       Positioned(
                         left: 0,
                         right: 0,
@@ -292,18 +266,23 @@ class _AuraPosterCardState extends State<AuraPosterCard> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  widget.item.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight:
-                        _highlighted ? FontWeight.w700 : FontWeight.w500,
-                    color: _highlighted
-                        ? Colors.white
-                        : AuraColors.textPrimary,
+                const SizedBox(height: 6),
+                Tooltip(
+                  message: widget.item.title,
+                  waitDuration: const Duration(milliseconds: 450),
+                  child: Text(
+                    widget.item.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.22,
+                      fontWeight:
+                          _highlighted ? FontWeight.w700 : FontWeight.w500,
+                      color: _highlighted
+                          ? Colors.white
+                          : AuraColors.textPrimary,
+                    ),
                   ),
                 ),
                 if (widget.item.categoryName.isNotEmpty ||
@@ -323,7 +302,42 @@ class _AuraPosterCardState extends State<AuraPosterCard> {
                   ),
               ],
             ),
+          );
+
+    return RepaintBoundary(
+      child: FocusableActionDetector(
+        onShowFocusHighlight: (v) {
+          setState(() => _focused = v);
+          if (v) {
+            Scrollable.ensureVisible(
+              context,
+              alignment: 0.35,
+              duration: widget.lowResourceMode
+                  ? const Duration(milliseconds: 90)
+                  : const Duration(milliseconds: 200),
+              curve: Curves.easeOut,
+            );
+          }
+        },
+        onShowHoverHighlight: (v) => setState(() => _hovered = v),
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onTap();
+              return null;
+            },
           ),
+        },
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: widget.lowResourceMode
+              ? cardBody
+              : AnimatedScale(
+                  scale: _highlighted ? 1.04 : 1.0,
+                  duration: const Duration(milliseconds: 140),
+                  curve: Curves.easeOutCubic,
+                  child: cardBody,
+                ),
         ),
       ),
     );
@@ -335,6 +349,9 @@ class _AuraPosterCardState extends State<AuraPosterCard> {
       return Image.network(
         url,
         fit: isLive ? BoxFit.contain : BoxFit.cover,
+        cacheWidth: isLive ? 200 : 300,
+        filterQuality: FilterQuality.low,
+        gaplessPlayback: true,
         errorBuilder: (_, _, _) => _fallbackArt(isLive),
       );
     }

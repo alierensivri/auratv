@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_models.dart';
+import '../../services/lan_stream_relay_service.dart';
 import '../../state/app_controller.dart';
 import '../player/aura_player_screen.dart';
 import '../theme/aura_theme.dart';
@@ -17,10 +18,14 @@ class HomeShell extends StatefulWidget {
 }
 
 class _HomeShellState extends State<HomeShell> {
+  static const int _kSettingsTabIndex = 8;
+
   int _tabIndex = 0;
   String? _selectedLiveCat;
   String? _selectedMovieCat;
   String? _selectedSeriesCat;
+  String? _selectedPlatformId;
+  String _platformKindFilter = 'ALL'; // ALL, SERIES, MOVIE
   String _catalogFilter = '';
   final _searchCtrl = TextEditingController();
   String _searchQuery = '';
@@ -31,24 +36,325 @@ class _HomeShellState extends State<HomeShell> {
     super.dispose();
   }
 
-  void _openItem(MediaItem item) {
+  Future<void> _openItem(
+    MediaItem item, {
+    List<MediaItem>? livePlaylist,
+  }) async {
     if (item.kind == MediaKind.live && item.directStreamUrl != null) {
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => AuraPlayerScreen(
-            controller: widget.controller,
-            item: item,
-            streamUrl: item.directStreamUrl!,
-          ),
-        ),
+      final relays = widget.controller.lanRelay.discoveredBroadcasts;
+      // 1) Evdeki başka bir cihaz zaten bu aynı kanalı açmışsa 0 ek hatla otomatik ortak yayına katıl!
+      final exactRelay =
+          relays.where((r) => r.channelId == item.id).firstOrNull;
+      if (exactRelay != null) {
+        _pushLivePlayer(
+          item: item,
+          streamUrl: exactRelay.streamUrl,
+          livePlaylist: livePlaylist,
+          joinedRelay: exactRelay,
+        );
+        return;
+      }
+
+      // 2) Evdeki Google TV / başka cihaz farklı bir kanal izliyorsa ve paket tek bağlantılıysa uyar & seçenek sun!
+      if (relays.isNotEmpty &&
+          widget.controller.usesPrimarySingleConnectionLine(item)) {
+        final activeRelay = relays.first;
+        final choice = await _showMultiScreenChoiceDialog(
+          requestedItem: item,
+          activeRelay: activeRelay,
+        );
+        if (!mounted || choice == null) return;
+        if (choice == 'join_same') {
+          _pushLivePlayer(
+            item: activeRelay.toMediaItem(),
+            streamUrl: activeRelay.streamUrl,
+            livePlaylist: livePlaylist,
+            joinedRelay: activeRelay,
+          );
+          return;
+        }
+        if (choice == 'open_secondary') {
+          if (!widget.controller.hasSecondaryM3u) {
+            await widget.controller
+                .saveSecondaryM3u(AppController.kPublicTurkishFtaM3uUrl);
+          }
+          if (!mounted) return;
+          setState(() {
+            _tabIndex = 1;
+            _selectedLiveCat = AppController.kSecondaryCategoryId;
+            _catalogFilter = '';
+          });
+          return;
+        }
+      }
+
+      _pushLivePlayer(
+        item: item,
+        streamUrl: item.directStreamUrl!,
+        livePlaylist: livePlaylist,
       );
       return;
     }
+
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => MediaDetailScreen(
           controller: widget.controller,
           initialItem: item,
+        ),
+      ),
+    );
+  }
+
+  void _pushLivePlayer({
+    required MediaItem item,
+    required String streamUrl,
+    List<MediaItem>? livePlaylist,
+    ActiveLanBroadcast? joinedRelay,
+  }) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => AuraPlayerScreen(
+          controller: widget.controller,
+          item: item,
+          streamUrl: streamUrl,
+          livePlaylist: livePlaylist,
+          joinedLanRelay: joinedRelay,
+        ),
+      ),
+    );
+  }
+
+  Future<String?> _showMultiScreenChoiceDialog({
+    required MediaItem requestedItem,
+    required ActiveLanBroadcast activeRelay,
+  }) {
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AuraColors.bgSurface,
+        title: const Row(
+          children: [
+            Icon(Icons.devices_other_rounded, color: AuraColors.accentCyan),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Diğer Cihazda Açık Yayın Var',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+              ),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: 460,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Ev ağınızdaki "${activeRelay.deviceName}" cihazında şu an "${activeRelay.channelTitle}" izleniyor ve ana IPTV aboneliğiniz aynı anda 1 aktif bağlantıya izin veriyor.',
+                style: const TextStyle(
+                  fontSize: 14,
+                  height: 1.45,
+                  color: AuraColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(46),
+                ),
+                onPressed: () => Navigator.of(ctx).pop('join_same'),
+                icon: const Icon(Icons.cast_connected_rounded),
+                label: Text(
+                  'Aynı Yayına Katıl: ${activeRelay.channelTitle} (TV Kesilmez)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(height: 10),
+              FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(46),
+                ),
+                onPressed: () => Navigator.of(ctx).pop('open_secondary'),
+                icon: const Icon(Icons.playlist_play_rounded),
+                label: const Text(
+                  'Yedek / Açık Kanallardan Farklı Yayın İzle (TV Kesilmez)',
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(46),
+                ),
+                onPressed: () => Navigator.of(ctx).pop('takeover'),
+                icon: const Icon(Icons.swap_horiz_rounded),
+                label: Text(
+                  'Ana Hattı Bu Cihaza Al: ${requestedItem.title}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Vazgeç'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _promptManualRelayJoin() async {
+    final ipCtrl = TextEditingController();
+    final found = await showDialog<ActiveLanBroadcast>(
+      context: context,
+      builder: (ctx) {
+        bool checking = false;
+        String? errText;
+        return StatefulBuilder(
+          builder: (ctx, setDlg) => AlertDialog(
+            backgroundColor: AuraColors.bgSurface,
+            title: const Text('Diğer Cihazdaki Ortak Yayına Katıl'),
+            content: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Google TV veya bilgisayarınızda canlı yayın açıkken üst barda yazan yerel IP adresini girerek aynı yayını ek hat harcamadan izleyebilirsiniz.',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: AuraColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: ipCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'Cihaz IP Adresi (ör. 192.168.1.35)',
+                      errorText: errText,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('İptal'),
+              ),
+              FilledButton.icon(
+                onPressed: checking
+                    ? null
+                    : () async {
+                        setDlg(() {
+                          checking = true;
+                          errText = null;
+                        });
+                        final res = await widget.controller.lanRelay
+                            .probeHostByIp(ipCtrl.text);
+                        if (!ctx.mounted) return;
+                        if (res == null) {
+                          setDlg(() {
+                            checking = false;
+                            errText =
+                                'Bu IP adresinde açık bir AuraTV ortak yayını bulunamadı.';
+                          });
+                        } else {
+                          Navigator.of(ctx).pop(res);
+                        }
+                      },
+                icon: const Icon(Icons.cast_connected_rounded, size: 18),
+                label: Text(checking ? 'Aranıyor...' : 'Yayına Bağlan'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    ipCtrl.dispose();
+    if (found != null && mounted) {
+      _pushLivePlayer(
+        item: found.toMediaItem(),
+        streamUrl: found.streamUrl,
+        joinedRelay: found,
+      );
+    }
+  }
+
+  Widget _buildActiveLanRelayBanner() {
+    final relays = widget.controller.lanRelay.discoveredBroadcasts;
+    if (relays.isEmpty) return const SizedBox.shrink();
+    final r = relays.first;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            colors: [
+              AuraColors.accent.withValues(alpha: 0.22),
+              AuraColors.accentCyan.withValues(alpha: 0.16),
+            ],
+          ),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: AuraColors.accentCyan.withValues(alpha: 0.6),
+          ),
+        ),
+        child: Wrap(
+          spacing: 12,
+          runSpacing: 10,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.cast_connected_rounded,
+                  color: AuraColors.accentCyan,
+                ),
+                const SizedBox(width: 12),
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Evdeki ${r.deviceName} Cihazında Açık Yayın: ${r.channelTitle}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 14.5,
+                        ),
+                      ),
+                      const Text(
+                        'Tek bağlantılı aboneliğinizi kesmeden aynı yayını bu ekranda da canlı izleyebilirsiniz.',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: AuraColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            FilledButton.icon(
+              onPressed: () => _pushLivePlayer(
+                item: r.toMediaItem(),
+                streamUrl: r.streamUrl,
+                joinedRelay: r,
+              ),
+              icon: const Icon(Icons.play_arrow_rounded),
+              label: const Text('Aynı Yayına Katıl'),
+            ),
+          ],
         ),
       ),
     );
@@ -71,21 +377,34 @@ class _HomeShellState extends State<HomeShell> {
           1 => _buildLiveTvFoldersTab(),
           2 => _buildCatalogTab(
               title: 'Filmler (VOD)',
-              categories: widget.controller.movieCategories,
-              items: widget.controller.movies,
+              allLabel: 'TÜM FİLMLER',
+              categories: widget.controller.languageFilteredMovieCategories,
+              items: widget.controller.languageFilteredMovies,
+              countForCat: widget.controller.movieCountForCategory,
+              itemsForCat: widget.controller.moviesInCategory,
               selectedCat: _selectedMovieCat,
-              onSelectCat: (c) => setState(() => _selectedMovieCat = c),
+              onSelectCat: (c) => setState(() {
+                _selectedMovieCat = c;
+                _catalogFilter = '';
+              }),
             ),
           3 => _buildCatalogTab(
               title: 'Diziler',
-              categories: widget.controller.seriesCategories,
-              items: widget.controller.series,
+              allLabel: 'TÜM DİZİLER',
+              categories: widget.controller.languageFilteredSeriesCategories,
+              items: widget.controller.languageFilteredSeries,
+              countForCat: widget.controller.seriesCountForCategory,
+              itemsForCat: widget.controller.seriesInCategory,
               selectedCat: _selectedSeriesCat,
-              onSelectCat: (c) => setState(() => _selectedSeriesCat = c),
+              onSelectCat: (c) => setState(() {
+                _selectedSeriesCat = c;
+                _catalogFilter = '';
+              }),
             ),
-          4 => _buildDownloadsTab(),
-          5 => _buildSearchTab(),
-          6 => SyncAndProfilesView(controller: widget.controller),
+          4 => _buildPlatformsAndSourcesTab(),
+          5 => _buildDownloadsTab(),
+          6 => _buildSearchTab(),
+          7 => SyncAndProfilesView(controller: widget.controller),
           _ => SettingsAndIptvView(controller: widget.controller),
         };
 
@@ -105,21 +424,28 @@ class _HomeShellState extends State<HomeShell> {
         return Scaffold(
           appBar: AppBar(
             backgroundColor: AuraColors.bgSurface,
-            title: Text('AuraTV • ${widget.controller.syncService.activeProfile.name}'),
+            title: Text(
+              'AuraTV • ${widget.controller.syncService.activeProfile.name}',
+            ),
             actions: [
               IconButton(
-                tooltip: 'Ara',
+                tooltip: 'İndirilenler',
                 onPressed: () => setState(() => _tabIndex = 5),
+                icon: const Icon(Icons.download_for_offline_rounded),
+              ),
+              IconButton(
+                tooltip: 'Ara',
+                onPressed: () => setState(() => _tabIndex = 6),
                 icon: const Icon(Icons.search_rounded),
               ),
               IconButton(
                 tooltip: 'Cihaz Eşitleme & Profiller',
-                onPressed: () => setState(() => _tabIndex = 6),
+                onPressed: () => setState(() => _tabIndex = 7),
                 icon: const Icon(Icons.devices_rounded),
               ),
               IconButton(
                 tooltip: 'IPTV & Ayarlar',
-                onPressed: () => setState(() => _tabIndex = 7),
+                onPressed: () => setState(() => _tabIndex = _kSettingsTabIndex),
                 icon: const Icon(Icons.settings_rounded),
               ),
             ],
@@ -151,9 +477,9 @@ class _HomeShellState extends State<HomeShell> {
                 label: 'Diziler',
               ),
               NavigationDestination(
-                icon: Icon(Icons.download_for_offline_outlined),
-                selectedIcon: Icon(Icons.download_for_offline_rounded),
-                label: 'İndirilenler',
+                icon: Icon(Icons.apps_outlined),
+                selectedIcon: Icon(Icons.apps_rounded),
+                label: 'Platformlar',
               ),
             ],
           ),
@@ -168,6 +494,7 @@ class _HomeShellState extends State<HomeShell> {
       (icon: Icons.live_tv_outlined, activeIcon: Icons.live_tv_rounded, label: 'Canlı TV'),
       (icon: Icons.movie_outlined, activeIcon: Icons.movie_rounded, label: 'Filmler'),
       (icon: Icons.video_library_outlined, activeIcon: Icons.video_library_rounded, label: 'Diziler'),
+      (icon: Icons.apps_outlined, activeIcon: Icons.apps_rounded, label: 'Platformlar'),
       (icon: Icons.download_for_offline_outlined, activeIcon: Icons.download_for_offline_rounded, label: 'İndirilenler'),
       (icon: Icons.search_rounded, activeIcon: Icons.search_rounded, label: 'Ara'),
       (icon: Icons.devices_rounded, activeIcon: Icons.devices_rounded, label: 'Eşitle'),
@@ -249,7 +576,7 @@ class _HomeShellState extends State<HomeShell> {
                   ),
                   Text(
                     ctrl.hasIptvAccount
-                        ? '${ctrl.credentials!.name} bağlı • ${ctrl.movies.length} film, ${ctrl.series.length} dizi, ${ctrl.liveStreams.length} canlı kanal'
+                        ? '${ctrl.credentials?.name ?? 'Yedek M3U'} bağlı • ${ctrl.movies.length} film, ${ctrl.series.length} dizi, ${ctrl.liveStreams.length} canlı kanal'
                         : 'Henüz Xtream/IPTV hesabı eklenmedi • Açık Sinema seçkisini hemen deneyebilir veya IPTV bağlayabilirsiniz.',
                     style: const TextStyle(color: AuraColors.textSecondary),
                   ),
@@ -258,7 +585,7 @@ class _HomeShellState extends State<HomeShell> {
             ),
             if (!ctrl.hasIptvAccount)
               FilledButton.icon(
-                onPressed: () => setState(() => _tabIndex = 7),
+                onPressed: () => setState(() => _tabIndex = _kSettingsTabIndex),
                 icon: const Icon(Icons.add_link_rounded),
                 label: const Text('Xtream / IPTV Bağla'),
               )
@@ -278,6 +605,8 @@ class _HomeShellState extends State<HomeShell> {
         ),
         const SizedBox(height: 22),
 
+        _buildActiveLanRelayBanner(),
+
         if (continueList.isNotEmpty)
           _buildHorizontalSection(
             title: 'Kaldığın Yerden Devam Et',
@@ -293,17 +622,17 @@ class _HomeShellState extends State<HomeShell> {
             items: favList,
           ),
 
-        if (ctrl.movies.isNotEmpty)
+        if (ctrl.languageFilteredMovies.isNotEmpty)
           _buildHorizontalSection(
             title: 'Son Eklenen Filmler',
-            items: ctrl.movies.take(25).toList(),
+            items: ctrl.languageFilteredMovies.take(25).toList(),
             onSeeAll: () => setState(() => _tabIndex = 2),
           ),
 
-        if (ctrl.series.isNotEmpty)
+        if (ctrl.languageFilteredSeries.isNotEmpty)
           _buildHorizontalSection(
             title: 'Popüler Diziler',
-            items: ctrl.series.take(25).toList(),
+            items: ctrl.languageFilteredSeries.take(25).toList(),
             onSeeAll: () => setState(() => _tabIndex = 3),
           ),
 
@@ -356,7 +685,7 @@ class _HomeShellState extends State<HomeShell> {
           ),
           const SizedBox(height: 12),
           SizedBox(
-            height: 295,
+            height: 314,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: items.length,
@@ -366,6 +695,7 @@ class _HomeShellState extends State<HomeShell> {
                 final dlId = '${item.kind.name}_${item.id}';
                 return AuraPosterCard(
                   item: item,
+                  lowResourceMode: widget.controller.lowResourceMode,
                   progressRatio: progressLookup[item.id],
                   isDownloaded: widget.controller.downloads
                           .completedLocalPathFor(dlId) !=
@@ -395,7 +725,7 @@ class _HomeShellState extends State<HomeShell> {
             const Text('Canlı TV Kanalları için önce Xtream / M3U hesabınızı bağlayın.'),
             const SizedBox(height: 12),
             FilledButton.icon(
-              onPressed: () => setState(() => _tabIndex = 7),
+              onPressed: () => setState(() => _tabIndex = _kSettingsTabIndex),
               icon: const Icon(Icons.settings_rounded),
               label: const Text('IPTV Ayarlarına Git'),
             ),
@@ -407,12 +737,6 @@ class _HomeShellState extends State<HomeShell> {
     final folders = ctrl.languageFilteredLiveCategories;
     final langStreams = ctrl.languageFilteredLiveStreams;
     final availableLangs = ctrl.availableLiveLanguages;
-
-    // Her klasördeki kanal sayısını önceden hesapla
-    final countByCat = <String, int>{};
-    for (final s in langStreams) {
-      countByCat[s.categoryId] = (countByCat[s.categoryId] ?? 0) + 1;
-    }
 
     // Seçili klasör dil değiştiğinde artık listede yoksa klasör görünümüne dön
     final activeFolder = (_selectedLiveCat == null || _selectedLiveCat == '__ALL__')
@@ -455,7 +779,7 @@ class _HomeShellState extends State<HomeShell> {
                   ),
                 Text(
                   activeFolder != null
-                      ? '${activeFolder.cleanFolderName} (${countByCat[activeFolder.id] ?? 0})'
+                      ? '${activeFolder.cleanFolderName} (${ctrl.liveCountForCategory(activeFolder.id)})'
                       : (showingAllInLang
                           ? 'Tüm Kanallar (${langStreams.length})'
                           : 'Canlı TV Klasörleri (${folders.length})'),
@@ -528,19 +852,26 @@ class _HomeShellState extends State<HomeShell> {
                     onChanged: (v) => setState(() => _catalogFilter = v),
                   ),
                 ),
+                OutlinedButton.icon(
+                  onPressed: _promptManualRelayJoin,
+                  icon: const Icon(Icons.cast_connected_rounded, size: 18),
+                  label: const Text('Ortak Yayına Katıl'),
+                ),
               ],
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
+            _buildActiveLanRelayBanner(),
 
             // Eğer arama kutusuna yazı yazıldıysa veya bir klasörün içindeysek kanalları göster,
             // aksi halde düzenli Kategori Klasörlerini göster!
             Expanded(
               child: (!insideFolder && q.isEmpty && folders.isNotEmpty)
                   ? GridView.builder(
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(320),
                       gridDelegate:
                           const SliverGridDelegateWithMaxCrossAxisExtent(
-                        maxCrossAxisExtent: 260,
-                        mainAxisExtent: 112,
+                        maxCrossAxisExtent: 360,
+                        mainAxisExtent: 140,
                         crossAxisSpacing: 14,
                         mainAxisSpacing: 14,
                       ),
@@ -553,6 +884,7 @@ class _HomeShellState extends State<HomeShell> {
                                 '${MediaCategory.languageLabel(ctrl.liveLanguageFilter)} • ${langStreams.length} kanal',
                             icon: Icons.grid_view_rounded,
                             accentColor: AuraColors.accentCyan,
+                            lowResourceMode: ctrl.lowResourceMode,
                             onTap: () => setState(() {
                               _selectedLiveCat = '__ALL__';
                               _catalogFilter = '';
@@ -560,13 +892,14 @@ class _HomeShellState extends State<HomeShell> {
                           );
                         }
                         final folder = folders[idx - 1];
-                        final count = countByCat[folder.id] ?? 0;
+                        final count = ctrl.liveCountForCategory(folder.id);
                         final visual = _folderVisualFor(folder.cleanFolderName);
                         return _LiveFolderCard(
                           title: folder.cleanFolderName,
                           subtitle: '$count kanal',
                           icon: visual.icon,
                           accentColor: visual.color,
+                          lowResourceMode: ctrl.lowResourceMode,
                           onTap: () => setState(() {
                             _selectedLiveCat = folder.id;
                             _catalogFilter = '';
@@ -576,10 +909,9 @@ class _HomeShellState extends State<HomeShell> {
                     )
                   : Builder(
                       builder: (context) {
+                        // O(1) önceden indekslenmiş kategori erişimi
                         final baseList = activeFolder != null
-                            ? langStreams
-                                .where((i) => i.categoryId == activeFolder.id)
-                                .toList()
+                            ? ctrl.liveStreamsInCategory(activeFolder.id)
                             : langStreams;
                         final visibleStreams = q.isEmpty
                             ? baseList
@@ -599,10 +931,11 @@ class _HomeShellState extends State<HomeShell> {
                         }
 
                         return GridView.builder(
+                          scrollCacheExtent: const ScrollCacheExtent.pixels(320),
                           gridDelegate:
                               const SliverGridDelegateWithMaxCrossAxisExtent(
                             maxCrossAxisExtent: 185,
-                            mainAxisExtent: 250,
+                            mainAxisExtent: 268,
                             crossAxisSpacing: 14,
                             mainAxisSpacing: 14,
                           ),
@@ -612,9 +945,13 @@ class _HomeShellState extends State<HomeShell> {
                             return AuraPosterCard(
                               item: item,
                               height: 190,
+                              lowResourceMode: ctrl.lowResourceMode,
                               isFavorite:
                                   ctrl.syncService.isFavorite(item.id),
-                              onTap: () => _openItem(item),
+                              onTap: () => _openItem(
+                                item,
+                                livePlaylist: visibleStreams,
+                              ),
                             );
                           },
                         );
@@ -669,12 +1006,16 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget _buildCatalogTab({
     required String title,
+    required String allLabel,
     required List<MediaCategory> categories,
     required List<MediaItem> items,
+    required int Function(String catId) countForCat,
+    required List<MediaItem> Function(String catId) itemsForCat,
     required String? selectedCat,
     required ValueChanged<String?> onSelectCat,
   }) {
-    if (!widget.controller.hasIptvAccount) {
+    final ctrl = widget.controller;
+    if (!ctrl.hasIptvAccount) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -685,7 +1026,7 @@ class _HomeShellState extends State<HomeShell> {
             Text('$title için önce Xtream / M3U hesabınızı bağlayın.'),
             const SizedBox(height: 12),
             FilledButton.icon(
-              onPressed: () => setState(() => _tabIndex = 7),
+              onPressed: () => setState(() => _tabIndex = _kSettingsTabIndex),
               icon: const Icon(Icons.settings_rounded),
               label: const Text('IPTV Ayarlarına Git'),
             ),
@@ -694,124 +1035,250 @@ class _HomeShellState extends State<HomeShell> {
       );
     }
 
-    final catFiltered = selectedCat == null
-        ? items
-        : items.where((i) => i.categoryId == selectedCat).toList();
+    final activeFolder = (selectedCat == null || selectedCat == '__ALL__')
+        ? null
+        : categories.where((c) => c.id == selectedCat).firstOrNull;
+    final showingAll = selectedCat == '__ALL__';
+    final insideFolder = activeFolder != null || showingAll;
+    final availableLangs = ctrl.availableLiveLanguages;
     final q = _catalogFilter.trim().toLowerCase();
-    final filtered = q.isEmpty
-        ? catFiltered
-        : catFiltered
-            .where((i) =>
-                i.title.toLowerCase().contains(q) ||
-                i.categoryName.toLowerCase().contains(q))
-            .toList();
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 18, 24, 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '$title (${filtered.length})',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+    return PopScope(
+      canPop: !insideFolder,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && insideFolder) {
+          onSelectCat(null);
+        }
+      },
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 18, 24, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 12,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (insideFolder)
+                  FilledButton.tonalIcon(
+                    onPressed: () => onSelectCat(null),
+                    icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                    label: const Text('Klasörlere Dön'),
+                  ),
+                Text(
+                  activeFolder != null
+                      ? '${activeFolder.cleanFolderName} (${countForCat(activeFolder.id)})'
+                      : (showingAll
+                          ? '$title (${items.length})'
+                          : '$title Klasörleri (${categories.length})'),
                   style: const TextStyle(
                     fontSize: 24,
                     fontWeight: FontWeight.w800,
                   ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              SizedBox(
-                width: 240,
-                height: 42,
-                child: TextField(
-                  key: ValueKey('filter_$title'),
-                  decoration: const InputDecoration(
-                    prefixIcon: Icon(Icons.filter_list_rounded, size: 18),
-                    hintText: 'Hızlı filtrele...',
-                    contentPadding: EdgeInsets.symmetric(horizontal: 12),
-                  ),
-                  onChanged: (v) => setState(() => _catalogFilter = v),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          if (categories.isNotEmpty)
-            SizedBox(
-              height: 42,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      label: const Text('Tümü'),
-                      selected: selectedCat == null,
-                      onSelected: (_) => onSelectCat(null),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  decoration: BoxDecoration(
+                    color: AuraColors.bgElevated,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: AuraColors.accent.withValues(alpha: 0.45),
                     ),
                   ),
-                  ...categories.map(
-                    (c) => Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text(c.name),
-                        selected: selectedCat == c.id,
-                        onSelected: (_) => onSelectCat(c.id),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      value: availableLangs.contains(ctrl.liveLanguageFilter)
+                          ? ctrl.liveLanguageFilter
+                          : 'ALL',
+                      dropdownColor: AuraColors.bgElevated,
+                      icon: const Icon(
+                        Icons.language_rounded,
+                        size: 18,
+                        color: AuraColors.accentCyan,
                       ),
+                      items: availableLangs.map((code) {
+                        return DropdownMenuItem<String>(
+                          value: code,
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: Text(
+                              'Dil: ${MediaCategory.languageLabel(code)}',
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                      onChanged: (newCode) {
+                        if (newCode == null) return;
+                        onSelectCat(null);
+                        ctrl.setLiveLanguageFilter(newCode);
+                      },
                     ),
                   ),
-                ],
-              ),
+                ),
+                SizedBox(
+                  width: 240,
+                  height: 42,
+                  child: TextField(
+                    key: ValueKey('filter_${title}_${selectedCat ?? 'root'}'),
+                    decoration: InputDecoration(
+                      prefixIcon:
+                          const Icon(Icons.filter_list_rounded, size: 18),
+                      hintText: insideFolder
+                          ? 'Bu klasörde ara...'
+                          : '$title içinde hızlı ara...',
+                      contentPadding:
+                          const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    onChanged: (v) => setState(() => _catalogFilter = v),
+                  ),
+                ),
+              ],
             ),
-          const SizedBox(height: 16),
-          Expanded(
-            child: GridView.builder(
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: 185,
-                mainAxisExtent: 295,
-                crossAxisSpacing: 14,
-                mainAxisSpacing: 14,
-              ),
-              itemCount: filtered.length,
-              itemBuilder: (context, idx) {
-                final item = filtered[idx];
-                final dlId = '${item.kind.name}_${item.id}';
-                return AuraPosterCard(
-                  item: item,
-                  isDownloaded: widget.controller.downloads
-                          .completedLocalPathFor(dlId) !=
-                      null,
-                  isFavorite:
-                      widget.controller.syncService.isFavorite(item.id),
-                  onTap: () => _openItem(item),
-                );
-              },
+            const SizedBox(height: 16),
+            Expanded(
+              child: (!insideFolder && q.isEmpty && categories.isNotEmpty)
+                  ? GridView.builder(
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 360,
+                        mainAxisExtent: 140,
+                        crossAxisSpacing: 14,
+                        mainAxisSpacing: 14,
+                      ),
+                      itemCount: categories.length + 1,
+                      itemBuilder: (context, idx) {
+                        if (idx == 0) {
+                          return _LiveFolderCard(
+                            title: allLabel,
+                            subtitle:
+                                '${MediaCategory.languageLabel(ctrl.liveLanguageFilter)} • ${items.length} içerik',
+                            icon: Icons.grid_view_rounded,
+                            accentColor: AuraColors.accentCyan,
+                            lowResourceMode: ctrl.lowResourceMode,
+                            onTap: () => onSelectCat('__ALL__'),
+                          );
+                        }
+                        final cat = categories[idx - 1];
+                        final count = countForCat(cat.id);
+                        final visual = _folderVisualFor(cat.cleanFolderName);
+                        return _LiveFolderCard(
+                          title: cat.cleanFolderName,
+                          subtitle: '$count içerik',
+                          icon: visual.icon,
+                          accentColor: visual.color,
+                          lowResourceMode: ctrl.lowResourceMode,
+                          onTap: () => onSelectCat(cat.id),
+                        );
+                      },
+                    )
+                  : Builder(
+                      builder: (context) {
+                        final baseList = activeFolder != null
+                            ? itemsForCat(activeFolder.id)
+                            : items;
+                        final filtered = q.isEmpty
+                            ? baseList
+                            : baseList
+                                .where((i) =>
+                                    i.title.toLowerCase().contains(q) ||
+                                    i.categoryName.toLowerCase().contains(q))
+                                .toList();
+
+                        if (filtered.isEmpty) {
+                          return const Center(
+                            child: Text(
+                              'Bu filtreye uygun içerik bulunamadı.',
+                              style: TextStyle(color: AuraColors.textSecondary),
+                            ),
+                          );
+                        }
+
+                        return GridView.builder(
+                          scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+                          gridDelegate:
+                              const SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 185,
+                            mainAxisExtent: 314,
+                            crossAxisSpacing: 14,
+                            mainAxisSpacing: 14,
+                          ),
+                          itemCount: filtered.length,
+                          itemBuilder: (context, idx) {
+                            final item = filtered[idx];
+                            final dlId = '${item.kind.name}_${item.id}';
+                            return AuraPosterCard(
+                              item: item,
+                              lowResourceMode: ctrl.lowResourceMode,
+                              isDownloaded: ctrl.downloads
+                                      .completedLocalPathFor(dlId) !=
+                                  null,
+                              isFavorite:
+                                  ctrl.syncService.isFavorite(item.id),
+                              onTap: () => _openItem(item),
+                            );
+                          },
+                        );
+                      },
+                    ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildDownloadsTab() {
-    final tasks = widget.controller.downloads.tasks;
+    final dlMgr = widget.controller.downloads;
+    final tasks = dlMgr.tasks;
+    final hasPaused = tasks.any(
+      (t) =>
+          t.status == DownloadStatus.paused ||
+          t.status == DownloadStatus.failed,
+    );
     return Padding(
       padding: const EdgeInsets.all(24),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'Çevrimdışı İndirilenler',
-            style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+          Wrap(
+            spacing: 12,
+            runSpacing: 10,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Text(
+                'Çevrimdışı İndirilenler',
+                style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+              ),
+              if (tasks.isNotEmpty)
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    if (dlMgr.hasActiveOrQueued)
+                      OutlinedButton.icon(
+                        onPressed: dlMgr.pauseAllActiveAndQueued,
+                        icon: const Icon(Icons.pause_rounded, size: 18),
+                        label: const Text('Tüm Sırayı Duraklat'),
+                      ),
+                    if (hasPaused)
+                      FilledButton.tonalIcon(
+                        onPressed: dlMgr.resumeAllPaused,
+                        icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                        label: const Text('Sıradakileri Başlat'),
+                      ),
+                  ],
+                ),
+            ],
           ),
           const SizedBox(height: 6),
           const Text(
-            'İndirdiğiniz filmler ve dizi bölümleri internet bağlantısı olmadan doğrudan cihazınızdan oynatılır.',
+            'Çoklu bölüm ve sezon indirmeleri sunucuyu yormamak için kesin sırayla (1. bitince 2. başlayacak şekilde) tek tek indirilir.',
             style: TextStyle(color: AuraColors.textSecondary),
           ),
           const SizedBox(height: 18),
@@ -819,7 +1286,7 @@ class _HomeShellState extends State<HomeShell> {
             const Expanded(
               child: Center(
                 child: Text(
-                  'Henüz indirilmiş bir video yok. Herhangi bir film veya dizi detayından "Cihaza İndir" butonuna tıklayabilirsiniz.',
+                  'Henüz indirilmiş bir video yok. Herhangi bir film veya dizi detayından tek bölüm, seçili bölümler ya da tüm sezonu sırayla indirebilirsiniz.',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: AuraColors.textSecondary),
                 ),
@@ -831,10 +1298,11 @@ class _HomeShellState extends State<HomeShell> {
                 itemCount: tasks.length,
                 itemBuilder: (context, idx) {
                   final t = tasks[idx];
+                  final qPos = dlMgr.queuePositionFor(t.id);
                   final mbDone =
                       (t.receivedBytes / (1024 * 1024)).toStringAsFixed(1);
-                  final mbTotal = t.totalBytes > 0
-                      ? (t.totalBytes / (1024 * 1024)).toStringAsFixed(1)
+                  final totalStr = t.totalBytes > 0
+                      ? DownloadQualityOption.formatByteSize(t.totalBytes)
                       : '?';
 
                   return Card(
@@ -855,11 +1323,13 @@ class _HomeShellState extends State<HomeShell> {
                           Text(
                             switch (t.status) {
                               DownloadStatus.completed =>
-                                'Tamamlandı • $mbDone MB (Çevrimdışı Hazır)',
+                                'Tamamlandı • $totalStr (Çevrimdışı Hazır)',
                               DownloadStatus.downloading =>
-                                'İndiriliyor • $mbDone / $mbTotal MB (%${(t.progress * 100).round()})',
-                              DownloadStatus.paused => 'Duraklatıldı',
-                              DownloadStatus.queued => 'Sırada bekliyor...',
+                                'İndiriliyor • $mbDone MB / $totalStr (%${(t.progress * 100).round()})',
+                              DownloadStatus.paused =>
+                                'Duraklatıldı${t.totalBytes > 0 ? ' • $totalStr' : ''}',
+                              DownloadStatus.queued =>
+                                'Sırada bekliyor (#${qPos ?? 1})${t.totalBytes > 0 ? ' • $totalStr' : ''}',
                               DownloadStatus.failed =>
                                 'Hata: ${t.errorMessage ?? 'Bilinmeyen hata'}',
                             },
@@ -978,19 +1448,528 @@ class _HomeShellState extends State<HomeShell> {
                       crossAxisSpacing: 14,
                       mainAxisSpacing: 14,
                     ),
-                    itemCount: results.length,
-                    itemBuilder: (context, idx) {
-                      final item = results[idx];
-                      return AuraPosterCard(
-                        item: item,
-                        onTap: () => _openItem(item),
-                      );
-                    },
-                  ),
+                      itemCount: results.length,
+                      itemBuilder: (context, idx) {
+                        final item = results[idx];
+                        return AuraPosterCard(
+                          item: item,
+                          lowResourceMode: widget.controller.lowResourceMode,
+                          onTap: () => _openItem(item),
+                        );
+                      },
+                    ),
           ),
         ],
       ),
     );
+  }
+
+  Widget _buildPlatformsAndSourcesTab() {
+    final ctrl = widget.controller;
+    final buckets = ctrl.platformBuckets;
+    final viewingGlobalShowcase = _selectedPlatformId == '__GLOBAL_TVMAZE__';
+    final activeBucket =
+        (_selectedPlatformId == null || viewingGlobalShowcase)
+            ? null
+            : buckets.where((b) => b.id == _selectedPlatformId).firstOrNull;
+    final insideView = activeBucket != null || viewingGlobalShowcase;
+    final q = _catalogFilter.trim().toLowerCase();
+
+    return PopScope(
+      canPop: !insideView,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && insideView) {
+          setState(() {
+            _selectedPlatformId = null;
+            _platformKindFilter = 'ALL';
+            _catalogFilter = '';
+          });
+        }
+      },
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 18, 24, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 12,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (insideView)
+                  FilledButton.tonalIcon(
+                    onPressed: () => setState(() {
+                      _selectedPlatformId = null;
+                      _platformKindFilter = 'ALL';
+                      _catalogFilter = '';
+                    }),
+                    icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                    label: const Text('Platformlara Dön'),
+                  ),
+                Text(
+                  viewingGlobalShowcase
+                      ? 'Küresel Platform Vitrini (${ctrl.globalPlatformItems.length})'
+                      : (activeBucket != null
+                          ? '${activeBucket.name} (${activeBucket.items.length})'
+                          : 'Platformlar ve İnternet Kaynakları'),
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                if (!insideView) ...[
+                  FilledButton.tonalIcon(
+                    onPressed: _promptAddExternalSource,
+                    icon: const Icon(Icons.add_link_rounded, size: 18),
+                    label: const Text('Harici İnternet Kaynağı Ekle'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      setState(() {
+                        _selectedPlatformId = '__GLOBAL_TVMAZE__';
+                        _catalogFilter = '';
+                      });
+                      if (ctrl.globalPlatformItems.isEmpty) {
+                        ctrl.loadGlobalPlatformShowcase();
+                      }
+                    },
+                    icon: const Icon(Icons.public_rounded, size: 18),
+                    label: const Text('Küresel Platform Vitrini'),
+                  ),
+                ],
+                if (activeBucket != null &&
+                    activeBucket.id.startsWith('ext_'))
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final rawId = activeBucket.id.substring(4);
+                      await ctrl.removeExternalSource(rawId);
+                      if (mounted) {
+                        setState(() => _selectedPlatformId = null);
+                      }
+                    },
+                    icon: const Icon(
+                      Icons.delete_outline_rounded,
+                      size: 18,
+                      color: AuraColors.danger,
+                    ),
+                    label: const Text('Kaynağı Kaldır'),
+                  ),
+                if (insideView)
+                  SizedBox(
+                    width: 240,
+                    height: 42,
+                    child: TextField(
+                      key: ValueKey('plt_search_${_selectedPlatformId ?? ''}'),
+                      decoration: InputDecoration(
+                        prefixIcon:
+                            const Icon(Icons.search_rounded, size: 18),
+                        hintText: viewingGlobalShowcase
+                            ? 'Küresel katalogda ara...'
+                            : 'Bu platformda ara...',
+                        contentPadding:
+                            const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      onSubmitted: viewingGlobalShowcase
+                          ? (v) => ctrl.loadGlobalPlatformShowcase(query: v)
+                          : null,
+                      onChanged: (v) => setState(() => _catalogFilter = v),
+                    ),
+                  ),
+              ],
+            ),
+            if (activeBucket != null) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Tümü'),
+                    selected: _platformKindFilter == 'ALL',
+                    onSelected: (_) =>
+                        setState(() => _platformKindFilter = 'ALL'),
+                  ),
+                  ChoiceChip(
+                    label: const Text('Diziler'),
+                    selected: _platformKindFilter == 'SERIES',
+                    onSelected: (_) =>
+                        setState(() => _platformKindFilter = 'SERIES'),
+                  ),
+                  ChoiceChip(
+                    label: const Text('Filmler'),
+                    selected: _platformKindFilter == 'MOVIE',
+                    onSelected: (_) =>
+                        setState(() => _platformKindFilter = 'MOVIE'),
+                  ),
+                ],
+              ),
+            ] else if (!insideView) ...[
+              const SizedBox(height: 6),
+              const Text(
+                'Netflix, Disney+, Prime Video, BluTV/Max, Exxen, GAİN, tabii, Apple TV+ içerikleriniz ile eklediğiniz harici internet kaynakları (M3U / JSON) tek merkezde toplanır.',
+                style: TextStyle(color: AuraColors.textSecondary, fontSize: 13.5),
+              ),
+            ],
+            const SizedBox(height: 14),
+            Expanded(
+              child: !insideView
+                  ? GridView.builder(
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 360,
+                        mainAxisExtent: 140,
+                        crossAxisSpacing: 14,
+                        mainAxisSpacing: 14,
+                      ),
+                      itemCount: buckets.length + 1,
+                      itemBuilder: (context, idx) {
+                        if (idx == 0) {
+                          return _LiveFolderCard(
+                            title: 'Küresel Platform Vitrini (Netflix • HBO • Disney+ • Prime)',
+                            subtitle:
+                                'Popüler dizileri keşfet & kütüphanende eşleştir',
+                            icon: Icons.travel_explore_rounded,
+                            accentColor: AuraColors.accentCyan,
+                            lowResourceMode: ctrl.lowResourceMode,
+                            onTap: () {
+                              setState(() {
+                                _selectedPlatformId = '__GLOBAL_TVMAZE__';
+                                _catalogFilter = '';
+                              });
+                              if (ctrl.globalPlatformItems.isEmpty) {
+                                ctrl.loadGlobalPlatformShowcase();
+                              }
+                            },
+                          );
+                        }
+                        final b = buckets[idx - 1];
+                        return _LiveFolderCard(
+                          title: b.name,
+                          subtitle: b.subtitle,
+                          icon: b.id.startsWith('ext_')
+                              ? Icons.cloud_done_rounded
+                              : Icons.apps_rounded,
+                          accentColor: Color(b.colorHex),
+                          lowResourceMode: ctrl.lowResourceMode,
+                          onTap: () => setState(() {
+                            _selectedPlatformId = b.id;
+                            _platformKindFilter = 'ALL';
+                            _catalogFilter = '';
+                          }),
+                        );
+                      },
+                    )
+                  : viewingGlobalShowcase
+                      ? _buildGlobalShowcaseGrid()
+                      : Builder(
+                          builder: (context) {
+                            var list = activeBucket!.items;
+                            if (_platformKindFilter == 'SERIES') {
+                              list = list
+                                  .where((i) => i.kind == MediaKind.series)
+                                  .toList();
+                            } else if (_platformKindFilter == 'MOVIE') {
+                              list = list
+                                  .where((i) => i.kind != MediaKind.series)
+                                  .toList();
+                            }
+                            if (q.isNotEmpty) {
+                              list = list
+                                  .where(
+                                    (i) =>
+                                        i.title.toLowerCase().contains(q) ||
+                                        i.categoryName
+                                            .toLowerCase()
+                                            .contains(q),
+                                  )
+                                  .toList();
+                            }
+                            if (list.isEmpty) {
+                              return const Center(
+                                child: Text(
+                                  'Bu platform filtresinde içerik bulunamadı.',
+                                  style:
+                                      TextStyle(color: AuraColors.textSecondary),
+                                ),
+                              );
+                            }
+                            return GridView.builder(
+                              scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+                              gridDelegate:
+                                  const SliverGridDelegateWithMaxCrossAxisExtent(
+                                maxCrossAxisExtent: 185,
+                                mainAxisExtent: 314,
+                                crossAxisSpacing: 14,
+                                mainAxisSpacing: 14,
+                              ),
+                              itemCount: list.length,
+                              itemBuilder: (context, idx) {
+                                final item = list[idx];
+                                final dlId = '${item.kind.name}_${item.id}';
+                                return AuraPosterCard(
+                                  item: item,
+                                  lowResourceMode: ctrl.lowResourceMode,
+                                  isDownloaded: ctrl.downloads
+                                          .completedLocalPathFor(dlId) !=
+                                      null,
+                                  isFavorite:
+                                      ctrl.syncService.isFavorite(item.id),
+                                  onTap: () => _openItem(item),
+                                );
+                              },
+                            );
+                          },
+                        ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGlobalShowcaseGrid() {
+    final ctrl = widget.controller;
+    if (ctrl.isLoadingGlobalPlatforms) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final q = _catalogFilter.trim().toLowerCase();
+    final items = q.isEmpty
+        ? ctrl.globalPlatformItems
+        : ctrl.globalPlatformItems
+            .where(
+              (i) =>
+                  i.title.toLowerCase().contains(q) ||
+                  i.categoryName.toLowerCase().contains(q),
+            )
+            .toList();
+    if (items.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Küresel vitrin listesi boş veya arama sonucu bulunamadı.',
+              style: TextStyle(color: AuraColors.textSecondary),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.tonalIcon(
+              onPressed: () => ctrl.loadGlobalPlatformShowcase(
+                query: _catalogFilter,
+              ),
+              icon: const Icon(Icons.refresh_rounded),
+              label: const Text('Çevrimiçi Ara / Yenile'),
+            ),
+          ],
+        ),
+      );
+    }
+    return GridView.builder(
+      scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 185,
+        mainAxisExtent: 314,
+        crossAxisSpacing: 14,
+        mainAxisSpacing: 14,
+      ),
+      itemCount: items.length,
+      itemBuilder: (context, idx) {
+        final item = items[idx];
+        return AuraPosterCard(
+          item: item,
+          lowResourceMode: ctrl.lowResourceMode,
+          onTap: () => _openGlobalShowcaseItem(item),
+        );
+      },
+    );
+  }
+
+  Future<void> _openGlobalShowcaseItem(MediaItem showcaseItem) async {
+    final matches =
+        widget.controller.findCatalogMatchesForTitle(showcaseItem.title);
+    if (matches.length == 1) {
+      await _openItem(matches.first);
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AuraColors.bgSurface,
+        title: Text(
+          '${showcaseItem.title} (${showcaseItem.categoryName})',
+          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+        ),
+        content: SizedBox(
+          width: 460,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (showcaseItem.overview != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 14),
+                    child: Text(
+                      showcaseItem.overview!,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        height: 1.45,
+                        color: AuraColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                if (matches.isNotEmpty) ...[
+                  const Text(
+                    'Bağlı Kaynaklarınızda Bulunan Eşleşmeler:',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final m in matches)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(
+                        Icons.play_circle_fill_rounded,
+                        color: AuraColors.accentCyan,
+                      ),
+                      title: Text(m.title),
+                      subtitle: Text(m.categoryName),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        _openItem(m);
+                      },
+                    ),
+                ] else
+                  const Text(
+                    'Bu yapım şu an bağlı IPTV veya harici M3U/JSON listenizde eşleşmedi. Harici kaynak ekleyerek veya Açık Arşiv\'de arayarak kütüphanenizi genişletebilirsiniz.',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: AuraColors.textSecondary,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              widget.controller.searchPublicDomainArchive(showcaseItem.title);
+              setState(() {
+                _selectedPlatformId = 'plt_open_archive';
+                _catalogFilter = '';
+              });
+            },
+            child: const Text('Archive.org\'da Ara'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Kapat'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _promptAddExternalSource() async {
+    final nameCtrl = TextEditingController();
+    final urlCtrl = TextEditingController();
+    bool busy = false;
+    String? err;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: AuraColors.bgSurface,
+          title: const Text('Harici İnternet Kaynağı Ekle'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Herhangi bir yasal M3U / M3U8 çalma listesi veya JSON katalog bağlantısını ekleyerek Platformlar sekmesinde tek tıkla izleyebilirsiniz.',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: AuraColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Kaynak Adı (ör. Belgesel Arşivi / 2. Kaynak)',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: urlCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'M3U / M3U8 veya JSON Katalog URL\'si',
+                    errorText: err,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    ActionChip(
+                      avatar: const Icon(Icons.public_rounded, size: 16),
+                      label: const Text('Örnek: Açık Dünya Belgesel/TV (FTA)'),
+                      onPressed: () {
+                        nameCtrl.text = 'Açık Belgesel & Dünya TV';
+                        urlCtrl.text =
+                            'https://iptv-org.github.io/iptv/categories/documentary.m3u';
+                      },
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('İptal'),
+            ),
+            FilledButton.icon(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      if (urlCtrl.text.trim().isEmpty) {
+                        setDlg(() => err = 'Lütfen geçerli bir URL girin.');
+                        return;
+                      }
+                      setDlg(() {
+                        busy = true;
+                        err = null;
+                      });
+                      try {
+                        await widget.controller.addExternalSource(
+                          name: nameCtrl.text,
+                          url: urlCtrl.text,
+                        );
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setDlg(() {
+                            busy = false;
+                            err = 'Kaynak yüklenemedi: $e';
+                          });
+                        }
+                      }
+                    },
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: Text(busy ? 'Ekleniyor...' : 'Kaynağı Ekle'),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtrl.dispose();
+    urlCtrl.dispose();
   }
 }
 
@@ -999,6 +1978,7 @@ class _LiveFolderCard extends StatefulWidget {
   final String subtitle;
   final IconData icon;
   final Color accentColor;
+  final bool lowResourceMode;
   final VoidCallback onTap;
 
   const _LiveFolderCard({
@@ -1006,6 +1986,7 @@ class _LiveFolderCard extends StatefulWidget {
     required this.subtitle,
     required this.icon,
     required this.accentColor,
+    this.lowResourceMode = true,
     required this.onTap,
   });
 
@@ -1020,105 +2001,119 @@ class _LiveFolderCardState extends State<_LiveFolderCard> {
   @override
   Widget build(BuildContext context) {
     final highlighted = _focused || _hovered;
-    return FocusableActionDetector(
-      onShowFocusHighlight: (v) {
-        setState(() => _focused = v);
-        if (v) {
-          Scrollable.ensureVisible(
-            context,
-            alignment: 0.3,
-            duration: const Duration(milliseconds: 200),
-          );
-        }
-      },
-      onShowHoverHighlight: (v) => setState(() => _hovered = v),
-      actions: <Type, Action<Intent>>{
-        ActivateIntent: CallbackAction<ActivateIntent>(
-          onInvoke: (_) {
-            widget.onTap();
-            return null;
-          },
-        ),
-      },
-      child: InkWell(
+    final inner = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: AuraColors.bgSurface,
         borderRadius: BorderRadius.circular(16),
-        onTap: widget.onTap,
-        child: AnimatedScale(
-          scale: highlighted ? 1.03 : 1.0,
-          duration: const Duration(milliseconds: 140),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            decoration: BoxDecoration(
-              color: AuraColors.bgSurface,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: highlighted
-                    ? widget.accentColor
-                    : Colors.white.withValues(alpha: 0.08),
-                width: highlighted ? 2.2 : 1.0,
+        border: Border.all(
+          color: highlighted
+              ? widget.accentColor
+              : Colors.white.withValues(alpha: 0.08),
+          width: highlighted ? 2.2 : 1.0,
+        ),
+        boxShadow: (highlighted && !widget.lowResourceMode)
+            ? [
+                BoxShadow(
+                  color: widget.accentColor.withValues(alpha: 0.3),
+                  blurRadius: 14,
+                ),
+              ]
+            : null,
+      ),
+      child: Tooltip(
+        message: widget.title,
+        waitDuration: const Duration(milliseconds: 400),
+        child: Row(
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: widget.accentColor.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(12),
               ),
-              boxShadow: highlighted
-                  ? [
-                      BoxShadow(
-                        color: widget.accentColor.withValues(alpha: 0.3),
-                        blurRadius: 14,
-                      ),
-                    ]
-                  : null,
+              child: Icon(
+                widget.icon,
+                color: widget.accentColor,
+                size: 24,
+              ),
             ),
-            child: Row(
-              children: [
-                Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    color: widget.accentColor.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(12),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    widget.title,
+                    softWrap: true,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14.5,
+                      height: 1.22,
+                      fontWeight: FontWeight.w700,
+                      color: AuraColors.textPrimary,
+                    ),
                   ),
-                  child: Icon(
-                    widget.icon,
-                    color: widget.accentColor,
-                    size: 26,
+                  const SizedBox(height: 4),
+                  Text(
+                    widget.subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AuraColors.textSecondary,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        widget.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w700,
-                          color: AuraColors.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        widget.subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: AuraColors.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Icon(
-                  Icons.chevron_right_rounded,
-                  color: highlighted
-                      ? widget.accentColor
-                      : AuraColors.textSecondary,
-                ),
-              ],
+                ],
+              ),
             ),
+            const SizedBox(width: 4),
+            Icon(
+              Icons.chevron_right_rounded,
+              color:
+                  highlighted ? widget.accentColor : AuraColors.textSecondary,
+            ),
+          ],
+        ),
+      ),
+    );
+
+    return RepaintBoundary(
+      child: FocusableActionDetector(
+        onShowFocusHighlight: (v) {
+          setState(() => _focused = v);
+          if (v) {
+            Scrollable.ensureVisible(
+              context,
+              alignment: 0.3,
+              duration: widget.lowResourceMode
+                  ? const Duration(milliseconds: 80)
+                  : const Duration(milliseconds: 180),
+            );
+          }
+        },
+        onShowHoverHighlight: (v) => setState(() => _hovered = v),
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onTap();
+              return null;
+            },
           ),
+        },
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: widget.onTap,
+          child: widget.lowResourceMode
+              ? inner
+              : AnimatedScale(
+                  scale: highlighted ? 1.03 : 1.0,
+                  duration: const Duration(milliseconds: 140),
+                  child: inner,
+                ),
         ),
       ),
     );

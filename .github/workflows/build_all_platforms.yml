@@ -78,3 +78,37 @@ jobs:
             AuraTV-Phone-and-GoogleTV.apk
             SHA256-APK.txt
           retention-days: 14
+
+  publish-release:
+    name: Publish Direct APK & Windows ZIP Release
+    needs: [ build-windows, build-android-and-googletv ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    continue-on-error: true
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AuraTV-Windows-x64-Portable
+          path: win_dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: AuraTV-Android-Phone-and-GoogleTV-APK
+          path: apk_dist
+
+      - name: Package Windows Portable ZIP
+        run: |
+          cd win_dist
+          zip -r ../AuraTV-Windows-x64-Portable.zip .
+
+      - name: Update Latest GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.2.0
+          name: "AuraTV v1.2.0 (Hızlı Sürüm • PC + Telefon + Google TV)"
+          make_latest: true
+          files: |
+            apk_dist/AuraTV-Phone-and-GoogleTV.apk
+            apk_dist/SHA256-APK.txt
+            AuraTV-Windows-x64-Portable.zip

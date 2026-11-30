@@ -13,6 +13,7 @@ import '../models/media_models.dart';
 /// Kullanıcının açık onayı olmadan hiçbir dış sunucuya veri göndermez.
 class SecureVault {
   static const _kXtreamCreds = 'auratv_xtream_creds_v1';
+  static const _kSecondaryM3uUrl = 'auratv_secondary_m3u_v1';
   static const _kTmdbApiKey = 'auratv_tmdb_key_v1';
   static const _kOpenSubtitlesKey = 'auratv_opensub_key_v1';
   static const _kCloudSyncConfig = 'auratv_cloud_sync_v1';
@@ -69,6 +70,19 @@ class SecureVault {
       key: _kXtreamCreds,
       value: jsonEncode(creds.toJson()),
     );
+  }
+
+  Future<String?> loadSecondaryM3uUrl() async {
+    final v = await _secureStorage.read(key: _kSecondaryM3uUrl);
+    return (v == null || v.trim().isEmpty) ? null : v.trim();
+  }
+
+  Future<void> saveSecondaryM3uUrl(String? url) async {
+    if (url == null || url.trim().isEmpty) {
+      await _secureStorage.delete(key: _kSecondaryM3uUrl);
+    } else {
+      await _secureStorage.write(key: _kSecondaryM3uUrl, value: url.trim());
+    }
   }
 
   Future<String?> loadTmdbApiKey() async {

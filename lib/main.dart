@@ -10,8 +10,13 @@ void main() {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
 
+  // Düşük RAM'li telefonlar ve Android TV Box'lar için görsel önbellek tavanı (48 MB)
+  PaintingBinding.instance.imageCache.maximumSize = 110;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 48 * 1024 * 1024;
+
   final controller = AppController();
   controller.initialize();
+  controller.lanRelay.startDiscovery();
 
   runApp(AuraTvApp(controller: controller));
 }

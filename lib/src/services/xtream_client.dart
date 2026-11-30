@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io' show HttpClient, HttpHeaders;
+import 'dart:isolate';
 
 import 'package:dio/dio.dart';
 
@@ -113,6 +115,21 @@ class XtreamAndCatalogClient {
     final u = Uri.encodeComponent(creds.username.trim());
     final p = Uri.encodeComponent(creds.password);
 
+    if (list.length > 300) {
+      return Isolate.run(
+        () => _parseLiveItemsStatic(list, base, u, p, categoryNames),
+      );
+    }
+    return _parseLiveItemsStatic(list, base, u, p, categoryNames);
+  }
+
+  static List<MediaItem> _parseLiveItemsStatic(
+    List<dynamic> list,
+    String base,
+    String u,
+    String p,
+    Map<String, String> categoryNames,
+  ) {
     return list.map((raw) {
       final m = _asMap(raw);
       final streamId = '${m['stream_id'] ?? ''}';
@@ -125,7 +142,6 @@ class XtreamAndCatalogClient {
         categoryName: categoryNames[catId] ?? '',
         posterUrl: _cleanUrl(m['stream_icon']),
         epgChannelId: m['epg_channel_id']?.toString(),
-        // Çoğu Xtream/XUI paneli allowed_output_formats: ['ts'] kullandığı için doğrudan MPEG-TS ile başlar
         directStreamUrl: '$base/live/$u/$p/$streamId.ts',
       );
     }).where((i) => i.id.isNotEmpty).toList();
@@ -159,6 +175,21 @@ class XtreamAndCatalogClient {
     final u = Uri.encodeComponent(creds.username.trim());
     final p = Uri.encodeComponent(creds.password);
 
+    if (list.length > 300) {
+      return Isolate.run(
+        () => _parseVodItemsStatic(list, base, u, p, categoryNames),
+      );
+    }
+    return _parseVodItemsStatic(list, base, u, p, categoryNames);
+  }
+
+  static List<MediaItem> _parseVodItemsStatic(
+    List<dynamic> list,
+    String base,
+    String u,
+    String p,
+    Map<String, String> categoryNames,
+  ) {
     return list.map((raw) {
       final m = _asMap(raw);
       final streamId = '${m['stream_id'] ?? ''}';
@@ -207,6 +238,23 @@ class XtreamAndCatalogClient {
       final p = Uri.encodeComponent(creds.password);
       final url = '$base/movie/$u/$p/${item.id}.$ext';
 
+      final tech = _extractStreamTechInfo(info, ext);
+      int? resolvedBytes = tech.sizeBytes;
+      bool estimated = tech.isEstimated;
+
+      // Gerçek dosya boyutunu sunucudan HTTP Range (bytes=0-0 -> Content-Range) ile bayt hassasiyetinde sorgula
+      final probedBytes = await probeExactRemoteSizeBytes(url);
+      if (probedBytes != null && probedBytes > 0) {
+        resolvedBytes = probedBytes;
+        estimated = false;
+      } else if ((resolvedBytes == null || resolvedBytes <= 0) &&
+          tech.durationSecs != null &&
+          tech.durationSecs! > 0) {
+        // Sunucu Content-Range döndürmediyse süreden yaklaşık boyutu hesapla (~2.0 Mbps standart VOD akışı)
+        resolvedBytes = (2000 * 1000 ~/ 8) * tech.durationSecs!;
+        estimated = true;
+      }
+
       return item.copyWith(
         posterUrl: _cleanUrl(info['movie_image']) ?? item.posterUrl,
         backdropUrl: backdrop ?? item.backdropUrl,
@@ -217,6 +265,10 @@ class XtreamAndCatalogClient {
         directStreamUrl: url,
         directDownloadUrl: url,
         tmdbId: int.tryParse('${info['tmdb_id'] ?? ''}') ?? item.tmdbId,
+        sizeBytes: resolvedBytes,
+        isEstimatedSize: estimated,
+        qualityBadge: tech.qualityBadge,
+        durationSeconds: tech.durationSecs,
       );
     } catch (_) {
       return item;
@@ -228,7 +280,10 @@ class XtreamAndCatalogClient {
     String? categoryId,
     Map<String, String> categoryNames = const {},
   }) async {
-    if (creds.isM3uOnly) return const [];
+    if (creds.isM3uOnly) {
+      final all = await fetchM3uPlaylist(creds.m3uUrl!);
+      return all.where((i) => i.kind == MediaKind.series).toList();
+    }
     final res = await _dio.getUri<dynamic>(
       _apiUri(
         creds,
@@ -237,6 +292,18 @@ class XtreamAndCatalogClient {
       ),
     );
     final list = _asList(res.data);
+    if (list.length > 300) {
+      return Isolate.run(
+        () => _parseSeriesItemsStatic(list, categoryNames),
+      );
+    }
+    return _parseSeriesItemsStatic(list, categoryNames);
+  }
+
+  static List<MediaItem> _parseSeriesItemsStatic(
+    List<dynamic> list,
+    Map<String, String> categoryNames,
+  ) {
     return list.map((raw) {
       final m = _asMap(raw);
       final seriesId = '${m['series_id'] ?? ''}';
@@ -260,8 +327,47 @@ class XtreamAndCatalogClient {
 
   Future<SeriesDetails> fetchSeriesDetails(
     XtreamCredentials creds,
-    MediaItem seriesItem,
-  ) async {
+    MediaItem seriesItem, {
+    List<MediaItem> m3uSeriesPool = const [],
+  }) async {
+    if (creds.isM3uOnly || seriesItem.id.startsWith('m3u_')) {
+      final seasons = <int, List<EpisodeItem>>{};
+      final epRe =
+          RegExp(r's(\d{1,2})\s*e(\d{1,3})', caseSensitive: false);
+      final baseClean = seriesItem.title
+          .replaceAll(RegExp(r'\bs\d{1,2}\s*e\d{1,3}\b.*$', caseSensitive: false), '')
+          .trim()
+          .toLowerCase();
+      final related = m3uSeriesPool.where((cand) {
+        if (cand.id == seriesItem.id) return true;
+        if (baseClean.length < 3) return false;
+        return cand.title.toLowerCase().startsWith(baseClean);
+      }).toList();
+      final sourceList = related.isEmpty ? [seriesItem] : related;
+      var fallbackEp = 1;
+      for (final mItem in sourceList) {
+        final match = epRe.firstMatch(mItem.title);
+        final sNum = int.tryParse(match?.group(1) ?? '') ?? 1;
+        final eNum = int.tryParse(match?.group(2) ?? '') ?? fallbackEp++;
+        final url = mItem.directStreamUrl ?? mItem.directDownloadUrl;
+        final ext = (url != null && url.toLowerCase().endsWith('.mkv'))
+            ? 'mkv'
+            : 'mp4';
+        seasons.putIfAbsent(sNum, () => <EpisodeItem>[]).add(
+          EpisodeItem(
+            id: mItem.id,
+            seasonNumber: sNum,
+            episodeNumber: eNum,
+            title: mItem.title,
+            stillUrl: mItem.posterUrl,
+            containerExtension: ext,
+            directUrl: url,
+          ),
+        );
+      }
+      return SeriesDetails(series: seriesItem, seasons: seasons);
+    }
+
     final res = await _dio.getUri<dynamic>(
       _apiUri(
         creds,
@@ -290,6 +396,15 @@ class XtreamAndCatalogClient {
         final eNum = int.tryParse('${em['episode_num'] ?? '1'}') ?? 1;
         final ext = _nonEmpty('${em['container_extension'] ?? ''}', 'mp4');
         final epUrl = '$base/series/$u/$p/$epId.$ext';
+        final tech = _extractStreamTechInfo(epInfo, ext);
+        int? epBytes = tech.sizeBytes;
+        bool epEstimated = tech.isEstimated;
+        if ((epBytes == null || epBytes <= 0) &&
+            tech.durationSecs != null &&
+            tech.durationSecs! > 0) {
+          epBytes = (2000 * 1000 ~/ 8) * tech.durationSecs!;
+          epEstimated = true;
+        }
         final ep = EpisodeItem(
           id: epId,
           seasonNumber: sNum,
@@ -298,8 +413,12 @@ class XtreamAndCatalogClient {
           overview: _nonEmptyNullable(epInfo['plot']),
           stillUrl: _cleanUrl(epInfo['movie_image']),
           containerExtension: ext,
-          durationSeconds: int.tryParse('${epInfo['duration_secs'] ?? ''}'),
+          durationSeconds: tech.durationSecs,
           directUrl: epUrl,
+          sizeBytes: epBytes,
+          isEstimatedSize: epEstimated,
+          qualityBadge: tech.qualityBadge,
+          codecDetail: tech.codecDetail,
         );
         seasons.putIfAbsent(sNum, () => <EpisodeItem>[]).add(ep);
       }
@@ -397,7 +516,153 @@ class XtreamAndCatalogClient {
       );
       body = res.data ?? '';
     }
+    if (body.length > 120000) {
+      return Isolate.run(() => parseM3uContent(body));
+    }
     return parseM3uContent(body);
+  }
+
+  /// Harici bir internet kaynağından (M3U/M3U8 veya JSON/Stremio kataloğu) içerikleri çeker.
+  Future<List<MediaItem>> fetchExternalSourceItems(
+    ExternalSourceEntry source,
+  ) async {
+    final trimmed = source.url.trim();
+    if (trimmed.isEmpty) return const [];
+    final String body;
+    if (trimmed.startsWith('#EXTM3U') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      body = trimmed;
+    } else {
+      final res = await _dio.get<String>(
+        trimmed,
+        options: Options(responseType: ResponseType.plain),
+      );
+      body = res.data ?? '';
+    }
+
+    final left = body.trimLeft();
+    if (left.startsWith('{') || left.startsWith('[')) {
+      return _parseExternalJsonCatalog(left, source);
+    }
+
+    final parsed = body.length > 120000
+        ? await Isolate.run(() => parseM3uContent(body))
+        : parseM3uContent(body);
+    return [
+      for (var i = 0; i < parsed.length; i++)
+        MediaItem(
+          id: 'ext_${source.id}_$i',
+          title: parsed[i].title,
+          kind: parsed[i].kind,
+          categoryId: 'ext_${source.id}',
+          categoryName: parsed[i].categoryName.isNotEmpty
+              ? '${source.name} • ${parsed[i].categoryName}'
+              : source.name,
+          posterUrl: parsed[i].posterUrl,
+          epgChannelId: parsed[i].epgChannelId,
+          directStreamUrl: parsed[i].directStreamUrl,
+          directDownloadUrl: parsed[i].directDownloadUrl,
+          containerExtension: parsed[i].containerExtension,
+        ),
+    ];
+  }
+
+  static List<MediaItem> _parseExternalJsonCatalog(
+    String rawJson,
+    ExternalSourceEntry source,
+  ) {
+    try {
+      final decoded = jsonDecode(rawJson);
+      final List<dynamic> list;
+      if (decoded is List) {
+        list = decoded;
+      } else if (decoded is Map) {
+        list = _asList(decoded['metas'] ?? decoded['items'] ?? decoded['movies']);
+      } else {
+        return const [];
+      }
+      final out = <MediaItem>[];
+      for (var i = 0; i < list.length; i++) {
+        final m = _asMap(list[i]);
+        final title = '${m['name'] ?? m['title'] ?? ''}'.trim();
+        if (title.isEmpty) continue;
+        final streamUrl = _cleanUrl(m['url'] ?? m['streamUrl'] ?? m['directUrl']);
+        final typeStr = '${m['type'] ?? ''}'.toLowerCase();
+        final kind = typeStr == 'series'
+            ? MediaKind.series
+            : (typeStr == 'tv' || typeStr == 'live'
+                ? MediaKind.live
+                : MediaKind.movie);
+        out.add(
+          MediaItem(
+            id: 'ext_${source.id}_${m['id'] ?? i}',
+            title: title,
+            kind: kind,
+            categoryId: 'ext_${source.id}',
+            categoryName: source.name,
+            posterUrl: _cleanUrl(m['poster'] ?? m['posterUrl'] ?? m['logo']),
+            backdropUrl: _cleanUrl(m['background'] ?? m['backdrop']),
+            overview: _nonEmptyNullable(m['description'] ?? m['overview']),
+            year: _extractYear(title, m['releaseInfo'] ?? m['year']),
+            rating: _parseRating(m['imdbRating'] ?? m['rating']),
+            directStreamUrl: streamUrl,
+            directDownloadUrl: kind == MediaKind.live ? null : streamUrl,
+          ),
+        );
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Resmi açık TVMaze API üzerinden küresel dijital platform vitrinini (Netflix, HBO, Prime, Disney+, Apple TV+) getirir.
+  Future<List<MediaItem>> fetchGlobalPlatformCatalog({
+    String query = '',
+  }) async {
+    final trimmed = query.trim();
+    final uri = trimmed.isEmpty
+        ? Uri.https('api.tvmaze.com', '/shows', {'page': '0'})
+        : Uri.https('api.tvmaze.com', '/search/shows', {'q': trimmed});
+    final res = await _dio.getUri<dynamic>(uri);
+    final rawList = _asList(res.data);
+    final out = <MediaItem>[];
+
+    for (final entry in rawList) {
+      final entryMap = _asMap(entry);
+      final show = trimmed.isEmpty ? entryMap : _asMap(entryMap['show']);
+      final id = '${show['id'] ?? ''}';
+      final name = '${show['name'] ?? ''}'.trim();
+      if (id.isEmpty || name.isEmpty) continue;
+
+      final webCh = _asMap(show['webChannel']);
+      final netCh = _asMap(show['network']);
+      final platformName = _nonEmpty(
+        '${webCh['name'] ?? netCh['name'] ?? ''}',
+        'Küresel Platform',
+      );
+      final img = _asMap(show['image']);
+      final ratingMap = _asMap(show['rating']);
+      final rawSummary = '${show['summary'] ?? ''}'
+          .replaceAll(RegExp(r'<[^>]*>'), '')
+          .trim();
+
+      out.add(
+        MediaItem(
+          id: 'tvmaze_$id',
+          title: name,
+          kind: MediaKind.series,
+          categoryId: 'global_platform',
+          categoryName: platformName,
+          posterUrl: _cleanUrl(img['medium'] ?? img['original']),
+          backdropUrl: _cleanUrl(img['original']),
+          overview: rawSummary.isEmpty ? null : rawSummary,
+          rating: _parseRating(ratingMap['average']),
+          year: _extractYear(name, show['premiered']),
+        ),
+      );
+      if (out.length >= 80) break;
+    }
+    return out;
   }
 
   static List<MediaItem> parseM3uContent(String content) {
@@ -427,20 +692,32 @@ class XtreamAndCatalogClient {
           (line.startsWith('http://') || line.startsWith('https://'))) {
         index++;
         final lowerUrl = line.toLowerCase();
-        final isVod = lowerUrl.endsWith('.mp4') ||
-            lowerUrl.endsWith('.mkv') ||
-            lowerUrl.contains('/movie/');
+        final lowerGroup = pendingGroup.toLowerCase();
+        final titleVal = pendingTitle ?? 'Yayın $index';
+        final isSeries = lowerUrl.contains('/series/') ||
+            RegExp(r'\bs\d{1,2}\s*e\d{1,3}\b', caseSensitive: false)
+                .hasMatch(titleVal) ||
+            lowerGroup.contains('dizi') ||
+            lowerGroup.contains('series');
+        final isVod = !isSeries &&
+            (lowerUrl.contains('/movie/') ||
+                lowerUrl.endsWith('.mp4') ||
+                lowerUrl.endsWith('.mkv') ||
+                lowerUrl.endsWith('.avi'));
+        final kind = isSeries
+            ? MediaKind.series
+            : (isVod ? MediaKind.movie : MediaKind.live);
         items.add(
           MediaItem(
             id: 'm3u_$index',
-            title: pendingTitle ?? 'Yayın $index',
-            kind: isVod ? MediaKind.movie : MediaKind.live,
+            title: titleVal,
+            kind: kind,
             categoryId: pendingGroup,
             categoryName: pendingGroup,
             posterUrl: _cleanUrl(pendingLogo),
             epgChannelId: pendingTvgId,
             directStreamUrl: line,
-            directDownloadUrl: isVod ? line : null,
+            directDownloadUrl: (isVod || isSeries) ? line : null,
           ),
         );
         pendingTitle = null;
@@ -603,7 +880,320 @@ class XtreamAndCatalogClient {
     );
   }
 
-  // --- Güvenli JSON Yardımcıları ---
+  /// İndirme öncesi mevcut tüm kalite seçeneklerini, çözünürlük ve dosya boyutlarını sorgular.
+  Future<List<DownloadQualityOption>> probeDownloadQualities({
+    XtreamCredentials? creds,
+    required MediaItem item,
+    EpisodeItem? episode,
+    List<MediaItem> siblingMovies = const [],
+  }) async {
+    final options = <DownloadQualityOption>[];
+
+    // 1. Internet Archive (archive.org) çoklu kalite MP4/MKV dosyaları
+    if (item.id.startsWith('ia_')) {
+      try {
+        final identifier = item.id.substring(3);
+        final res = await _dio.getUri<dynamic>(
+          Uri.https('archive.org', '/metadata/$identifier'),
+        );
+        final root = _asMap(res.data);
+        final files = _asList(root['files']);
+        for (final rawFile in files) {
+          final fm = _asMap(rawFile);
+          final name = '${fm['name'] ?? ''}';
+          final lower = name.toLowerCase();
+          if ((lower.endsWith('.mp4') || lower.endsWith('.mkv')) &&
+              !lower.contains('_sample')) {
+            final sizeB = int.tryParse('${fm['size'] ?? ''}');
+            final height = int.tryParse('${fm['height'] ?? ''}');
+            final ext = lower.endsWith('.mkv') ? 'mkv' : 'mp4';
+            final encoded = name.split('/').map(Uri.encodeComponent).join('/');
+            final url = 'https://archive.org/download/$identifier/$encoded';
+            final qLabel = height != null && height >= 1000
+                ? '1080p Full HD'
+                : (height != null && height >= 700
+                    ? '720p HD'
+                    : (lower.contains('512kb')
+                        ? '480p Veri Tasarrufu'
+                        : 'Standart Kalite (${ext.toUpperCase()})'));
+            options.add(
+              DownloadQualityOption(
+                label: qLabel,
+                detail: name,
+                url: url,
+                extension: ext,
+                sizeBytes: sizeB,
+              ),
+            );
+          }
+        }
+        if (options.isNotEmpty) return options;
+      } catch (_) {}
+    }
+
+    final primaryUrl = episode?.directUrl ??
+        item.directDownloadUrl ??
+        item.directStreamUrl;
+    if (primaryUrl == null || primaryUrl.isEmpty) return options;
+
+    // 2. HLS (.m3u8) uyarlanabilir kalite katmanları varsa ayrıştır
+    if (primaryUrl.toLowerCase().contains('.m3u8')) {
+      try {
+        final res = await _dio.get<String>(
+          primaryUrl,
+          options: Options(responseType: ResponseType.plain),
+        );
+        final body = res.data ?? '';
+        if (body.contains('#EXT-X-STREAM-INF')) {
+          final lines = const LineSplitter().convert(body);
+          final baseUri = Uri.parse(primaryUrl);
+          for (var i = 0; i < lines.length - 1; i++) {
+            final line = lines[i].trim();
+            if (line.startsWith('#EXT-X-STREAM-INF:')) {
+              final nextUrl = lines[i + 1].trim();
+              if (nextUrl.isEmpty || nextUrl.startsWith('#')) continue;
+              final resMatch =
+                  RegExp(r'RESOLUTION=(\d+)x(\d+)').firstMatch(line);
+              final bwMatch = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+              final h = int.tryParse(resMatch?.group(2) ?? '');
+              final bw = int.tryParse(bwMatch?.group(1) ?? '');
+              final resolved = baseUri.resolve(nextUrl).toString();
+              options.add(
+                DownloadQualityOption(
+                  label: h != null ? '${h}p Kalite' : 'Akış Katmanı',
+                  detail: bw != null
+                      ? '${(bw / 1000000).toStringAsFixed(1)} Mbps HLS'
+                      : 'HLS Akışı',
+                  url: resolved,
+                  extension: 'ts',
+                ),
+              );
+            }
+          }
+          if (options.isNotEmpty) return options;
+        }
+      } catch (_) {}
+    }
+
+    // 3. Xtream VOD veya Dizi Bölümü için sunucudan gerçek çözünürlük, codec ve bayt boyutunu al
+    final primaryExt =
+        episode?.containerExtension ?? item.containerExtension ?? 'mp4';
+    String resBadge =
+        episode?.qualityBadge ?? item.qualityBadge ?? 'Orijinal Kaynak Kalitesi';
+    String codecDetail =
+        episode?.codecDetail ?? primaryExt.toUpperCase();
+    int? exactBytes = episode?.sizeBytes ?? item.sizeBytes;
+    bool isEstimated = episode != null
+        ? episode.isEstimatedSize
+        : item.isEstimatedSize;
+    int? knownDurationSecs = episode?.durationSeconds ?? item.durationSeconds;
+
+    if (creds != null &&
+        !creds.isM3uOnly &&
+        item.kind == MediaKind.movie &&
+        episode == null) {
+      try {
+        final res = await _dio.getUri<dynamic>(
+          _apiUri(creds, action: 'get_vod_info', extra: {'vod_id': item.id}),
+        );
+        final info = _asMap(_asMap(res.data)['info']);
+        final tech = _extractStreamTechInfo(info, primaryExt);
+        if (tech.qualityBadge != null) resBadge = tech.qualityBadge!;
+        codecDetail = tech.codecDetail;
+        knownDurationSecs ??= tech.durationSecs;
+        if (tech.sizeBytes != null && tech.sizeBytes! > 0) {
+          exactBytes = tech.sizeBytes;
+          isEstimated = tech.isEstimated;
+        }
+      } catch (_) {}
+    }
+
+    // HTTP Range (bytes=0-0 -> Content-Range) ile depolama sunucusundan tam bayt boyutunu doğrula
+    final rangedBytes = await probeExactRemoteSizeBytes(primaryUrl);
+    if (rangedBytes != null && rangedBytes > 0) {
+      exactBytes = rangedBytes;
+      isEstimated = false;
+    } else if ((exactBytes == null || exactBytes <= 0) &&
+        knownDurationSecs != null &&
+        knownDurationSecs > 0) {
+      exactBytes = (2000 * 1000 ~/ 8) * knownDurationSecs;
+      isEstimated = true;
+    }
+
+    options.add(
+      DownloadQualityOption(
+        label: resBadge,
+        detail: codecDetail,
+        url: primaryUrl,
+        extension: primaryExt,
+        sizeBytes: exactBytes,
+        isEstimatedSize: isEstimated,
+      ),
+    );
+
+    // Katalogda aynı filmin farklı kalite/dil sürümleri varsa (ör. 4K / 1080p / Dublaj / Altyazılı) onları da ekle
+    if (episode == null && siblingMovies.isNotEmpty) {
+      final baseClean = _normalizeTitleForMatch(item.title);
+      if (baseClean.length >= 4) {
+        for (final sib in siblingMovies) {
+          if (sib.id == item.id) continue;
+          final sibUrl = sib.directDownloadUrl ?? sib.directStreamUrl;
+          if (sibUrl == null) continue;
+          if (_normalizeTitleForMatch(sib.title) == baseClean) {
+            final sibSize = await probeExactRemoteSizeBytes(sibUrl);
+            options.add(
+              DownloadQualityOption(
+                label: sib.title,
+                detail:
+                    '${sib.categoryName} • ${(sib.containerExtension ?? 'mp4').toUpperCase()}',
+                url: sibUrl,
+                extension: sib.containerExtension ?? 'mp4',
+                sizeBytes: sibSize,
+              ),
+            );
+            if (options.length >= 5) break;
+          }
+        }
+      }
+    }
+
+    return options;
+  }
+
+  /// Xtream / XUI depolama sunucuları HEAD isteklerinde Content-Length: 0 döndürdüğü için
+  /// önce GET + Range: bytes=0-0 ile Content-Range toplam boyutunu (yalnızca 1 bayt okuyup kapatarak) alır.
+  Future<int?> probeExactRemoteSizeBytes(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return null;
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 6);
+    try {
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.userAgentHeader, 'AuraTV/1.0 (LibMPV)');
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+      req.followRedirects = true;
+      req.maxRedirects = 6;
+
+      final res = await req.close().timeout(const Duration(seconds: 7));
+      // 1) Content-Range: bytes 0-0/1273335134
+      final cr = res.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+      final slashMatch = RegExp(r'/(\d+)\s*$').firstMatch(cr);
+      if (slashMatch != null) {
+        final total = int.tryParse(slashMatch.group(1)!);
+        if (total != null && total > 1024) return total;
+      }
+
+      // 2) Accept-Ranges: 0-1273335134 (bazı Nginx VOD kenar sunucuları)
+      final ar = res.headers.value(HttpHeaders.acceptRangesHeader) ?? '';
+      final arMatch = RegExp(r'^0-(\d+)$').firstMatch(ar.trim());
+      if (arMatch != null) {
+        final total = int.tryParse(arMatch.group(1)!);
+        if (total != null && total > 1024) return total;
+      }
+
+      // 3) Range desteklemeyen sunucu doğrudan 200 OK + tam Content-Length döndürdüyse
+      if (res.statusCode == 200 && res.contentLength > 1024) {
+        return res.contentLength;
+      }
+    } catch (_) {
+      // Yedek olarak standart HEAD dene
+    } finally {
+      client.close(force: true);
+    }
+
+    try {
+      final headRes = await _dio.head<void>(
+        url,
+        options: Options(
+          followRedirects: true,
+          sendTimeout: const Duration(seconds: 5),
+          receiveTimeout: const Duration(seconds: 5),
+        ),
+      );
+      final lenStr = headRes.headers.value(Headers.contentLengthHeader);
+      final parsed = lenStr != null ? int.tryParse(lenStr) : null;
+      if (parsed != null && parsed > 1024) return parsed;
+    } catch (_) {}
+    return null;
+  }
+
+  static ({
+    String? qualityBadge,
+    String codecDetail,
+    int? sizeBytes,
+    bool isEstimated,
+    int? durationSecs,
+  }) _extractStreamTechInfo(Map<String, dynamic> info, String ext) {
+    final video = _asMap(info['video']);
+    final audio = _asMap(info['audio']);
+    final vTags = _asMap(video['tags']);
+    final aTags = _asMap(audio['tags']);
+
+    final width = int.tryParse('${video['width'] ?? ''}');
+    final height = int.tryParse('${video['height'] ?? ''}');
+    final codec = '${video['codec_name'] ?? ''}'.toUpperCase();
+    final bitrateKbps = int.tryParse('${info['bitrate'] ?? ''}');
+
+    int? durSecs = int.tryParse('${info['duration_secs'] ?? ''}');
+    if (durSecs == null || durSecs <= 0) {
+      final runMin = int.tryParse('${info['episode_run_time'] ?? ''}');
+      if (runMin != null && runMin > 0) {
+        durSecs = runMin * 60;
+      }
+    }
+
+    String? badge;
+    if (width != null && width >= 3000) {
+      badge = '4K Ultra HD (${width}x${height ?? 2160})';
+    } else if ((width != null && width >= 1800) ||
+        (height != null && height >= 1000)) {
+      badge = '1080p Full HD (${width ?? 1920}x${height ?? 1080})';
+    } else if ((width != null && width >= 1200) ||
+        (height != null && height >= 700)) {
+      badge = '720p HD (${width ?? 1280}x${height ?? 720})';
+    } else if (height != null && height > 0) {
+      badge = '${height}p SD (${width ?? 854}x$height)';
+    }
+
+    final detailParts = <String>[
+      if (codec.isNotEmpty) codec,
+      ext.toUpperCase(),
+      if (bitrateKbps != null && bitrateKbps > 0)
+        '${(bitrateKbps / 1000).toStringAsFixed(1)} Mbps',
+    ];
+    final codecDetail = detailParts.join(' • ');
+
+    final vTagBytes = int.tryParse('${vTags['NUMBER_OF_BYTES'] ?? ''}') ?? 0;
+    final aTagBytes = int.tryParse('${aTags['NUMBER_OF_BYTES'] ?? ''}') ?? 0;
+    int? computedBytes;
+    bool estimated = false;
+
+    if (vTagBytes > 0) {
+      computedBytes = vTagBytes + aTagBytes;
+    } else if (bitrateKbps != null &&
+        durSecs != null &&
+        bitrateKbps > 0 &&
+        durSecs > 0) {
+      computedBytes = (bitrateKbps * 1000 ~/ 8) * durSecs;
+    }
+
+    return (
+      qualityBadge: badge,
+      codecDetail: codecDetail,
+      sizeBytes: computedBytes,
+      isEstimated: estimated,
+      durationSecs: durSecs,
+    );
+  }
+
+  static String _normalizeTitleForMatch(String title) {
+    return title
+        .toLowerCase()
+        .replaceAll(RegExp(r'\b(4k|uhd|1080p|720p|480p|fhd|hd|tr|dublaj|altyaz[iı]l[iı])\b'), '')
+        .replaceAll(RegExp(r'[^a-z0-9ğüşöçı]'), '')
+        .trim();
+  }
 
   static Map<String, dynamic> _asMap(Object? data) {
     if (data is Map<String, dynamic>) return data;

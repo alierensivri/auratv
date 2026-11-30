@@ -517,9 +517,11 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
   final _userCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
   final _m3uCtrl = TextEditingController();
+  final _secondaryM3uCtrl = TextEditingController();
   final _tmdbCtrl = TextEditingController();
   final _openSubCtrl = TextEditingController();
   bool _saving = false;
+  bool _savingSecondary = false;
 
   @override
   void initState() {
@@ -532,6 +534,7 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
       _passCtrl.text = creds.password;
       _m3uCtrl.text = creds.m3uUrl ?? '';
     }
+    _secondaryM3uCtrl.text = widget.controller.secondaryM3uUrl ?? '';
     _loadApiKeys();
   }
 
@@ -552,6 +555,7 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
     _userCtrl.dispose();
     _passCtrl.dispose();
     _m3uCtrl.dispose();
+    _secondaryM3uCtrl.dispose();
     _tmdbCtrl.dispose();
     _openSubCtrl.dispose();
     super.dispose();
@@ -732,6 +736,159 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
                         icon: const Icon(Icons.delete_outline_rounded),
                         label: const Text('Hesabı Kaldır'),
                       ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        // Çoklu Ekran (Google TV + Telefon Aynı Anda İzleme) & Yedek Hat Kartı
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(
+                      Icons.cast_connected_rounded,
+                      color: AuraColors.accentCyan,
+                    ),
+                    SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Çoklu Ekran (Google TV + Telefon Aynı Anda İzleme)',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: widget.controller.lowResourceMode,
+                  onChanged: (val) async {
+                    await widget.controller.setLowResourceMode(val);
+                    if (mounted) setState(() {});
+                  },
+                  title: const Text(
+                    'Düşük Donanım / Maksimum Hız Modu (Yavaş Android Box & Telefonlar İçin)',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: const Text(
+                    'RAM/GPU tüketen gölge efektlerini kapatır, afişleri küçülterek belleğe alır ve yerel önbellekle anında açılış + hızlı kanal geçişi sağlar.',
+                  ),
+                ),
+                const Divider(height: 18),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: widget.controller.lanRelay.relayEnabledPref,
+                  onChanged: (val) async {
+                    await widget.controller.setLanRelayEnabled(val);
+                    if (mounted) setState(() {});
+                  },
+                  title: const Text(
+                    'Ev İçi Ortak Yayın Rölesi (Aynı Yayını Tek Hatla Çoklu Cihazda İzle)',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: const Text(
+                    'Açık olduğunda Google TV / PC sunucudan tek 1 bağlantı çeker ve aynı Wi-Fi ağındaki telefonunuza yayını kesintisiz paylaştırır.',
+                  ),
+                ),
+                const Divider(height: 22),
+                const Text(
+                  'Farklı Bir Kanalı Aynı Anda İzlemek İçin 2. / Yedek M3U Listesi',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Ana IPTV paketiniz tek bağlantılıysa (1/1), Google TV açıkken telefondan TV\'yi kesmeden farklı kanal izlemek için buraya ikinci bir M3U linki ekleyebilir veya ücretsiz açık ulusal kanalları yükleyebilirsiniz.',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: AuraColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _secondaryM3uCtrl,
+                  decoration: const InputDecoration(
+                    labelText:
+                        'Yedek M3U Linki (Ana aboneliğinizden bağımsız çalışır)',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: _savingSecondary
+                          ? null
+                          : () async {
+                              setState(() => _savingSecondary = true);
+                              try {
+                                await widget.controller.saveSecondaryM3u(
+                                  _secondaryM3uCtrl.text,
+                                );
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Yedek kanal listesi kaydedildi (Canlı TV > Yedek / Açık Kanallar klasörü).',
+                                      ),
+                                    ),
+                                  );
+                                }
+                              } finally {
+                                if (mounted) {
+                                  setState(() => _savingSecondary = false);
+                                }
+                              }
+                            },
+                      icon: const Icon(Icons.save_rounded, size: 18),
+                      label: Text(
+                        _savingSecondary
+                            ? 'Yükleniyor...'
+                            : 'Yedek Listeyi Kaydet',
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _savingSecondary
+                          ? null
+                          : () async {
+                              _secondaryM3uCtrl.text =
+                                  AppController.kPublicTurkishFtaM3uUrl;
+                              setState(() => _savingSecondary = true);
+                              try {
+                                await widget.controller.saveSecondaryM3u(
+                                  AppController.kPublicTurkishFtaM3uUrl,
+                                );
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Açık Türkiye kanalları yedek klasör olarak eklendi!',
+                                      ),
+                                    ),
+                                  );
+                                }
+                              } finally {
+                                if (mounted) {
+                                  setState(() => _savingSecondary = false);
+                                }
+                              }
+                            },
+                      icon: const Icon(Icons.public_rounded, size: 18),
+                      label: const Text(
+                        'Açık Ulusal Kanalları (FTA) Yedek Olarak Yükle',
+                      ),
+                    ),
                   ],
                 ),
               ],
