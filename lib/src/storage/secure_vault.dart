@@ -20,6 +20,8 @@ class SecureVault {
 
   final FlutterSecureStorage _secureStorage;
   Directory? _supportDir;
+  final Map<String, Future<void>> _writeChains = {};
+  int _tmpCounter = 0;
 
   SecureVault({
     FlutterSecureStorage? secureStorage,
@@ -179,11 +181,37 @@ class SecureVault {
     }
   }
 
-  Future<void> writeJsonMap(String fileName, Map<String, dynamic> data) async {
+  Future<void> writeJsonMap(String fileName, Map<String, dynamic> data) {
+    final encoded = jsonEncode(data);
+    final prev = _writeChains[fileName] ?? Future<void>.value();
+    final next = prev.catchError((_) {}).then(
+          (_) => _writeSerialized(fileName, encoded),
+        );
+    _writeChains[fileName] = next;
+    return next;
+  }
+
+  Future<void> _writeSerialized(String fileName, String encoded) async {
     final dir = await getSupportDirectory();
     final targetPath = '${dir.path}${Platform.pathSeparator}$fileName';
-    final tmpFile = File('$targetPath.tmp');
-    await tmpFile.writeAsString(jsonEncode(data), flush: true);
-    await tmpFile.rename(targetPath);
+    final seq = ++_tmpCounter;
+    final tmpFile = File('$targetPath.$seq.tmp');
+    await tmpFile.writeAsString(encoded, flush: true);
+
+    for (var attempt = 0; attempt < 5; attempt++) {
+      try {
+        await tmpFile.rename(targetPath);
+        return;
+      } catch (_) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+    }
+    // Windows Defender geçici kilit tutarsa doğrudan hedef dosyaya yazıp geçiciyi sil
+    await File(targetPath).writeAsString(encoded, flush: true);
+    if (await tmpFile.exists()) {
+      try {
+        await tmpFile.delete();
+      } catch (_) {}
+    }
   }
 }

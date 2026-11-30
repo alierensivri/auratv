@@ -214,7 +214,12 @@ class DownloadManager extends ChangeNotifier {
   Future<void> _startDownloadInternal(DownloadTaskItem item) async {
     final cancelToken = CancelToken();
     _activeTokens[item.id] = cancelToken;
-    _updateItem(item.id, (old) => old.copyWith(status: DownloadStatus.downloading));
+    _updateItem(
+      item.id,
+      (old) => old.copyWith(status: DownloadStatus.downloading),
+      persist: false,
+    );
+    await _persist();
 
     final partPath = '${item.localFilePath}.part';
     var lastNotifyMs = 0;
