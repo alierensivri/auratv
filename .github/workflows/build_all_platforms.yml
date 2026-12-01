@@ -228,8 +228,8 @@ jobs:
       - name: Update Latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.1
-          name: "AuraTV v1.3.1 (Google TV D-Pad Arama Odak Düzeltmesi • PC + Telefon + Google TV)"
+          tag_name: v1.3.2
+          name: "AuraTV v1.3.2 (Android & Google TV Canlı TV Oynatma, TLS/SW Çözücü ve Hata Teşhisi • PC + Telefon + Google TV)"
           make_latest: true
           files: |
             apk_dist/AuraTV-Phone-and-GoogleTV.apk

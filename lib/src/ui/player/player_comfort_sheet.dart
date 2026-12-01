@@ -379,7 +379,42 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                     const Divider(height: 24),
                   ],
 
-                  // 2. Ekran Oranı & Gece Modu
+                  // 2. Video Çözücü (Donanım / Yazılım SW)
+                  const Text(
+                    'Çözücü (Donanım / Yazılım)',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: VideoDecoderMode.values.map((mode) {
+                      return ChoiceChip(
+                        label: Text('Çözücü: ${mode.label}'),
+                        tooltip: mode.description,
+                        selected: _prefs.decoderMode == mode,
+                        onSelected: (_) => _updatePrefs(
+                          _prefs.copyWith(decoderMode: mode),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      _prefs.decoderMode.description,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AuraColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                  const Divider(height: 24),
+
+                  // 3. Ekran Oranı & Gece Modu
                   const Text(
                     'Ekran Oranı ve Ses Konforu',
                     style: TextStyle(

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -62,7 +63,33 @@ enum VideoAspectMode {
   }
 }
 
-/// Oynatıcı tampon, altyazı görünümü, gece modu ve ekran oranı tercihleri.
+/// Video çözücü tercihi (Android donanım / yazılım geçişi için).
+enum VideoDecoderMode {
+  auto(
+    label: 'Otomatik',
+    mpvHwdec: 'auto-safe',
+    description:
+        'Güvenli donanım çözücü; siyah ekran veya hata durumunda yazılıma düşer',
+  ),
+  software(
+    label: 'Yazılım (SW)',
+    mpvHwdec: 'no',
+    description:
+        'Uyumsuz canlı yayınlarda donanım hatasını önleyen yazılımsal çözücü',
+  );
+
+  final String label;
+  final String mpvHwdec;
+  final String description;
+
+  const VideoDecoderMode({
+    required this.label,
+    required this.mpvHwdec,
+    required this.description,
+  });
+}
+
+/// Oynatıcı tampon, altyazı görünümü, gece modu, çözücü ve ekran oranı tercihleri.
 class PlayerComfortPrefs {
   static const _kPrefsFile = 'player_prefs_v1.json';
 
@@ -72,6 +99,7 @@ class PlayerComfortPrefs {
   final bool subtitleBackgroundBox;
   final bool nightModeAudio;
   final VideoAspectMode aspectMode;
+  final VideoDecoderMode decoderMode;
 
   const PlayerComfortPrefs({
     this.liveBufferProfile = LiveBufferProfile.lowLatency,
@@ -80,6 +108,7 @@ class PlayerComfortPrefs {
     this.subtitleBackgroundBox = true,
     this.nightModeAudio = false,
     this.aspectMode = VideoAspectMode.fit,
+    this.decoderMode = VideoDecoderMode.auto,
   });
 
   PlayerComfortPrefs copyWith({
@@ -89,6 +118,7 @@ class PlayerComfortPrefs {
     bool? subtitleBackgroundBox,
     bool? nightModeAudio,
     VideoAspectMode? aspectMode,
+    VideoDecoderMode? decoderMode,
   }) {
     return PlayerComfortPrefs(
       liveBufferProfile: liveBufferProfile ?? this.liveBufferProfile,
@@ -99,6 +129,7 @@ class PlayerComfortPrefs {
           subtitleBackgroundBox ?? this.subtitleBackgroundBox,
       nightModeAudio: nightModeAudio ?? this.nightModeAudio,
       aspectMode: aspectMode ?? this.aspectMode,
+      decoderMode: decoderMode ?? this.decoderMode,
     );
   }
 
@@ -109,6 +140,7 @@ class PlayerComfortPrefs {
         'subtitleBackgroundBox': subtitleBackgroundBox,
         'nightModeAudio': nightModeAudio,
         'aspectMode': aspectMode.name,
+        'decoderMode': decoderMode.name,
       };
 
   factory PlayerComfortPrefs.fromJson(Map<String, dynamic> json) {
@@ -121,6 +153,11 @@ class PlayerComfortPrefs {
     final aspect = VideoAspectMode.values.firstWhere(
       (a) => a.name == aspectName,
       orElse: () => VideoAspectMode.fit,
+    );
+    final decName = json['decoderMode']?.toString() ?? '';
+    final dec = VideoDecoderMode.values.firstWhere(
+      (d) => d.name == decName,
+      orElse: () => VideoDecoderMode.auto,
     );
     final rawSize = json['subtitleFontSize'];
     final fontSize = rawSize is num
@@ -137,6 +174,7 @@ class PlayerComfortPrefs {
       subtitleBackgroundBox: json['subtitleBackgroundBox'] != false,
       nightModeAudio: json['nightModeAudio'] == true,
       aspectMode: aspect,
+      decoderMode: dec,
     );
   }
 
@@ -182,11 +220,19 @@ class PlayerComfortPrefs {
   }
 
   Future<void> applyToPlayer(Player player, {required bool isLive}) async {
-    await _safeSetMpvProp(player, 'hwdec', 'auto-safe');
+    await applyDecoderMode(player);
     await _safeSetMpvProp(player, 'vd-lavc-fast', 'yes');
     await applyLiveBufferProfile(player, isLive: isLive);
     await applySubtitleAppearance(player);
     await applyNightModeAudio(player);
+  }
+
+  Future<void> applyDecoderMode(
+    Player player, {
+    VideoDecoderMode? overrideMode,
+  }) async {
+    final mode = overrideMode ?? decoderMode;
+    await _safeSetMpvProp(player, 'hwdec', mode.mpvHwdec);
   }
 
   Future<void> applyLiveBufferProfile(
@@ -250,7 +296,9 @@ class PlayerComfortPrefs {
 /// Canlı yayın ve ağ akışları için donma bekçisi, kademeli yeniden bağlanma (`2s`, `4s`, `8s`)
 /// ve yedek M3U (`sec_N`) otomatik kanal geçişi yöneticisi.
 class PlaybackWatchdog extends ChangeNotifier {
-  static const String defaultUserAgent = 'AuraTV/1.0 (LibMPV)';
+  static const String defaultUserAgent = 'VLC/3.0.20';
+  static const String defaultDemuxerLavfOptions =
+      'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,fflags=+genpts+discardcorrupt';
 
   final Duration stallThreshold;
   final Duration pollInterval;
@@ -262,6 +310,7 @@ class PlaybackWatchdog extends ChangeNotifier {
   final MediaItem? Function()? onFindBackupChannel;
   final Future<void> Function(MediaItem backupChannel)? onSwitchToBackupChannel;
   final void Function(String message)? onNotifyUser;
+  final void Function()? onExhausted;
 
   Timer? _pollTimer;
   Timer? _retryTimer;
@@ -288,6 +337,7 @@ class PlaybackWatchdog extends ChangeNotifier {
     this.onFindBackupChannel,
     this.onSwitchToBackupChannel,
     this.onNotifyUser,
+    this.onExhausted,
     this.stallThreshold = const Duration(seconds: 6),
     this.pollInterval = const Duration(seconds: 1),
     this.retryDelays = const [
@@ -393,19 +443,22 @@ class PlaybackWatchdog extends ChangeNotifier {
     _handlingFailure = true;
     final token = _sessionToken;
 
-    // 1) Canlı TV Xtream .ts -> .m3u8 tek seferlik hızlı yedeği koru
+    // 1) Canlı TV .ts <-> .m3u8 (veya uzantısız -> .m3u8) tek seferlik hızlı yedeği
     if (_isLive && !_triedTsFallback) {
-      final hlsUrl = onBuildTsFallbackUrl?.call();
-      if (hlsUrl != null && hlsUrl.isNotEmpty && hlsUrl != _activeUrl) {
+      final altUrl =
+          onBuildTsFallbackUrl?.call() ?? buildAlternateLiveFormatUrl(_activeUrl);
+      if (altUrl != null && altUrl.isNotEmpty && altUrl != _activeUrl) {
         _triedTsFallback = true;
-        _activeUrl = hlsUrl;
+        _activeUrl = altUrl;
         _isReconnecting = true;
-        _statusMessage = 'Yeniden bağlanıyor... (HLS yedek)';
+        _statusMessage = altUrl.toLowerCase().contains('.m3u8')
+            ? 'Yeniden bağlanıyor... (HLS yedek)'
+            : 'Yeniden bağlanıyor... (MPEG-TS yedek)';
         _lastProgressAt = _now();
         notifyListeners();
         unawaited(() async {
           try {
-            await onReconnectUrl(hlsUrl);
+            await onReconnectUrl(altUrl);
           } catch (_) {
             if (!_disposed && token == _sessionToken) {
               _handlingFailure = false;
@@ -481,6 +534,7 @@ class PlaybackWatchdog extends ChangeNotifier {
     _handlingFailure = false;
     notifyListeners();
     onNotifyUser?.call('Yayın bağlantısı yeniden kurulamadı.');
+    onExhausted?.call();
   }
 
   @override
@@ -523,6 +577,141 @@ class PlaybackWatchdog extends ChangeNotifier {
     applyMap(itemHeaders);
     applyMap(episodeHeaders);
     return result;
+  }
+
+  /// Birleştirilmiş HTTP başlıklarından `User-Agent` değerini (büyük/küçük harf duyarsız)
+  /// okur; yoksa `VLC/3.0.20` döndürür.
+  static String resolveUserAgent(Map<String, String> headers) {
+    for (final entry in headers.entries) {
+      if (entry.key.trim().toLowerCase() == 'user-agent') {
+        final v = entry.value.trim();
+        if (v.isNotEmpty) return v;
+      }
+    }
+    return defaultUserAgent;
+  }
+
+  /// Android & masaüstü `NativePlayer` (`libmpv`) için medya açılmadan önce uygulanacak
+  /// ağ, TLS, yönlendirme `User-Agent` ve donanım/yazılım çözücü özelliklerini üretir.
+  static Map<String, String> buildNativeMpvNetworkProperties({
+    Map<String, String> mergedHeaders = const {},
+    VideoDecoderMode decoderMode = VideoDecoderMode.auto,
+    bool? isAndroidOverride,
+  }) {
+    final isAndroid = isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
+    final userAgent = resolveUserAgent(mergedHeaders);
+    return <String, String>{
+      if (isAndroid) 'tls-verify': 'no',
+      'network-timeout': '15',
+      'demuxer-lavf-o': defaultDemuxerLavfOptions,
+      'user-agent': userAgent,
+      'hwdec': decoderMode.mpvHwdec,
+      'vd-lavc-fast': 'yes',
+    };
+  }
+
+  /// `player.platform` bir `NativePlayer` ise `libmpv` ağ/TLS/çözücü özelliklerini
+  /// medya açılmadan önce güvenli `try/catch` ile uygular.
+  static Future<void> applyNativeMpvNetworkProperties(
+    Player player, {
+    Map<String, String> mergedHeaders = const {},
+    VideoDecoderMode decoderMode = VideoDecoderMode.auto,
+    bool? isAndroidOverride,
+  }) async {
+    final platform = player.platform;
+    if (platform is! NativePlayer) return;
+    final props = buildNativeMpvNetworkProperties(
+      mergedHeaders: mergedHeaders,
+      decoderMode: decoderMode,
+      isAndroidOverride: isAndroidOverride,
+    );
+    for (final entry in props.entries) {
+      try {
+        await platform.setProperty(entry.key, entry.value);
+      } catch (_) {}
+    }
+  }
+
+  /// Canlı TV URL'si için tek seferlik `.ts` ↔ `.m3u8` (veya uzantısız -> `.m3u8`)
+  /// alternatif akış adresi üretir. Yerel dosyalar, LAN relay ve VOD uzantıları için `null` döner.
+  static String? buildAlternateLiveFormatUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return null;
+    }
+    if (uri.host == '127.0.0.1' || uri.host == 'localhost') {
+      return null;
+    }
+    final path = uri.path;
+    if (path.isEmpty || path == '/') return null;
+
+    final lowerPath = path.toLowerCase();
+    if (lowerPath.endsWith('.m3u8')) {
+      final swapped = '${path.substring(0, path.length - 5)}.ts';
+      return uri.replace(path: swapped).toString();
+    }
+    if (lowerPath.endsWith('.ts')) {
+      final swapped = '${path.substring(0, path.length - 3)}.m3u8';
+      return uri.replace(path: swapped).toString();
+    }
+
+    // Son segmentte başka bir dosya uzantısı (.mp4, .mkv vb.) varsa dokunma
+    final lastSeg =
+        uri.pathSegments.isNotEmpty ? uri.pathSegments.last.toLowerCase() : '';
+    if (lastSeg.isEmpty || lastSeg.contains('.')) return null;
+
+    return uri.replace(path: '$path.m3u8').toString();
+  }
+
+  /// `player.stream.error` ve son `player.stream.log` kaydından kısa, okunabilir
+  /// teknik teşhis satırı üretir.
+  static String formatPlaybackDiagnostic({
+    String? lastError,
+    String? lastLog,
+  }) {
+    final combined = '${lastError ?? ''} ${lastLog ?? ''}'.trim();
+    final lower = combined.toLowerCase();
+    if (lower.isEmpty) {
+      return 'Sunucu akış verisi göndermedi (Bağlantı / Zaman Aşımı)';
+    }
+    if (lower.contains('403') || lower.contains('forbidden')) {
+      return 'HTTP 403 (Sunucu erişimi veya User-Agent reddedildi)';
+    }
+    if (lower.contains('401') || lower.contains('unauthorized')) {
+      return 'HTTP 401 (IPTV kimlik doğrulama / hat limiti reddedildi)';
+    }
+    if (lower.contains('404') || lower.contains('not found')) {
+      return 'HTTP 404 (Kanal akışı sunucuda bulunamadı)';
+    }
+    if (lower.contains('tls') ||
+        lower.contains('ssl') ||
+        lower.contains('certificate') ||
+        lower.contains('handshake')) {
+      return 'TLS / Sertifika Hatası';
+    }
+    if (lower.contains('timeout') ||
+        lower.contains('timed out') ||
+        lower.contains('connection refused') ||
+        lower.contains('failed to resolve') ||
+        lower.contains('unreachable') ||
+        lower.contains('i/o error')) {
+      return 'Ağ Zaman Aşımı / Sunucuya Ulaşılamadı';
+    }
+    if (lower.contains('mediacodec') ||
+        lower.contains('hwdec') ||
+        lower.contains('codec') ||
+        lower.contains('decoder') ||
+        lower.contains('unsupported format')) {
+      return 'Codec / Donanım Çözücü Hatası (SW çözücüyü deneyin)';
+    }
+    final preferred = (lastError != null && lastError.trim().isNotEmpty)
+        ? lastError.trim()
+        : lastLog!.trim();
+    return preferred.length > 110
+        ? '${preferred.substring(0, 107)}...'
+        : preferred;
   }
 
   /// Yedek M3U (`sec_N`) kanalları içinde hedef kanal adına en yakın eşleşmeyi bulur.

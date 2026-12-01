@@ -2580,4 +2580,102 @@ seg1.m4s
     textFocus.dispose();
     searchCtrl.dispose();
   });
+
+  test(
+      'Canlı TV .ts <-> .m3u8 yedek URL üretimi, Android libmpv varsayılan seçenekleri ve hata teşhisi doğru çalışır',
+      () {
+    // 1) .ts <-> .m3u8 ve uzantısız canlı URL yedek dönüşümleri
+    expect(
+      PlaybackWatchdog.buildAlternateLiveFormatUrl(
+        'http://iptv.example.com:8080/live/user/pass/1234.ts',
+      ),
+      'http://iptv.example.com:8080/live/user/pass/1234.m3u8',
+    );
+    expect(
+      PlaybackWatchdog.buildAlternateLiveFormatUrl(
+        'https://iptv.example.com/live/user/pass/1234.m3u8?token=abc',
+      ),
+      'https://iptv.example.com/live/user/pass/1234.ts?token=abc',
+    );
+    expect(
+      PlaybackWatchdog.buildAlternateLiveFormatUrl(
+        'http://iptv.example.com:8080/user/pass/9876',
+      ),
+      'http://iptv.example.com:8080/user/pass/9876.m3u8',
+    );
+    // LAN relay ve VOD uzantılarına dokunulmamalı
+    expect(
+      PlaybackWatchdog.buildAlternateLiveFormatUrl(
+        'http://127.0.0.1:49221/live.ts?g=1',
+      ),
+      isNull,
+    );
+    expect(
+      PlaybackWatchdog.buildAlternateLiveFormatUrl(
+        'https://cdn.example.com/movie/film.mp4',
+      ),
+      isNull,
+    );
+
+    // 2) Android libmpv varsayılan özellikleri (tls-verify, timeout, reconnect, VLC UA, hwdec)
+    final androidAuto = PlaybackWatchdog.buildNativeMpvNetworkProperties(
+      mergedHeaders: PlaybackWatchdog.mergeHttpHeaders(),
+      decoderMode: VideoDecoderMode.auto,
+      isAndroidOverride: true,
+    );
+    expect(androidAuto['tls-verify'], 'no');
+    expect(androidAuto['network-timeout'], '15');
+    expect(
+      androidAuto['demuxer-lavf-o'],
+      contains('reconnect=1,reconnect_streamed=1,reconnect_delay_max=5'),
+    );
+    expect(androidAuto['user-agent'], 'VLC/3.0.20');
+    expect(androidAuto['hwdec'], 'auto-safe');
+
+    // Özel User-Agent ve Yazılımsal Çözücü (SW) tercihi
+    final androidSwCustom = PlaybackWatchdog.buildNativeMpvNetworkProperties(
+      mergedHeaders: PlaybackWatchdog.mergeHttpHeaders(
+        itemHeaders: const {'user-agent': 'CustomTV/2.1'},
+      ),
+      decoderMode: VideoDecoderMode.software,
+      isAndroidOverride: true,
+    );
+    expect(androidSwCustom['user-agent'], 'CustomTV/2.1');
+    expect(androidSwCustom['hwdec'], 'no');
+
+    // Masaüstü Windows'ta tls-verify zorlanmamalı
+    final desktopProps = PlaybackWatchdog.buildNativeMpvNetworkProperties(
+      mergedHeaders: PlaybackWatchdog.mergeHttpHeaders(),
+      decoderMode: VideoDecoderMode.auto,
+      isAndroidOverride: false,
+    );
+    expect(desktopProps.containsKey('tls-verify'), isFalse);
+    expect(desktopProps['user-agent'], 'VLC/3.0.20');
+
+    // 3) Hata teşhisi sınıflandırması ve decoderMode JSON kalıcılığı
+    expect(
+      PlaybackWatchdog.formatPlaybackDiagnostic(
+        lastLog: 'ffmpeg: HTTP error 403 Forbidden',
+      ),
+      contains('HTTP 403'),
+    );
+    expect(
+      PlaybackWatchdog.formatPlaybackDiagnostic(
+        lastLog: 'tls: certificate handshake failed',
+      ),
+      contains('TLS'),
+    );
+    expect(
+      PlaybackWatchdog.formatPlaybackDiagnostic(
+        lastError: 'MediaCodec decoder failed',
+      ),
+      contains('Codec'),
+    );
+
+    final prefs = const PlayerComfortPrefs(
+      decoderMode: VideoDecoderMode.software,
+    );
+    final restored = PlayerComfortPrefs.fromJson(prefs.toJson());
+    expect(restored.decoderMode, VideoDecoderMode.software);
+  });
 }

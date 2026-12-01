@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -54,9 +55,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<bool>? _playingSub;
   StreamSubscription<String>? _errSub;
+  StreamSubscription<PlayerLog>? _logSub;
+  StreamSubscription<int?>? _videoWidthSub;
   Timer? _hideControlsTimer;
   Timer? _progressSaveTimer;
   Timer? _relayFollowTimer;
+  Timer? _blackScreenTimer;
 
   final FocusNode _channelSearchFocus = FocusNode();
   final TextEditingController _channelSearchCtrl = TextEditingController();
@@ -85,6 +89,17 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   bool _traktStarted = false;
   bool _traktStopped = false;
   bool _lastPlayingForTrakt = false;
+  bool _hasRenderedVideoFrame = false;
+  bool _didAutoSwFallback = false;
+  bool _runtimeSwFallback = false;
+  String? _lastErrorDetail;
+  String? _lastLogError;
+  String? _playbackExhaustedError;
+
+  VideoDecoderMode get _effectiveDecoderMode =>
+      (_runtimeSwFallback || _comfortPrefs.decoderMode == VideoDecoderMode.software)
+          ? VideoDecoderMode.software
+          : VideoDecoderMode.auto;
 
   @override
   void initState() {
@@ -119,13 +134,16 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       ),
       onSwitchToBackupChannel: _switchLiveChannel,
       onNotifyUser: _showBannerMessage,
+      onExhausted: _handleWatchdogExhausted,
     );
 
     unawaited(_loadAndApplyComfortPrefs(isLive: isLiveInitial));
 
     _playingSub = _player.stream.playing.listen(_handlePlayingChanged);
     _posSub = _player.stream.position.listen(_handlePositionUpdate);
-    _errSub = _player.stream.error.listen(_watchdog.onStreamError);
+    _errSub = _player.stream.error.listen(_handlePlayerError);
+    _logSub = _player.stream.log.listen(_handlePlayerLog);
+    _videoWidthSub = _player.stream.width.listen(_handleVideoWidthChanged);
 
     _lanRemoteBridge = LanRemoteActivePlayerBridge(
       getStatus: _buildRemoteStatus,
@@ -149,10 +167,16 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       : '${_currentItem.kind.name}_${_currentItem.id}';
 
   String? _buildLiveTsFallbackIfEligible() {
+    if (_currentItem.kind != MediaKind.live || _joinedRelay != null) {
+      return null;
+    }
+    final swapped =
+        PlaybackWatchdog.buildAlternateLiveFormatUrl(_activeStreamUrl);
+    if (swapped != null && swapped != _activeStreamUrl) {
+      return swapped;
+    }
     final creds = widget.controller.credentials;
-    if (_currentItem.kind != MediaKind.live ||
-        _joinedRelay != null ||
-        _currentItem.id.startsWith('sec_') ||
+    if (_currentItem.id.startsWith('sec_') ||
         creds == null ||
         creds.isM3uOnly) {
       return null;
@@ -161,6 +185,105 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       creds,
       _currentItem.id,
     );
+  }
+
+  void _handlePlayerLog(PlayerLog log) {
+    final level = log.level.toLowerCase();
+    final text = log.text.trim();
+    if (text.isEmpty) return;
+    if (level == 'error' ||
+        level == 'fatal' ||
+        (level == 'warn' &&
+            (text.contains('403') ||
+                text.contains('401') ||
+                text.contains('404') ||
+                text.toLowerCase().contains('tls') ||
+                text.toLowerCase().contains('timeout') ||
+                text.toLowerCase().contains('mediacodec') ||
+                text.toLowerCase().contains('hwdec')))) {
+      _lastLogError = '${log.prefix}: $text';
+    }
+  }
+
+  void _handleVideoWidthChanged(int? width) {
+    if (width != null && width > 0) {
+      _hasRenderedVideoFrame = true;
+      _blackScreenTimer?.cancel();
+      if (_playbackExhaustedError != null && mounted) {
+        setState(() => _playbackExhaustedError = null);
+      }
+    }
+  }
+
+  void _handlePlayerError(String error) {
+    final trimmed = error.trim();
+    if (trimmed.isNotEmpty) {
+      _lastErrorDetail = trimmed;
+    }
+    if (!kIsWeb &&
+        Platform.isAndroid &&
+        _effectiveDecoderMode == VideoDecoderMode.auto &&
+        !_didAutoSwFallback &&
+        _activeStreamUrl.isNotEmpty) {
+      final lower = '${_lastErrorDetail ?? ''} ${_lastLogError ?? ''}'
+          .toLowerCase();
+      if (lower.contains('mediacodec') ||
+          lower.contains('hwdec') ||
+          lower.contains('codec') ||
+          lower.contains('decoder')) {
+        unawaited(_triggerAndroidSoftwareDecoderFallback());
+        return;
+      }
+    }
+    _watchdog.onStreamError(error);
+  }
+
+  void _armAndroidBlackScreenTimer() {
+    _blackScreenTimer?.cancel();
+    if (kIsWeb ||
+        !Platform.isAndroid ||
+        _effectiveDecoderMode != VideoDecoderMode.auto ||
+        _didAutoSwFallback ||
+        _currentItem.kind != MediaKind.live) {
+      return;
+    }
+    _blackScreenTimer = Timer(const Duration(seconds: 8), () {
+      if (!mounted ||
+          _hasRenderedVideoFrame ||
+          _didAutoSwFallback ||
+          _activeStreamUrl.isEmpty) {
+        return;
+      }
+      unawaited(_triggerAndroidSoftwareDecoderFallback());
+    });
+  }
+
+  Future<void> _triggerAndroidSoftwareDecoderFallback() async {
+    if (_didAutoSwFallback || !mounted || _activeStreamUrl.isEmpty) return;
+    _didAutoSwFallback = true;
+    _runtimeSwFallback = true;
+    _blackScreenTimer?.cancel();
+    _showBannerMessage(
+      'Donanım çözücü yanıt vermedi, yazılımsal çözücü (SW) ile yeniden açılıyor...',
+    );
+    await _openSource(
+      _activeStreamUrl,
+      isLocal: !_activeStreamUrl.startsWith('http://') &&
+          !_activeStreamUrl.startsWith('https://'),
+      resetWatchdog: false,
+    );
+  }
+
+  void _handleWatchdogExhausted() {
+    if (!mounted) return;
+    final detail = PlaybackWatchdog.formatPlaybackDiagnostic(
+      lastError: _lastErrorDetail,
+      lastLog: _lastLogError,
+    );
+    setState(() {
+      _playbackExhaustedError = detail;
+      _controlsVisible = true;
+    });
   }
 
   Future<void> _loadAndApplyComfortPrefs({required bool isLive}) async {
@@ -172,10 +295,17 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   }
 
   Future<void> _applyAndSaveComfortPrefs(PlayerComfortPrefs next) async {
+    final decoderChanged = next.decoderMode != _comfortPrefs.decoderMode;
     if (mounted) {
-      setState(() => _comfortPrefs = next);
+      setState(() {
+        _comfortPrefs = next;
+        if (decoderChanged) {
+          _runtimeSwFallback = next.decoderMode == VideoDecoderMode.software;
+        }
+      });
     }
     _videoKey.currentState?.setSubtitleViewPadding(next.subtitleViewPadding());
+    await next.applyDecoderMode(_player, overrideMode: _effectiveDecoderMode);
     await next.applyLiveBufferProfile(
       _player,
       isLive: _currentItem.kind == MediaKind.live,
@@ -183,6 +313,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await next.applySubtitleAppearance(_player);
     await next.applyNightModeAudio(_player);
     await next.save(widget.controller.vault);
+    if (decoderChanged && _activeStreamUrl.isNotEmpty) {
+      final isLocal = !_activeStreamUrl.startsWith('http://') &&
+          !_activeStreamUrl.startsWith('https://');
+      await _openSource(_activeStreamUrl, isLocal: isLocal, resetWatchdog: true);
+    }
   }
 
   double _currentProgressPercent() {
@@ -539,7 +674,15 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     bool resetWatchdog = true,
   }) async {
     _activeStreamUrl = urlOrPath;
+    _hasRenderedVideoFrame = false;
     if (resetWatchdog) {
+      _didAutoSwFallback = false;
+      _runtimeSwFallback = _comfortPrefs.decoderMode == VideoDecoderMode.software;
+      _lastErrorDetail = null;
+      _lastLogError = null;
+      if (_playbackExhaustedError != null && mounted) {
+        setState(() => _playbackExhaustedError = null);
+      }
       _watchdog.startMonitoring(
         activeUrl: urlOrPath,
         isLive: _currentItem.kind == MediaKind.live,
@@ -553,10 +696,22 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       episodeHeaders: _currentEpisode?.httpHeaders,
     );
 
+    await PlaybackWatchdog.applyNativeMpvNetworkProperties(
+      _player,
+      mergedHeaders: mergedHeaders,
+      decoderMode: _effectiveDecoderMode,
+    );
+    if (_currentItem.kind == MediaKind.live) {
+      await _comfortPrefs.applyLiveBufferProfile(_player, isLive: true);
+    }
+
     final media = isLocal
         ? Media(Uri.file(urlOrPath).toString())
         : Media(urlOrPath, httpHeaders: mergedHeaders);
     await _player.open(media);
+    if (!isLocal) {
+      _armAndroidBlackScreenTimer();
+    }
 
     if (isLocal) {
       final dlTask = widget.controller.downloads.taskFor(_downloadKey);
@@ -764,6 +919,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       return KeyEventResult.ignored;
     }
 
+    if (_playbackExhaustedError != null &&
+        key != LogicalKeyboardKey.escape &&
+        key != LogicalKeyboardKey.goBack) {
+      return KeyEventResult.ignored;
+    }
+
     _showControlsTemporarily();
 
     if (key == LogicalKeyboardKey.space ||
@@ -865,9 +1026,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _hideControlsTimer?.cancel();
     _progressSaveTimer?.cancel();
     _relayFollowTimer?.cancel();
+    _blackScreenTimer?.cancel();
     _posSub?.cancel();
     _playingSub?.cancel();
     _errSub?.cancel();
+    _logSub?.cancel();
+    _videoWidthSub?.cancel();
     _watchdog.dispose();
     _channelSearchFocus.dispose();
     _channelSearchCtrl.dispose();
@@ -939,6 +1103,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                   },
                 ),
                 if (_controlsVisible) _buildOverlayHud(titleText),
+                if (_playbackExhaustedError != null)
+                  _buildPlaybackErrorOverlay(_playbackExhaustedError!),
                 if (_nextEpisodePromptVisible &&
                     _nextEpisode != null &&
                     _currentItem.kind != MediaKind.live)
@@ -954,6 +1120,87 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                   ),
                 if (_channelDrawerOpen && _currentItem.kind == MediaKind.live)
                   _buildLiveChannelDrawer(),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPlaybackErrorOverlay(String detail) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: Card(
+          color: AuraColors.bgSurface.withValues(alpha: 0.94),
+          margin: const EdgeInsets.all(20),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(
+                      Icons.error_outline_rounded,
+                      color: AuraColors.danger,
+                      size: 26,
+                    ),
+                    SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Yayın Açılamadı',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  'Detay: $detail',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: AuraColors.textSecondary,
+                    height: 1.35,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      autofocus: true,
+                      onPressed: () {
+                        final targetUrl = _currentItem.directStreamUrl ??
+                            widget.streamUrl;
+                        _startPlayback(targetUrl);
+                      },
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      label: const Text('Tekrar Dene'),
+                    ),
+                    if (_effectiveDecoderMode != VideoDecoderMode.software)
+                      FilledButton.tonalIcon(
+                        onPressed: () => _applyAndSaveComfortPrefs(
+                          _comfortPrefs.copyWith(
+                            decoderMode: VideoDecoderMode.software,
+                          ),
+                        ),
+                        icon: const Icon(Icons.memory_rounded, size: 18),
+                        label: const Text('Yazılım (SW) ile Dene'),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: () => Navigator.of(context).maybePop(),
+                      icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                      label: const Text('Geri Dön'),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
