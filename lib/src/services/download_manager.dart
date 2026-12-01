@@ -635,10 +635,12 @@ class DownloadManager extends ChangeNotifier {
         persist: false,
       );
       await _persist();
+      if (_disposed) return;
       await calculateUsedBytes();
       notifyListeners();
     } on DioException catch (e) {
       _activeTokens.remove(item.id);
+      if (_disposed) return;
       if (CancelToken.isCancel(e)) {
         _updateItem(
           item.id,
@@ -659,6 +661,7 @@ class DownloadManager extends ChangeNotifier {
       await calculateUsedBytes();
     } catch (e) {
       _activeTokens.remove(item.id);
+      if (_disposed) return;
       _updateItem(
         item.id,
         (old) => old.copyWith(
@@ -732,6 +735,7 @@ class DownloadManager extends ChangeNotifier {
     }
     if (await _deleteTaskAssetsAndRemove(id)) {
       await _persist();
+      if (_disposed) return;
       await calculateUsedBytes();
       notifyListeners();
     }
@@ -814,6 +818,7 @@ class DownloadManager extends ChangeNotifier {
     DownloadTaskItem Function(DownloadTaskItem old) updater, {
     bool persist = true,
   }) {
+    if (_disposed) return;
     final idx = _tasks.indexWhere((t) => t.id == id);
     if (idx < 0) return;
     _tasks[idx] = updater(_tasks[idx]);
@@ -821,6 +826,12 @@ class DownloadManager extends ChangeNotifier {
       _persist();
     }
     notifyListeners();
+  }
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
   }
 
   Future<void> _persist() async {
