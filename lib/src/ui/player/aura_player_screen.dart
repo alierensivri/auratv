@@ -1,6 +1,6 @@
 import 'dart:async';
+import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -8,8 +8,12 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../models/media_models.dart';
 import '../../services/lan_stream_relay_service.dart';
+import '../../services/playback_watchdog.dart';
 import '../../state/app_controller.dart';
 import '../theme/aura_theme.dart';
+import 'next_episode_overlay.dart';
+import 'player_comfort_sheet.dart';
+import 'player_quality_sheet.dart';
 
 class AuraPlayerScreen extends StatefulWidget {
   final AppController controller;
@@ -20,6 +24,7 @@ class AuraPlayerScreen extends StatefulWidget {
   final List<MediaItem>? livePlaylist;
   final ActiveLanBroadcast? joinedLanRelay;
   final int startPositionSeconds;
+  final String? initialTempSubtitlePath;
 
   const AuraPlayerScreen({
     super.key,
@@ -31,6 +36,7 @@ class AuraPlayerScreen extends StatefulWidget {
     this.livePlaylist,
     this.joinedLanRelay,
     this.startPositionSeconds = 0,
+    this.initialTempSubtitlePath,
   });
 
   @override
@@ -40,8 +46,11 @@ class AuraPlayerScreen extends StatefulWidget {
 class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   late final Player _player;
   late final VideoController _videoController;
+  late final PlaybackWatchdog _watchdog;
+  final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
 
   StreamSubscription<Duration>? _posSub;
+  StreamSubscription<bool>? _playingSub;
   StreamSubscription<String>? _errSub;
   Timer? _hideControlsTimer;
   Timer? _progressSaveTimer;
@@ -53,14 +62,19 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   bool _controlsVisible = true;
   bool _isFullscreen = false;
   bool _channelDrawerOpen = false;
-  bool _triedTsFallback = false;
-  bool _didInitialSeek = false;
+  bool _nextEpisodePromptVisible = false;
+  bool _nextEpisodePromptDismissed = false;
+  bool _didApplyInitialTempSub = false;
+  int _pendingSeekSeconds = 0;
   double _playbackSpeed = 1.0;
   double _subtitleDelaySeconds = 0.0;
+  String? _secondarySubTrackId;
+  String _activeStreamUrl = '';
   String? _activeSourceLabel;
   String _drawerCategoryId = '__CURRENT__';
   String _channelSearchQuery = '';
   List<EpgEntry> _liveEpg = const [];
+  PlayerComfortPrefs _comfortPrefs = const PlayerComfortPrefs();
 
   late MediaItem _currentItem;
   EpisodeItem? _currentEpisode;
@@ -72,6 +86,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _currentItem = widget.item;
     _currentEpisode = widget.episode;
     _joinedRelay = widget.joinedLanRelay;
+    _pendingSeekSeconds = widget.startPositionSeconds;
 
     final isLiveInitial = _currentItem.kind == MediaKind.live;
     _player = Player(
@@ -87,32 +102,24 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         enableHardwareAcceleration: true,
       ),
     );
-    _tuneNativeMpvForFastLowResourcePlayback(isLive: isLiveInitial);
 
-    _posSub = _player.stream.position.listen((pos) {
-      if (!_didInitialSeek &&
-          widget.startPositionSeconds > 3 &&
-          _player.state.duration.inSeconds > widget.startPositionSeconds) {
-        _didInitialSeek = true;
-        _player.seek(Duration(seconds: widget.startPositionSeconds));
-      }
-    });
+    _watchdog = PlaybackWatchdog(
+      onReconnectUrl: (url) =>
+          _openSource(url, isLocal: false, resetWatchdog: false),
+      onBuildTsFallbackUrl: _buildLiveTsFallbackIfEligible,
+      onFindBackupChannel: () => PlaybackWatchdog.findBestBackupChannel(
+        _currentItem,
+        widget.controller.secondaryLiveStreams,
+      ),
+      onSwitchToBackupChannel: _switchLiveChannel,
+      onNotifyUser: _showBannerMessage,
+    );
 
-    _errSub = _player.stream.error.listen((err) {
-      // Canlı TV .ts akışı hata verirse otomatik olarak .m3u8 yedeğine düşer
-      if (_currentItem.kind == MediaKind.live &&
-          _joinedRelay == null &&
-          !_triedTsFallback &&
-          widget.controller.credentials != null &&
-          !widget.controller.credentials!.isM3uOnly) {
-        _triedTsFallback = true;
-        final fallbackUrl = widget.controller.xtreamClient.buildLiveTsFallbackUrl(
-          widget.controller.credentials!,
-          _currentItem.id,
-        );
-        _openSource(fallbackUrl, isLocal: false);
-      }
-    });
+    unawaited(_loadAndApplyComfortPrefs(isLive: isLiveInitial));
+
+    _playingSub = _player.stream.playing.listen(_watchdog.onPlayingChanged);
+    _posSub = _player.stream.position.listen(_handlePositionUpdate);
+    _errSub = _player.stream.error.listen(_watchdog.onStreamError);
 
     _startPlayback(widget.streamUrl);
     _loadLiveEpgIfNeeded();
@@ -128,25 +135,75 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       ? 'ep_${_currentItem.id}_${_currentEpisode!.id}'
       : '${_currentItem.kind.name}_${_currentItem.id}';
 
-  Future<void> _tuneNativeMpvForFastLowResourcePlayback({
-    required bool isLive,
-  }) async {
-    try {
-      final platform = _player.platform;
-      if (platform is NativePlayer) {
-        // Android MediaCodec & Windows D3D11VA donanım video çözme (%80 daha az CPU!)
-        await platform.setProperty('hwdec', 'auto-safe');
-        await platform.setProperty('vd-lavc-fast', 'yes');
-        if (isLive) {
-          // Canlı TV kanal geçiş süresini milisaniyelere indiren hızlı MPEG-TS analizi
-          await platform.setProperty('demuxer-lavf-probesize', '400000');
-          await platform.setProperty('demuxer-lavf-analyzeduration', '0.6');
-          await platform.setProperty('cache-secs', '2');
-          await platform.setProperty('demuxer-max-bytes', '8MiB');
-          await platform.setProperty('demuxer-max-back-bytes', '1MiB');
+  String? _buildLiveTsFallbackIfEligible() {
+    final creds = widget.controller.credentials;
+    if (_currentItem.kind != MediaKind.live ||
+        _joinedRelay != null ||
+        _currentItem.id.startsWith('sec_') ||
+        creds == null ||
+        creds.isM3uOnly) {
+      return null;
+    }
+    return widget.controller.xtreamClient.buildLiveTsFallbackUrl(
+      creds,
+      _currentItem.id,
+    );
+  }
+
+  Future<void> _loadAndApplyComfortPrefs({required bool isLive}) async {
+    final loaded = await PlayerComfortPrefs.load(widget.controller.vault);
+    if (!mounted) return;
+    setState(() => _comfortPrefs = loaded);
+    _videoKey.currentState?.setSubtitleViewPadding(loaded.subtitleViewPadding());
+    await loaded.applyToPlayer(_player, isLive: isLive);
+  }
+
+  Future<void> _applyAndSaveComfortPrefs(PlayerComfortPrefs next) async {
+    if (mounted) {
+      setState(() => _comfortPrefs = next);
+    }
+    _videoKey.currentState?.setSubtitleViewPadding(next.subtitleViewPadding());
+    await next.applyLiveBufferProfile(
+      _player,
+      isLive: _currentItem.kind == MediaKind.live,
+    );
+    await next.applySubtitleAppearance(_player);
+    await next.applyNightModeAudio(_player);
+    await next.save(widget.controller.vault);
+  }
+
+  void _handlePositionUpdate(Duration pos) {
+    _watchdog.onPositionChanged(pos);
+
+    if (_pendingSeekSeconds > 3 &&
+        _player.state.duration.inSeconds > _pendingSeekSeconds) {
+      final target = _pendingSeekSeconds;
+      _pendingSeekSeconds = 0;
+      _player.seek(Duration(seconds: target));
+    }
+
+    if (_currentItem.kind != MediaKind.live &&
+        _nextEpisode != null &&
+        !_nextEpisodePromptDismissed &&
+        !_nextEpisodePromptVisible) {
+      final durSec = _player.state.duration.inSeconds;
+      final remaining = durSec - pos.inSeconds;
+      if (durSec > 60 && remaining > 0 && remaining <= 45) {
+        if (mounted) {
+          setState(() => _nextEpisodePromptVisible = true);
         }
       }
-    } catch (_) {}
+    }
+  }
+
+  void _showBannerMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        duration: const Duration(seconds: 3),
+      ),
+    );
   }
 
   Future<void> _toggleLiveRelaySharing() async {
@@ -298,7 +355,6 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         setState(() {
           _joinedRelay = null;
           _currentItem = nextChannel;
-          _triedTsFallback = false;
           _liveEpg = const [];
         });
         await _startPlayback(streamUrl);
@@ -325,9 +381,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       _joinedRelay = null;
     }
 
+    if (nextChannel.id.startsWith('sec_')) {
+      widget.controller.lanRelay.stopHostingRelay();
+    }
+
     setState(() {
       _currentItem = nextChannel;
-      _triedTsFallback = false;
       _liveEpg = const [];
     });
     await _startPlayback(streamUrl);
@@ -335,16 +394,58 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _showControlsTemporarily();
   }
 
-  Future<void> _openSource(String urlOrPath, {required bool isLocal}) async {
+  Future<void> _openSource(
+    String urlOrPath, {
+    required bool isLocal,
+    bool resetWatchdog = true,
+  }) async {
+    _activeStreamUrl = urlOrPath;
+    if (resetWatchdog) {
+      _watchdog.startMonitoring(
+        activeUrl: urlOrPath,
+        isLive: _currentItem.kind == MediaKind.live,
+        isLocal: isLocal,
+      );
+    }
+
+    final mergedHeaders = PlaybackWatchdog.mergeHttpHeaders(
+      sourceHeaders: widget.controller.externalHeadersForItem(_currentItem),
+      itemHeaders: _currentItem.httpHeaders,
+      episodeHeaders: _currentEpisode?.httpHeaders,
+    );
+
     final media = isLocal
         ? Media(Uri.file(urlOrPath).toString())
-        : Media(
-            urlOrPath,
-            httpHeaders: const {
-              'User-Agent': 'AuraTV/1.0 (LibMPV)',
-            },
-          );
+        : Media(urlOrPath, httpHeaders: mergedHeaders);
     await _player.open(media);
+
+    if (isLocal) {
+      final dlTask = widget.controller.downloads.taskFor(_downloadKey);
+      final sidecar = PlaybackWatchdog.findLocalSidecarSubtitle(
+        videoFilePath: urlOrPath,
+        recordedSubtitlePath: dlTask?.localSubtitlePath,
+      );
+      if (sidecar != null) {
+        await _player.setSubtitleTrack(
+          SubtitleTrack.uri(
+            Uri.file(sidecar).toString(),
+            title: 'Yerel Yan Altyazı',
+          ),
+        );
+      }
+    }
+
+    if (!_didApplyInitialTempSub &&
+        widget.initialTempSubtitlePath != null &&
+        widget.initialTempSubtitlePath!.isNotEmpty) {
+      _didApplyInitialTempSub = true;
+      await _player.setSubtitleTrack(
+        SubtitleTrack.uri(
+          Uri.file(widget.initialTempSubtitlePath!).toString(),
+          title: 'Bulut Altyazı',
+        ),
+      );
+    }
   }
 
   Future<void> _loadLiveEpgIfNeeded() async {
@@ -417,380 +518,93 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await _persistCurrentProgress();
     setState(() {
       _currentEpisode = next;
-      _didInitialSeek = true;
+      _pendingSeekSeconds = 0;
+      _nextEpisodePromptVisible = false;
+      _nextEpisodePromptDismissed = false;
     });
     await _startPlayback(next.directUrl!);
     _showControlsTemporarily();
   }
 
-  Future<void> _applySubtitleDelay(double seconds) async {
-    setState(() => _subtitleDelaySeconds = seconds);
-    final platform = _player.platform;
-    if (platform is NativePlayer) {
-      await platform.setProperty('sub-delay', seconds.toStringAsFixed(2));
+  void _skipIntro() {
+    if (_currentItem.kind == MediaKind.live) return;
+    final dur = _player.state.duration;
+    var target = _player.state.position + const Duration(seconds: 85);
+    if (dur > const Duration(seconds: 2) && target >= dur) {
+      target = dur - const Duration(seconds: 1);
     }
+    _player.seek(target);
+    _showControlsTemporarily();
   }
 
-  Future<void> _pickLocalSubtitleFile() async {
-    final file = await FilePicker.pickFile(
-      type: FileType.custom,
-      allowedExtensions: const ['srt', 'vtt', 'ass', 'ssa'],
-    );
-    final path = file?.path;
-    if (path == null || path.isEmpty) return;
-    await _player.setSubtitleTrack(
-      SubtitleTrack.uri(Uri.file(path).toString(), title: 'Yerel Altyazı'),
+  Future<void> _cycleAspectMode() async {
+    final nextMode = _comfortPrefs.aspectMode.next();
+    await _applyAndSaveComfortPrefs(
+      _comfortPrefs.copyWith(aspectMode: nextMode),
     );
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Yerel altyazı dosyası yüklendi.')),
+        SnackBar(
+          content: Text('Ekran Oranı: ${nextMode.label}'),
+          duration: const Duration(milliseconds: 1200),
+        ),
       );
     }
+    _showControlsTemporarily();
   }
 
-  Future<void> _openAudioAndSubtitleSheet() async {
-    _hideControlsTimer?.cancel();
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: AuraColors.bgSurface,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setModalState) {
-            final audioTracks = _player.state.tracks.audio;
-            final subTracks = _player.state.tracks.subtitle;
-            final activeAudio = _player.state.track.audio;
-            final activeSub = _player.state.track.subtitle;
+  List<DownloadQualityOption>? get _activeQualityVariants {
+    final epVariants = _currentEpisode?.qualityVariants;
+    if (epVariants != null && epVariants.isNotEmpty) return epVariants;
+    return _currentItem.qualityVariants;
+  }
 
-            return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-                child: SingleChildScrollView(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Text(
-                        'Ses İzi (Dublaj / Orijinal)',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: audioTracks.map((track) {
-                          final label = [
-                            if (track.title != null && track.title!.isNotEmpty)
-                              track.title!,
-                            if (track.language != null &&
-                                track.language!.isNotEmpty)
-                              track.language!.toUpperCase(),
-                            if ((track.title == null || track.title!.isEmpty) &&
-                                (track.language == null ||
-                                    track.language!.isEmpty))
-                              'Ses #${track.id}',
-                          ].join(' • ');
-                          final selected = activeAudio.id == track.id;
-                          return ChoiceChip(
-                            label: Text(label),
-                            selected: selected,
-                            onSelected: (_) async {
-                              await _player.setAudioTrack(track);
-                              setModalState(() {});
-                            },
-                          );
-                        }).toList(),
-                      ),
-                      const Divider(height: 28),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text(
-                            'Altyazılar',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          Wrap(
-                            spacing: 8,
-                            children: [
-                              OutlinedButton.icon(
-                                onPressed: () async {
-                                  Navigator.of(ctx).pop();
-                                  await _pickLocalSubtitleFile();
-                                },
-                                icon: const Icon(Icons.folder_open_rounded,
-                                    size: 18),
-                                label: const Text('.SRT Seç'),
-                              ),
-                              FilledButton.tonalIcon(
-                                onPressed: () {
-                                  Navigator.of(ctx).pop();
-                                  _openOnlineSubtitleSearchDialog();
-                                },
-                                icon:
-                                    const Icon(Icons.travel_explore, size: 18),
-                                label: const Text('Çevrimiçi Ara'),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          ChoiceChip(
-                            label: const Text('Kapalı'),
-                            selected: activeSub.id == 'no',
-                            onSelected: (_) async {
-                              await _player.setSubtitleTrack(SubtitleTrack.no());
-                              setModalState(() {});
-                            },
-                          ),
-                          ...subTracks
-                              .where((t) => t.id != 'no' && t.id != 'auto')
-                              .map((track) {
-                            final label = [
-                              if (track.title != null && track.title!.isNotEmpty)
-                                track.title!,
-                              if (track.language != null &&
-                                  track.language!.isNotEmpty)
-                                track.language!.toUpperCase(),
-                              if ((track.title == null ||
-                                      track.title!.isEmpty) &&
-                                  (track.language == null ||
-                                      track.language!.isEmpty))
-                                'Altyazı #${track.id}',
-                            ].join(' • ');
-                            return ChoiceChip(
-                              label: Text(label),
-                              selected: activeSub.id == track.id,
-                              onSelected: (_) async {
-                                await _player.setSubtitleTrack(track);
-                                setModalState(() {});
-                              },
-                            );
-                          }),
-                        ],
-                      ),
-                      const SizedBox(height: 18),
-                      Row(
-                        children: [
-                          const Text('Altyazı Senkronu: '),
-                          Text(
-                            '${_subtitleDelaySeconds >= 0 ? '+' : ''}${_subtitleDelaySeconds.toStringAsFixed(2)} sn',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                              color: AuraColors.accentCyan,
-                            ),
-                          ),
-                          const Spacer(),
-                          IconButton(
-                            tooltip: '-0.25 sn',
-                            onPressed: () async {
-                              await _applySubtitleDelay(
-                                (_subtitleDelaySeconds - 0.25).clamp(-5.0, 5.0),
-                              );
-                              setModalState(() {});
-                            },
-                            icon: const Icon(Icons.remove_circle_outline),
-                          ),
-                          TextButton(
-                            onPressed: () async {
-                              await _applySubtitleDelay(0.0);
-                              setModalState(() {});
-                            },
-                            child: const Text('Sıfırla'),
-                          ),
-                          IconButton(
-                            tooltip: '+0.25 sn',
-                            onPressed: () async {
-                              await _applySubtitleDelay(
-                                (_subtitleDelaySeconds + 0.25).clamp(-5.0, 5.0),
-                              );
-                              setModalState(() {});
-                            },
-                            icon: const Icon(Icons.add_circle_outline),
-                          ),
-                        ],
-                      ),
-                      const Divider(height: 24),
-                      const Text(
-                        'Oynatma Hızı',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        children: const [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-                            .map((spd) {
-                          return ChoiceChip(
-                            label: Text('${spd}x'),
-                            selected: _playbackSpeed == spd,
-                            onSelected: (_) async {
-                              await _player.setRate(spd);
-                              setState(() => _playbackSpeed = spd);
-                              setModalState(() {});
-                            },
-                          );
-                        }).toList(),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          },
-        );
+  Future<void> _openQualitySheet() async {
+    _hideControlsTimer?.cancel();
+    await showPlayerQualitySheet(
+      context: context,
+      player: _player,
+      activeStreamUrl: _activeStreamUrl,
+      qualityVariants: _activeQualityVariants,
+      onSelectVariant: (variant, resumePos) async {
+        _pendingSeekSeconds = resumePos.inSeconds;
+        if (mounted) {
+          setState(() => _activeSourceLabel = 'Ağ Akışı • ${variant.label}');
+        }
+        await _openSource(variant.url, isLocal: false);
       },
     );
     _scheduleControlsAutoHide();
   }
 
-  Future<void> _openOnlineSubtitleSearchDialog() async {
-    final queryCtrl = TextEditingController(text: _currentItem.title);
-    List<SubtitleSearchResult> results = const [];
-    String? error;
-    bool loading = false;
-
-    await showDialog<void>(
+  Future<void> _openComfortSheet() async {
+    _hideControlsTimer?.cancel();
+    await showPlayerComfortSheet(
       context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setDlgState) {
-            Future<void> runSearch() async {
-              setDlgState(() {
-                loading = true;
-                error = null;
-              });
-              try {
-                final list = await widget.controller.metadataService
-                    .searchOpenSubtitles(
-                  query: queryCtrl.text,
-                  tmdbId: _currentItem.tmdbId,
-                  seasonNumber: _currentEpisode?.seasonNumber,
-                  episodeNumber: _currentEpisode?.episodeNumber,
-                );
-                setDlgState(() => results = list);
-              } catch (e) {
-                setDlgState(() => error = e.toString());
-              } finally {
-                setDlgState(() => loading = false);
-              }
-            }
-
-            return AlertDialog(
-              backgroundColor: AuraColors.bgSurface,
-              title: const Text('OpenSubtitles Altyazı Arama'),
-              content: SizedBox(
-                width: 480,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: queryCtrl,
-                            decoration: const InputDecoration(
-                              hintText: 'Film veya dizi adı...',
-                            ),
-                            onSubmitted: (_) => runSearch(),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton(
-                          onPressed: loading ? null : runSearch,
-                          child: const Text('Ara'),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    if (loading) const CircularProgressIndicator(),
-                    if (error != null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 8),
-                        child: Text(
-                          error!,
-                          style: const TextStyle(color: AuraColors.warning),
-                        ),
-                      ),
-                    if (!loading && results.isNotEmpty)
-                      Flexible(
-                        child: ListView.builder(
-                          shrinkWrap: true,
-                          itemCount: results.length,
-                          itemBuilder: (_, idx) {
-                            final sub = results[idx];
-                            return ListTile(
-                              title: Text(
-                                sub.releaseName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              subtitle: Text(
-                                '${sub.language} • ${sub.downloadCount} indirme',
-                              ),
-                              trailing: const Icon(Icons.download_rounded),
-                              onTap: () async {
-                                Navigator.of(ctx).pop();
-                                try {
-                                  final path = await widget
-                                      .controller.metadataService
-                                      .downloadOpenSubtitleFile(sub);
-                                  await _player.setSubtitleTrack(
-                                    SubtitleTrack.uri(
-                                      Uri.file(path).toString(),
-                                      title: '${sub.language} (${sub.releaseName})',
-                                    ),
-                                  );
-                                  if (mounted) {
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(
-                                        content: Text(
-                                          '${sub.language} altyazı indirildi ve etkinleştirildi.',
-                                        ),
-                                      ),
-                                    );
-                                  }
-                                } catch (e) {
-                                  if (mounted) {
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(content: Text('Hata: $e')),
-                                    );
-                                  }
-                                }
-                              },
-                            );
-                          },
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('Kapat'),
-                ),
-              ],
-            );
-          },
-        );
+      controller: widget.controller,
+      player: _player,
+      currentItem: _currentItem,
+      currentEpisode: _currentEpisode,
+      isLive: _currentItem.kind == MediaKind.live,
+      prefs: _comfortPrefs,
+      playbackSpeed: _playbackSpeed,
+      subtitleDelaySeconds: _subtitleDelaySeconds,
+      secondarySubtitleTrackId: _secondarySubTrackId,
+      onPrefsChanged: _applyAndSaveComfortPrefs,
+      onSpeedChanged: (spd) async {
+        await _player.setRate(spd);
+        if (mounted) setState(() => _playbackSpeed = spd);
+      },
+      onSubtitleDelayChanged: (delay) async {
+        if (mounted) setState(() => _subtitleDelaySeconds = delay);
+        await PlaybackWatchdog.applySubtitleDelay(_player, delay);
+      },
+      onSecondarySubtitleChanged: (trackId) async {
+        if (mounted) setState(() => _secondarySubTrackId = trackId);
+        await PlaybackWatchdog.applySecondarySubtitleTrack(_player, trackId);
       },
     );
+    _scheduleControlsAutoHide();
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
@@ -805,8 +619,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     if (key == LogicalKeyboardKey.space ||
         key == LogicalKeyboardKey.mediaPlayPause ||
-        (!_channelDrawerOpen && key == LogicalKeyboardKey.select)) {
+        (!_channelDrawerOpen &&
+            !_nextEpisodePromptVisible &&
+            key == LogicalKeyboardKey.select)) {
       _player.playOrPause();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyQ) {
+      _openQualitySheet();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyA) {
+      _cycleAspectMode();
       return KeyEventResult.handled;
     }
     if (_currentItem.kind == MediaKind.live) {
@@ -849,6 +673,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack) {
+      if (_nextEpisodePromptVisible) {
+        setState(() {
+          _nextEpisodePromptVisible = false;
+          _nextEpisodePromptDismissed = true;
+        });
+        return KeyEventResult.handled;
+      }
       if (_channelDrawerOpen) {
         setState(() => _channelDrawerOpen = false);
         return KeyEventResult.handled;
@@ -874,10 +705,19 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _progressSaveTimer?.cancel();
     _relayFollowTimer?.cancel();
     _posSub?.cancel();
+    _playingSub?.cancel();
     _errSub?.cancel();
+    _watchdog.dispose();
     _channelSearchFocus.dispose();
     _channelSearchCtrl.dispose();
     _player.dispose();
+    final tempSub = widget.initialTempSubtitlePath;
+    if (tempSub != null && tempSub.isNotEmpty) {
+      try {
+        final f = File(tempSub);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+    }
     super.dispose();
   }
 
@@ -886,6 +726,14 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     final titleText = _currentEpisode != null
         ? '${_currentItem.title} • S${_currentEpisode!.seasonNumber}B${_currentEpisode!.episodeNumber} - ${_currentEpisode!.title}'
         : _currentItem.title;
+
+    final videoWidget = Video(
+      key: _videoKey,
+      controller: _videoController,
+      controls: NoVideoControls,
+      fit: _comfortPrefs.aspectMode.boxFit,
+      subtitleViewConfiguration: _comfortPrefs.toSubtitleViewConfiguration(),
+    );
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -905,12 +753,36 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
               fit: StackFit.expand,
               children: [
                 Center(
-                  child: Video(
-                    controller: _videoController,
-                    controls: NoVideoControls,
-                  ),
+                  child: _comfortPrefs.aspectMode == VideoAspectMode.ratio16x9
+                      ? AspectRatio(aspectRatio: 16 / 9, child: videoWidget)
+                      : videoWidget,
+                ),
+                ListenableBuilder(
+                  listenable: _watchdog,
+                  builder: (context, _) {
+                    if (!_watchdog.isReconnecting) {
+                      return const SizedBox.shrink();
+                    }
+                    return ReconnectingStatusBadge(
+                      message:
+                          _watchdog.statusMessage ?? 'Yeniden bağlanıyor...',
+                    );
+                  },
                 ),
                 if (_controlsVisible) _buildOverlayHud(titleText),
+                if (_nextEpisodePromptVisible &&
+                    _nextEpisode != null &&
+                    _currentItem.kind != MediaKind.live)
+                  NextEpisodeCountdownOverlay(
+                    nextEpisode: _nextEpisode!,
+                    onPlayNext: _playNextEpisode,
+                    onCancel: () {
+                      setState(() {
+                        _nextEpisodePromptVisible = false;
+                        _nextEpisodePromptDismissed = true;
+                      });
+                    },
+                  ),
                 if (_channelDrawerOpen && _currentItem.kind == MediaKind.live)
                   _buildLiveChannelDrawer(),
               ],
@@ -923,6 +795,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   Widget _buildOverlayHud(String titleText) {
     final isLive = _currentItem.kind == MediaKind.live;
+    final isNarrow = MediaQuery.sizeOf(context).width < 620;
     return Container(
       decoration: BoxDecoration(
         gradient: LinearGradient(
@@ -942,14 +815,20 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           children: [
             // Üst Bar
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              padding: EdgeInsets.symmetric(
+                horizontal: isNarrow ? 8 : 16,
+                vertical: isNarrow ? 6 : 10,
+              ),
               child: Row(
                 children: [
                   IconButton(
-                    icon: const Icon(Icons.arrow_back_rounded, size: 28),
+                    icon: Icon(
+                      Icons.arrow_back_rounded,
+                      size: isNarrow ? 24 : 28,
+                    ),
                     onPressed: () => Navigator.of(context).maybePop(),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 4),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -958,16 +837,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                           titleText,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 17,
+                          style: TextStyle(
+                            fontSize: isNarrow ? 14.5 : 17,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
                         if (_activeSourceLabel != null)
                           Text(
                             _activeSourceLabel!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontSize: 12,
+                              fontSize: 11.5,
                               color: AuraColors.accentCyan,
                             ),
                           ),
@@ -984,6 +865,20 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                             widget.controller.lanRelay.connectedRemoteViewers;
                         if (_joinedRelay != null) {
                           return const SizedBox.shrink();
+                        }
+                        if (isNarrow) {
+                          return IconButton(
+                            tooltip: hosting
+                                ? 'Ortak Yayın Açık (+$viewers)'
+                                : 'Ortak Yayın Paylaş',
+                            onPressed: _toggleLiveRelaySharing,
+                            icon: Icon(
+                              hosting
+                                  ? Icons.cast_connected_rounded
+                                  : Icons.cast_rounded,
+                              color: hosting ? AuraColors.success : null,
+                            ),
+                          );
                         }
                         return Padding(
                           padding: const EdgeInsets.only(right: 8),
@@ -1008,29 +903,70 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                         );
                       },
                     ),
-                    FilledButton.tonalIcon(
-                      onPressed: () {
-                        setState(
-                          () => _channelDrawerOpen = !_channelDrawerOpen,
-                        );
-                      },
-                      icon: const Icon(Icons.format_list_bulleted_rounded),
-                      label: const Text('Kanallar'),
-                    ),
+                    if (isNarrow)
+                      IconButton(
+                        tooltip: 'Kanallar',
+                        onPressed: () {
+                          setState(
+                            () => _channelDrawerOpen = !_channelDrawerOpen,
+                          );
+                        },
+                        icon: const Icon(Icons.format_list_bulleted_rounded),
+                      )
+                    else
+                      FilledButton.tonalIcon(
+                        onPressed: () {
+                          setState(
+                            () => _channelDrawerOpen = !_channelDrawerOpen,
+                          );
+                        },
+                        icon: const Icon(Icons.format_list_bulleted_rounded),
+                        label: const Text('Kanallar'),
+                      ),
                   ],
                   if (_nextEpisode != null)
-                    FilledButton.tonalIcon(
-                      onPressed: _playNextEpisode,
-                      icon: const Icon(Icons.skip_next_rounded),
-                      label: const Text('Sonraki Bölüm'),
-                    ),
-                  const SizedBox(width: 8),
+                    isNarrow
+                        ? IconButton(
+                            tooltip: 'Sonraki Bölüm',
+                            onPressed: _playNextEpisode,
+                            icon: const Icon(Icons.skip_next_rounded),
+                          )
+                        : FilledButton.tonalIcon(
+                            onPressed: _playNextEpisode,
+                            icon: const Icon(Icons.skip_next_rounded),
+                            label: const Text('Sonraki Bölüm'),
+                          ),
+                  const SizedBox(width: 2),
                   IconButton(
-                    tooltip: 'Ses, Altyazı ve Hız Ayarları',
-                    onPressed: _openAudioAndSubtitleSheet,
-                    icon: const Icon(Icons.tune_rounded, size: 26),
+                    visualDensity:
+                        isNarrow ? VisualDensity.compact : VisualDensity.standard,
+                    tooltip: 'Kalite Seç (Q)',
+                    onPressed: _openQualitySheet,
+                    icon: Icon(
+                      Icons.high_quality_rounded,
+                      size: isNarrow ? 22 : 25,
+                    ),
+                  ),
+                  if (!isNarrow)
+                    IconButton(
+                      tooltip:
+                          'Ekran Oranı: ${_comfortPrefs.aspectMode.label} (A)',
+                      onPressed: _cycleAspectMode,
+                      icon: const Icon(Icons.aspect_ratio_rounded, size: 24),
+                    ),
+                  IconButton(
+                    visualDensity:
+                        isNarrow ? VisualDensity.compact : VisualDensity.standard,
+                    tooltip: 'Ses, Altyazı ve Konfor Ayarları',
+                    onPressed: _openComfortSheet,
+                    icon: Icon(
+                      Icons.tune_rounded,
+                      size: isNarrow ? 23 : 26,
+                    ),
                   ),
                   IconButton(
+                    visualDensity:
+                        isNarrow ? VisualDensity.compact : VisualDensity.standard,
                     tooltip: _isFullscreen
                         ? 'Tam Ekrandan Çık (Esc / F)'
                         : 'Tam Ekran (F / Çift Tık)',
@@ -1039,7 +975,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                       _isFullscreen
                           ? Icons.fullscreen_exit_rounded
                           : Icons.fullscreen_rounded,
-                      size: 28,
+                      size: isNarrow ? 24 : 28,
                     ),
                   ),
                 ],
@@ -1176,7 +1112,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                           ),
                           label: const Text('Kanal Listesi'),
                         ),
-                      ] else
+                      ] else ...[
                         IconButton(
                           iconSize: 32,
                           tooltip: '10 sn ileri',
@@ -1188,6 +1124,17 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                           },
                           icon: const Icon(Icons.forward_10_rounded),
                         ),
+                        FilledButton.tonalIcon(
+                          onPressed: _skipIntro,
+                          icon: const Icon(
+                            Icons.fast_forward_rounded,
+                            size: 18,
+                          ),
+                          label: Text(
+                            isNarrow ? '+85 sn' : 'İntro Atla (+85 sn)',
+                          ),
+                        ),
+                      ],
                       const SizedBox(width: 24),
                       StreamBuilder<double>(
                         stream: _player.stream.volume,
@@ -1218,7 +1165,16 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                               );
                             },
                           ),
-                          const SizedBox(width: 12),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: _cycleAspectMode,
+                            icon: const Icon(
+                              Icons.aspect_ratio_rounded,
+                              size: 18,
+                            ),
+                            label: Text(_comfortPrefs.aspectMode.label),
+                          ),
+                          const SizedBox(width: 4),
                           FilledButton.tonalIcon(
                             onPressed: _toggleFullscreen,
                             icon: Icon(

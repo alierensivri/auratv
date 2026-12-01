@@ -3,6 +3,8 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -17,10 +19,16 @@ class SecureVault {
   static const _kTmdbApiKey = 'auratv_tmdb_key_v1';
   static const _kOpenSubtitlesKey = 'auratv_opensub_key_v1';
   static const _kCloudSyncConfig = 'auratv_cloud_sync_v1';
+  static const _kWebDavSecretPrefix = 'auratv_webdav_secret_v1_';
+  static const _kTorrServerPassword = 'auratv_torrserver_pass_v1';
 
   final FlutterSecureStorage _secureStorage;
   Directory? _supportDir;
+  Future<Directory>? _supportDirInFlight;
   final Map<String, Future<void>> _writeChains = {};
+  final Map<String, Map<String, dynamic>> _memoryJsonFallback = {};
+  final Map<String, String> _memorySecretFallback = {};
+  bool _usingMemoryFallback = kIsWeb;
   int _tmpCounter = 0;
 
   SecureVault({
@@ -29,15 +37,60 @@ class SecureVault {
   })  : _secureStorage = secureStorage ?? const FlutterSecureStorage(),
         _supportDir = supportDirectory;
 
+  /// Uygulama Web'de açıldıysa veya yerel dosya sistemi eklentisi kullanılamıyorsa `true`.
+  bool get isUsingMemoryFallback => _usingMemoryFallback;
+
+  /// Uygulama veri dizinini yalnızca ana isolate üzerinde bir kez çözüp önbelleğe alır.
+  /// `path_provider` eklentisi eksikse Windows'ta `%LOCALAPPDATA%` yedeğine düşer.
   Future<Directory> getSupportDirectory() async {
     if (_supportDir != null) return _supportDir!;
-    final base = await getApplicationSupportDirectory();
-    final dir = Directory('${base.path}${Platform.pathSeparator}auratv_data');
+    if (kIsWeb) {
+      _usingMemoryFallback = true;
+      throw UnsupportedError(
+        'Web tarayıcı ortamında yerel disk dizini desteklenmez; veriler yalnızca bu oturum için bellekte tutulur.',
+      );
+    }
+    _supportDirInFlight ??= _resolveSupportDirectoryOnce();
+    try {
+      final dir = await _supportDirInFlight!;
+      _supportDir = dir;
+      return dir;
+    } finally {
+      _supportDirInFlight = null;
+    }
+  }
+
+  Future<Directory> _resolveSupportDirectoryOnce() async {
+    Directory baseDir;
+    try {
+      baseDir = await getApplicationSupportDirectory();
+    } on MissingPluginException {
+      baseDir = _fallbackNativeSupportBaseDir();
+    } catch (_) {
+      baseDir = _fallbackNativeSupportBaseDir();
+    }
+    final dir = Directory('${baseDir.path}${Platform.pathSeparator}auratv_data');
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
-    _supportDir = dir;
     return dir;
+  }
+
+  static Directory _fallbackNativeSupportBaseDir() {
+    if (Platform.isWindows) {
+      final localAppData = Platform.environment['LOCALAPPDATA'] ??
+          Platform.environment['APPDATA'];
+      if (localAppData != null && localAppData.trim().isNotEmpty) {
+        return Directory('$localAppData${Platform.pathSeparator}AuraTV');
+      }
+    }
+    final home = Platform.environment['HOME'];
+    if (home != null && home.trim().isNotEmpty) {
+      return Directory('$home${Platform.pathSeparator}.auratv');
+    }
+    return Directory(
+      '${Directory.systemTemp.path}${Platform.pathSeparator}auratv_fallback',
+    );
   }
 
   Future<Directory> getDownloadsDirectory() async {
@@ -49,11 +102,42 @@ class SecureVault {
     return dl;
   }
 
-  // --- Şifreli Kimlik Bilgileri (Xtream, TMDB, OpenSubtitles, Sync) ---
+  Future<String?> _safeSecureRead(String key) async {
+    if (kIsWeb) return _memorySecretFallback[key];
+    try {
+      return await _secureStorage.read(key: key);
+    } on MissingPluginException {
+      return _memorySecretFallback[key];
+    }
+  }
+
+  Future<void> _safeSecureWrite(String key, String value) async {
+    if (kIsWeb) {
+      _memorySecretFallback[key] = value;
+      return;
+    }
+    try {
+      await _secureStorage.write(key: key, value: value);
+    } on MissingPluginException {
+      _memorySecretFallback[key] = value;
+    }
+  }
+
+  Future<void> _safeSecureDelete(String key) async {
+    _memorySecretFallback.remove(key);
+    if (kIsWeb) return;
+    try {
+      await _secureStorage.delete(key: key);
+    } on MissingPluginException {
+      // Bellek içi kopya zaten temizlendi
+    }
+  }
+
+  // --- Şifreli Kimlik Bilgileri (Xtream, TMDB, OpenSubtitles, Sync, WebDAV) ---
 
   Future<XtreamCredentials?> loadXtreamCredentials() async {
     try {
-      final raw = await _secureStorage.read(key: _kXtreamCreds);
+      final raw = await _safeSecureRead(_kXtreamCreds);
       if (raw == null || raw.isEmpty) return null;
       final map = jsonDecode(raw) as Map<String, dynamic>;
       final creds = XtreamCredentials.fromJson(map);
@@ -65,57 +149,54 @@ class SecureVault {
 
   Future<void> saveXtreamCredentials(XtreamCredentials? creds) async {
     if (creds == null) {
-      await _secureStorage.delete(key: _kXtreamCreds);
+      await _safeSecureDelete(_kXtreamCreds);
       return;
     }
-    await _secureStorage.write(
-      key: _kXtreamCreds,
-      value: jsonEncode(creds.toJson()),
-    );
+    await _safeSecureWrite(_kXtreamCreds, jsonEncode(creds.toJson()));
   }
 
   Future<String?> loadSecondaryM3uUrl() async {
-    final v = await _secureStorage.read(key: _kSecondaryM3uUrl);
+    final v = await _safeSecureRead(_kSecondaryM3uUrl);
     return (v == null || v.trim().isEmpty) ? null : v.trim();
   }
 
   Future<void> saveSecondaryM3uUrl(String? url) async {
     if (url == null || url.trim().isEmpty) {
-      await _secureStorage.delete(key: _kSecondaryM3uUrl);
+      await _safeSecureDelete(_kSecondaryM3uUrl);
     } else {
-      await _secureStorage.write(key: _kSecondaryM3uUrl, value: url.trim());
+      await _safeSecureWrite(_kSecondaryM3uUrl, url.trim());
     }
   }
 
   Future<String?> loadTmdbApiKey() async {
-    final v = await _secureStorage.read(key: _kTmdbApiKey);
+    final v = await _safeSecureRead(_kTmdbApiKey);
     return (v == null || v.trim().isEmpty) ? null : v.trim();
   }
 
   Future<void> saveTmdbApiKey(String? key) async {
     if (key == null || key.trim().isEmpty) {
-      await _secureStorage.delete(key: _kTmdbApiKey);
+      await _safeSecureDelete(_kTmdbApiKey);
     } else {
-      await _secureStorage.write(key: _kTmdbApiKey, value: key.trim());
+      await _safeSecureWrite(_kTmdbApiKey, key.trim());
     }
   }
 
   Future<String?> loadOpenSubtitlesApiKey() async {
-    final v = await _secureStorage.read(key: _kOpenSubtitlesKey);
+    final v = await _safeSecureRead(_kOpenSubtitlesKey);
     return (v == null || v.trim().isEmpty) ? null : v.trim();
   }
 
   Future<void> saveOpenSubtitlesApiKey(String? key) async {
     if (key == null || key.trim().isEmpty) {
-      await _secureStorage.delete(key: _kOpenSubtitlesKey);
+      await _safeSecureDelete(_kOpenSubtitlesKey);
     } else {
-      await _secureStorage.write(key: _kOpenSubtitlesKey, value: key.trim());
+      await _safeSecureWrite(_kOpenSubtitlesKey, key.trim());
     }
   }
 
   Future<CloudSyncConfig?> loadCloudSyncConfig() async {
     try {
-      final raw = await _secureStorage.read(key: _kCloudSyncConfig);
+      final raw = await _safeSecureRead(_kCloudSyncConfig);
       if (raw == null || raw.isEmpty) return null;
       return CloudSyncConfig.fromJson(jsonDecode(raw) as Map<String, dynamic>);
     } catch (_) {
@@ -125,13 +206,46 @@ class SecureVault {
 
   Future<void> saveCloudSyncConfig(CloudSyncConfig? config) async {
     if (config == null || !config.isConfigured) {
-      await _secureStorage.delete(key: _kCloudSyncConfig);
+      await _safeSecureDelete(_kCloudSyncConfig);
       return;
     }
-    await _secureStorage.write(
-      key: _kCloudSyncConfig,
-      value: jsonEncode(config.toJson()),
-    );
+    await _safeSecureWrite(_kCloudSyncConfig, jsonEncode(config.toJson()));
+  }
+
+  Future<String?> loadWebDavSecret(String accountId) async {
+    final cleanId = accountId.trim();
+    if (cleanId.isEmpty) return null;
+    final v = await _safeSecureRead('$_kWebDavSecretPrefix$cleanId');
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  Future<void> saveWebDavSecret(String accountId, String? secret) async {
+    final cleanId = accountId.trim();
+    if (cleanId.isEmpty) return;
+    if (secret == null || secret.isEmpty) {
+      await _safeSecureDelete('$_kWebDavSecretPrefix$cleanId');
+    } else {
+      await _safeSecureWrite('$_kWebDavSecretPrefix$cleanId', secret);
+    }
+  }
+
+  Future<void> deleteWebDavSecret(String accountId) async {
+    final cleanId = accountId.trim();
+    if (cleanId.isEmpty) return;
+    await _safeSecureDelete('$_kWebDavSecretPrefix$cleanId');
+  }
+
+  Future<String?> loadTorrServerPassword() async {
+    final v = await _safeSecureRead(_kTorrServerPassword);
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  Future<void> saveTorrServerPassword(String? password) async {
+    if (password == null || password.isEmpty) {
+      await _safeSecureDelete(_kTorrServerPassword);
+    } else {
+      await _safeSecureWrite(_kTorrServerPassword, password);
+    }
   }
 
   // --- PIN Doğrulama ve Üretme (Salted SHA-256) ---
@@ -163,9 +277,15 @@ class SecureVault {
     return diff == 0;
   }
 
-  // --- Atomik JSON Dosya Okuma / Yazma ---
+  // --- Atomik JSON Dosya Okuma / Yazma (Web'de Bellek İçi Fallback) ---
 
   Future<Map<String, dynamic>> readJsonMap(String fileName) async {
+    if (kIsWeb || _usingMemoryFallback) {
+      final cached = _memoryJsonFallback[fileName];
+      return cached != null
+          ? Map<String, dynamic>.from(cached)
+          : <String, dynamic>{};
+    }
     try {
       final dir = await getSupportDirectory();
       final file = File('${dir.path}${Platform.pathSeparator}$fileName');
@@ -177,12 +297,20 @@ class SecureVault {
       if (decoded is Map) return Map<String, dynamic>.from(decoded);
       return <String, dynamic>{};
     } catch (_) {
-      return <String, dynamic>{};
+      final cached = _memoryJsonFallback[fileName];
+      return cached != null
+          ? Map<String, dynamic>.from(cached)
+          : <String, dynamic>{};
     }
   }
 
   Future<void> writeJsonMap(String fileName, Map<String, dynamic> data) {
     final encoded = jsonEncode(data);
+    if (kIsWeb || _usingMemoryFallback) {
+      _memoryJsonFallback[fileName] =
+          Map<String, dynamic>.from(jsonDecode(encoded) as Map);
+      return Future<void>.value();
+    }
     final prev = _writeChains[fileName] ?? Future<void>.value();
     final next = prev.catchError((_) {}).then(
           (_) => _writeSerialized(fileName, encoded),

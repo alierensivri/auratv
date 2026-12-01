@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../models/media_models.dart';
 import '../../state/app_controller.dart';
 import '../theme/aura_theme.dart';
+import 'stremio_addons_sheet.dart';
+import 'webdav_browser_view.dart';
 
 class SyncAndProfilesView extends StatefulWidget {
   final AppController controller;
@@ -149,12 +151,16 @@ class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
   @override
   Widget build(BuildContext context) {
     final sync = widget.controller.syncService;
+    final isCompact = MediaQuery.sizeOf(context).width < 600;
     return ListView(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.all(isCompact ? 14 : 24),
       children: [
-        const Text(
+        Text(
           'Profiller ve Çoklu Cihaz Eşitleme',
-          style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+          style: TextStyle(
+            fontSize: isCompact ? 20 : 24,
+            fontWeight: FontWeight.w800,
+          ),
         ),
         const SizedBox(height: 6),
         const Text(
@@ -170,14 +176,17 @@ class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     const Text(
                       'Profiller',
                       style:
                           TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
                     ),
-                    const Spacer(),
                     FilledButton.tonalIcon(
                       onPressed: _showAddProfileDialog,
                       icon: const Icon(Icons.person_add_alt_1_rounded),
@@ -257,10 +266,14 @@ class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
                   children: [
                     Icon(Icons.tv_rounded, color: AuraColors.accentCyan),
                     SizedBox(width: 10),
-                    Text(
-                      'Ev İçi Wi-Fi ile Google TV / Telefon Hızlı Eşleştirme',
-                      style:
-                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    Expanded(
+                      child: Text(
+                        'Ev İçi Wi-Fi ile Google TV / Telefon Hızlı Eşleştirme',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -407,10 +420,14 @@ class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
                   children: [
                     Icon(Icons.cloud_sync_rounded, color: AuraColors.accent),
                     SizedBox(width: 10),
-                    Text(
-                      'Uçtan Uca Şifreli Kişisel Bulut Eşitleme (İsteğe Bağlı)',
-                      style:
-                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    Expanded(
+                      child: Text(
+                        'Uçtan Uca Şifreli Kişisel Bulut Eşitleme (İsteğe Bağlı)',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -564,13 +581,17 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
   @override
   Widget build(BuildContext context) {
     final status = widget.controller.accountStatus;
+    final isCompact = MediaQuery.sizeOf(context).width < 600;
 
     return ListView(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.all(isCompact ? 14 : 24),
       children: [
-        const Text(
+        Text(
           'Xtream Codes / M3U ve Güvenlik Ayarları',
-          style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+          style: TextStyle(
+            fontSize: isCompact ? 20 : 24,
+            fontWeight: FontWeight.w800,
+          ),
         ),
         const SizedBox(height: 16),
 
@@ -607,14 +628,17 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     const Text(
                       'Xtream Codes veya M3U Bağlantısı',
                       style:
-                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                          TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
                     ),
-                    const Spacer(),
                     if (status != null)
                       Chip(
                         backgroundColor: status.isActive
@@ -622,6 +646,7 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
                             : AuraColors.danger.withValues(alpha: 0.2),
                         label: Text(
                           'Durum: ${status.status} (${status.activeConnections}/${status.maxConnections} aktif)',
+                          style: const TextStyle(fontSize: 12),
                         ),
                       ),
                   ],
@@ -639,25 +664,38 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
                   ),
                 ),
                 const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _userCtrl,
-                        decoration:
-                            const InputDecoration(labelText: 'Kullanıcı Adı'),
+                if (isCompact) ...[
+                  TextField(
+                    controller: _userCtrl,
+                    decoration:
+                        const InputDecoration(labelText: 'Kullanıcı Adı'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _passCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: 'Şifre'),
+                  ),
+                ] else
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _userCtrl,
+                          decoration:
+                              const InputDecoration(labelText: 'Kullanıcı Adı'),
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: TextField(
-                        controller: _passCtrl,
-                        obscureText: true,
-                        decoration: const InputDecoration(labelText: 'Şifre'),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: TextField(
+                          controller: _passCtrl,
+                          obscureText: true,
+                          decoration: const InputDecoration(labelText: 'Şifre'),
+                        ),
                       ),
-                    ),
-                  ],
-                ),
+                    ],
+                  ),
                 const SizedBox(height: 12),
                 TextField(
                   controller: _m3uCtrl,
@@ -895,6 +933,12 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
             ),
           ),
         ),
+        const SizedBox(height: 18),
+
+        // Stremio Eklentileri (HTTP VOD) ve WebDAV Bulut Akışı
+        StremioAddonsSettingsCard(controller: widget.controller),
+        const SizedBox(height: 18),
+        WebDavSettingsSection(controller: widget.controller),
         const SizedBox(height: 18),
 
         // İsteğe Bağlı TMDB & OpenSubtitles Anahtarları

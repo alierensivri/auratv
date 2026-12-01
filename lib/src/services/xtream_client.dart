@@ -534,7 +534,10 @@ class XtreamAndCatalogClient {
     } else {
       final res = await _dio.get<String>(
         trimmed,
-        options: Options(responseType: ResponseType.plain),
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: source.httpHeaders,
+        ),
       );
       body = res.data ?? '';
     }
@@ -562,6 +565,7 @@ class XtreamAndCatalogClient {
           directStreamUrl: parsed[i].directStreamUrl,
           directDownloadUrl: parsed[i].directDownloadUrl,
           containerExtension: parsed[i].containerExtension,
+          httpHeaders: source.httpHeaders,
         ),
     ];
   }
@@ -592,6 +596,47 @@ class XtreamAndCatalogClient {
             : (typeStr == 'tv' || typeStr == 'live'
                 ? MediaKind.live
                 : MediaKind.movie);
+        final rawHeaders = m['httpHeaders'] ?? m['headers'];
+        Map<String, String>? mergedHeaders;
+        if (source.httpHeaders != null || rawHeaders is Map) {
+          mergedHeaders = <String, String>{
+            ...?source.httpHeaders,
+            if (rawHeaders is Map)
+              for (final e in rawHeaders.entries)
+                if (e.key.toString().trim().isNotEmpty &&
+                    (e.value?.toString().trim().isNotEmpty ?? false))
+                  e.key.toString().trim(): e.value.toString().trim(),
+          };
+          if (mergedHeaders.isEmpty) mergedHeaders = null;
+        }
+        final rawVariants = m['qualityVariants'] ?? m['qualities'];
+        List<DownloadQualityOption>? variants;
+        if (rawVariants is List && rawVariants.isNotEmpty) {
+          variants = rawVariants
+              .whereType<Map>()
+              .map(
+                (q) => DownloadQualityOption.fromJson(
+                  Map<String, dynamic>.from(q),
+                ),
+              )
+              .where((q) => q.url.isNotEmpty)
+              .toList();
+          if (variants.isEmpty) variants = null;
+        }
+        final rawSubs = m['remoteSubtitles'] ?? m['subtitles'];
+        List<SubtitleSearchResult>? subs;
+        if (rawSubs is List && rawSubs.isNotEmpty) {
+          subs = rawSubs
+              .whereType<Map>()
+              .map(
+                (s) => SubtitleSearchResult.fromJson(
+                  Map<String, dynamic>.from(s),
+                ),
+              )
+              .where((s) => s.resolvedUri != null)
+              .toList();
+          if (subs.isEmpty) subs = null;
+        }
         out.add(
           MediaItem(
             id: 'ext_${source.id}_${m['id'] ?? i}',
@@ -606,6 +651,9 @@ class XtreamAndCatalogClient {
             rating: _parseRating(m['imdbRating'] ?? m['rating']),
             directStreamUrl: streamUrl,
             directDownloadUrl: kind == MediaKind.live ? null : streamUrl,
+            httpHeaders: mergedHeaders,
+            qualityVariants: variants,
+            remoteSubtitles: subs,
           ),
         );
       }

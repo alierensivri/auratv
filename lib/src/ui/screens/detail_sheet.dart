@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_models.dart';
 import '../../services/download_manager.dart';
+import '../../services/stremio_addon_client.dart';
 import '../../state/app_controller.dart';
 import '../player/aura_player_screen.dart';
 import '../theme/aura_theme.dart';
@@ -27,6 +28,7 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
   bool _episodeSelectMode = false;
   final Set<String> _selectedEpisodeIds = <String>{};
   bool _loading = true;
+  bool _matchedIptvVod = false;
   String? _error;
 
   @override
@@ -48,6 +50,7 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
         setState(() {
           _seriesDetails = details;
           _item = details.series;
+          _matchedIptvVod = widget.controller.lastStremioMatchedIptv;
           if (details.seasons.isNotEmpty) {
             _selectedSeason = details.seasons.keys.first;
           }
@@ -55,12 +58,59 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
       } else {
         final resolved = await widget.controller.resolvePlayableItem(_item);
         if (!mounted) return;
-        setState(() => _item = resolved);
+        setState(() {
+          _item = resolved;
+          _matchedIptvVod = widget.controller.lastStremioMatchedIptv;
+          _error = widget.controller.lastStremioWarning;
+        });
       }
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _playStremioEpisode(
+    EpisodeItem ep,
+    List<EpisodeItem> episodes,
+    int startSeconds,
+  ) async {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Stremio akışları ve altyazıları çözümleniyor...'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+    try {
+      final res = await widget.controller.resolveStremioEpisode(_item, ep);
+      if (!mounted) return;
+      if (res.episode.directUrl == null || res.episode.directUrl!.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              res.warning ??
+                  'Bu bölüm için doğrudan HTTP akışı bulunamadı (yalnızca doğrudan HTTP akışı desteklenir).',
+            ),
+          ),
+        );
+        return;
+      }
+      if (res.matchedIptv && !_matchedIptvVod) {
+        setState(() => _matchedIptvVod = true);
+      }
+      _openPlayer(
+        streamUrl: res.episode.directUrl!,
+        episode: res.episode,
+        seasonEpisodes: episodes,
+        startSeconds: startSeconds,
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Bölüm akışı alınamadı: $e')),
+        );
+      }
     }
   }
 
@@ -99,12 +149,16 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
             widget.controller.syncService.progressFor(progressKey);
         final dlTask = widget.controller.downloads.taskFor(progressKey);
 
+        final isCompact = MediaQuery.sizeOf(context).width < 600;
+
         return Scaffold(
           body: CustomScrollView(
             slivers: [
               SliverAppBar(
-                expandedHeight: 320,
-                pinned: true,
+                expandedHeight: isCompact ? 220 : 320,
+                pinned: false,
+                floating: true,
+                snap: true,
                 backgroundColor: AuraColors.bgPrimary,
                 flexibleSpace: FlexibleSpaceBar(
                   background: Stack(
@@ -139,14 +193,19 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
               ),
               SliverToBoxAdapter(
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 36),
+                  padding: EdgeInsets.fromLTRB(
+                    isCompact ? 14 : 24,
+                    8,
+                    isCompact ? 14 : 24,
+                    36,
+                  ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         _item.title,
-                        style: const TextStyle(
-                          fontSize: 28,
+                        style: TextStyle(
+                          fontSize: isCompact ? 22 : 28,
                           fontWeight: FontWeight.w800,
                         ),
                       ),
@@ -177,6 +236,27 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                                 color: AuraColors.accentCyan,
                               ),
                               label: Text(_item.qualityBadge!),
+                            ),
+                          if (_matchedIptvVod)
+                            Chip(
+                              avatar: const Icon(
+                                Icons.check_circle_rounded,
+                                size: 16,
+                                color: AuraColors.success,
+                              ),
+                              label: const Text('IPTV VOD ile eşleşti'),
+                            ),
+                          if (_item.qualityVariants != null &&
+                              _item.qualityVariants!.length > 1)
+                            Chip(
+                              avatar: const Icon(
+                                Icons.high_quality_rounded,
+                                size: 16,
+                                color: AuraColors.accentCyan,
+                              ),
+                              label: Text(
+                                '${_item.qualityVariants!.length} Akış Kaynağı (Q)',
+                              ),
                             ),
                           if (_item.sizeBytes != null && _item.sizeBytes! > 0)
                             Chip(
@@ -395,10 +475,14 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                           '${_item.title} • $_selectedSeason. Sezonun Tamamı',
                     ),
                     icon: const Icon(Icons.downloading_rounded, size: 19),
-                    label: Text(
-                      seasonKnownBytes > 0
-                          ? 'Tüm $_selectedSeason. Sezonu Sırayla İndir (${downloadableSeasonEps.length} Bölüm • ${DownloadQualityOption.formatByteSize(seasonKnownBytes, isEstimated: seasonAnyEstimated)})'
-                          : 'Tüm $_selectedSeason. Sezonu Sırayla İndir (${downloadableSeasonEps.length} Bölüm)',
+                    label: Flexible(
+                      child: Text(
+                        seasonKnownBytes > 0
+                            ? 'Tüm $_selectedSeason. Sezonu İndir (${downloadableSeasonEps.length} Bölüm • ${DownloadQualityOption.formatByteSize(seasonKnownBytes, isEstimated: seasonAnyEstimated)})'
+                            : 'Tüm $_selectedSeason. Sezonu İndir (${downloadableSeasonEps.length} Bölüm)',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
                   ),
                   OutlinedButton.icon(
@@ -533,6 +617,164 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
               '${ep.durationSeconds! ~/ 60} dk',
           ];
 
+          final isCompactEp = MediaQuery.sizeOf(context).width < 640;
+          final leadingWidget = _episodeSelectMode
+              ? IconButton(
+                  onPressed: ep.directUrl == null
+                      ? null
+                      : () {
+                          setState(() {
+                            if (isEpSelected) {
+                              _selectedEpisodeIds.remove(ep.id);
+                            } else {
+                              _selectedEpisodeIds.add(ep.id);
+                            }
+                          });
+                        },
+                  icon: Icon(
+                    isEpSelected
+                        ? Icons.check_box_rounded
+                        : Icons.check_box_outline_blank_rounded,
+                    color: isEpSelected
+                        ? AuraColors.accentCyan
+                        : AuraColors.textSecondary,
+                  ),
+                )
+              : CircleAvatar(
+                  radius: 18,
+                  backgroundColor: AuraColors.bgElevated,
+                  child: Text(
+                    '${ep.episodeNumber}',
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                );
+
+          final actionButtons = Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.end,
+            children: [
+              if (ep.directUrl != null)
+                OutlinedButton.icon(
+                  onPressed: (epDl?.status == DownloadStatus.downloading ||
+                          epDl?.status == DownloadStatus.queued)
+                      ? null
+                      : () => _promptQualityAndDownload(
+                            downloadId: epDlKey,
+                            title:
+                                '${_item.title} S${ep.seasonNumber}B${ep.episodeNumber}',
+                            subtitle: ep.title,
+                            posterUrl: ep.stillUrl ?? _item.posterUrl,
+                            fallbackUrl: ep.directUrl!,
+                            fallbackExtension: ep.containerExtension,
+                            episode: ep,
+                          ),
+                  icon: Icon(
+                    switch (epDl?.status) {
+                      DownloadStatus.completed => Icons.download_done_rounded,
+                      DownloadStatus.queued => Icons.schedule_rounded,
+                      DownloadStatus.downloading => Icons.downloading_rounded,
+                      _ => Icons.download_rounded,
+                    },
+                    size: 17,
+                    color: switch (epDl?.status) {
+                      DownloadStatus.completed => AuraColors.success,
+                      DownloadStatus.queued ||
+                      DownloadStatus.downloading =>
+                        AuraColors.accentCyan,
+                      _ => null,
+                    },
+                  ),
+                  label: Text(
+                    switch (epDl?.status) {
+                      DownloadStatus.completed => 'İndirildi',
+                      DownloadStatus.downloading =>
+                        'İndiriliyor %${(epDl!.progress * 100).round()}',
+                      DownloadStatus.queued => 'Sırada #${queuePos ?? 1}',
+                      _ => (ep.sizeBytes != null && ep.sizeBytes! > 0)
+                          ? DownloadQualityOption.formatByteSize(
+                              ep.sizeBytes,
+                              isEstimated: ep.isEstimatedSize,
+                            )
+                          : 'İndir',
+                    },
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                ),
+              if (ep.directUrl != null ||
+                  StremioAddonClient.isStremioItemId(_item.id))
+                FilledButton.icon(
+                  onPressed: () {
+                    if (StremioAddonClient.isStremioItemId(_item.id)) {
+                      _playStremioEpisode(
+                        ep,
+                        episodes,
+                        epProg?.positionSeconds ?? 0,
+                      );
+                    } else {
+                      _openPlayer(
+                        streamUrl: ep.directUrl!,
+                        episode: ep,
+                        seasonEpisodes: episodes,
+                        startSeconds: epProg?.positionSeconds ?? 0,
+                      );
+                    }
+                  },
+                  icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                  label: const Text('Oynat'),
+                ),
+            ],
+          );
+
+          final infoColumn = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                ep.title,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 14.5,
+                ),
+              ),
+              if (epMetaParts.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    epMetaParts.join(' • '),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: AuraColors.accentCyan,
+                    ),
+                  ),
+                ),
+              if (epProg != null && epProg.positionSeconds > 5)
+                Padding(
+                  padding: const EdgeInsets.only(top: 3),
+                  child: Text(
+                    'Kaldığın yer: ${_fmtSec(epProg.positionSeconds)}',
+                    style: const TextStyle(
+                      color: AuraColors.success,
+                      fontSize: 12.5,
+                    ),
+                  ),
+                )
+              else if (ep.overview != null && ep.overview!.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    ep.overview!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AuraColors.textSecondary,
+                    ),
+                  ),
+                ),
+            ],
+          );
+
           return Card(
             margin: const EdgeInsets.only(bottom: 10),
             shape: RoundedRectangleBorder(
@@ -541,7 +783,8 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                   ? const BorderSide(color: AuraColors.accentCyan, width: 1.5)
                   : BorderSide.none,
             ),
-            child: ListTile(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(14),
               onTap: (_episodeSelectMode && ep.directUrl != null)
                   ? () {
                       setState(() {
@@ -553,138 +796,41 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                       });
                     }
                   : null,
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              leading: _episodeSelectMode
-                  ? IconButton(
-                      onPressed: ep.directUrl == null
-                          ? null
-                          : () {
-                              setState(() {
-                                if (isEpSelected) {
-                                  _selectedEpisodeIds.remove(ep.id);
-                                } else {
-                                  _selectedEpisodeIds.add(ep.id);
-                                }
-                              });
-                            },
-                      icon: Icon(
-                        isEpSelected
-                            ? Icons.check_box_rounded
-                            : Icons.check_box_outline_blank_rounded,
-                        color: isEpSelected
-                            ? AuraColors.accentCyan
-                            : AuraColors.textSecondary,
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: isCompactEp ? 12 : 16,
+                  vertical: 12,
+                ),
+                child: isCompactEp
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              leadingWidget,
+                              const SizedBox(width: 12),
+                              Expanded(child: infoColumn),
+                            ],
+                          ),
+                          if (ep.directUrl != null) ...[
+                            const SizedBox(height: 10),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: actionButtons,
+                            ),
+                          ],
+                        ],
+                      )
+                    : Row(
+                        children: [
+                          leadingWidget,
+                          const SizedBox(width: 14),
+                          Expanded(child: infoColumn),
+                          const SizedBox(width: 12),
+                          actionButtons,
+                        ],
                       ),
-                    )
-                  : CircleAvatar(
-                      backgroundColor: AuraColors.bgElevated,
-                      child: Text('${ep.episodeNumber}'),
-                    ),
-              title: Text(
-                ep.title,
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-              subtitle: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (epMetaParts.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(
-                        epMetaParts.join(' • '),
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: AuraColors.accentCyan,
-                        ),
-                      ),
-                    ),
-                  if (epProg != null && epProg.positionSeconds > 5)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Text(
-                        'Kaldığın yer: ${_fmtSec(epProg.positionSeconds)}',
-                        style: const TextStyle(color: AuraColors.success),
-                      ),
-                    )
-                  else if (ep.overview != null && ep.overview!.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 3),
-                      child: Text(
-                        ep.overview!,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                ],
-              ),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (ep.directUrl != null)
-                    OutlinedButton.icon(
-                      onPressed: (epDl?.status == DownloadStatus.downloading ||
-                              epDl?.status == DownloadStatus.queued)
-                          ? null
-                          : () => _promptQualityAndDownload(
-                                downloadId: epDlKey,
-                                title:
-                                    '${_item.title} S${ep.seasonNumber}B${ep.episodeNumber}',
-                                subtitle: ep.title,
-                                posterUrl: ep.stillUrl ?? _item.posterUrl,
-                                fallbackUrl: ep.directUrl!,
-                                fallbackExtension: ep.containerExtension,
-                                episode: ep,
-                              ),
-                      icon: Icon(
-                        switch (epDl?.status) {
-                          DownloadStatus.completed =>
-                            Icons.download_done_rounded,
-                          DownloadStatus.queued => Icons.schedule_rounded,
-                          DownloadStatus.downloading =>
-                            Icons.downloading_rounded,
-                          _ => Icons.download_rounded,
-                        },
-                        size: 18,
-                        color: switch (epDl?.status) {
-                          DownloadStatus.completed => AuraColors.success,
-                          DownloadStatus.queued ||
-                          DownloadStatus.downloading =>
-                            AuraColors.accentCyan,
-                          _ => null,
-                        },
-                      ),
-                      label: Text(
-                        switch (epDl?.status) {
-                          DownloadStatus.completed => 'İndirildi',
-                          DownloadStatus.downloading =>
-                            'İndiriliyor %${(epDl!.progress * 100).round()}',
-                          DownloadStatus.queued =>
-                            'Sırada #${queuePos ?? 1}',
-                          _ => (ep.sizeBytes != null && ep.sizeBytes! > 0)
-                              ? DownloadQualityOption.formatByteSize(
-                                  ep.sizeBytes,
-                                  isEstimated: ep.isEstimatedSize,
-                                )
-                              : 'İndir',
-                        },
-                        style: const TextStyle(fontSize: 12.5),
-                      ),
-                    ),
-                  const SizedBox(width: 8),
-                  if (ep.directUrl != null)
-                    FilledButton.icon(
-                      onPressed: () => _openPlayer(
-                        streamUrl: ep.directUrl!,
-                        episode: ep,
-                        seasonEpisodes: episodes,
-                        startSeconds: epProg?.positionSeconds ?? 0,
-                      ),
-                      icon: const Icon(Icons.play_arrow_rounded),
-                      label: const Text('Oynat'),
-                    ),
-                ],
               ),
             ),
           );

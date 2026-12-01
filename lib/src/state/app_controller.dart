@@ -9,7 +9,11 @@ import '../models/media_models.dart';
 import '../services/download_manager.dart';
 import '../services/lan_stream_relay_service.dart';
 import '../services/metadata_subtitle_service.dart';
+import '../services/stremio_addon_client.dart';
 import '../services/sync_and_profile_service.dart';
+import '../services/torrserver_client.dart';
+import '../services/vod_bridge_matcher.dart';
+import '../services/webdav_client.dart';
 import '../services/xtream_client.dart';
 import '../storage/secure_vault.dart';
 
@@ -17,12 +21,17 @@ class AppController extends ChangeNotifier {
   static const _kUiPrefsFile = 'ui_prefs_v1.json';
   static const _kCatalogCacheFile = 'catalog_cache_v1.json';
   static const _kExternalSourcesFile = 'external_sources_v1.json';
+  static const _kStremioAddonsFile = 'stremio_addons_v1.json';
+  static const _kWebDavAccountsFile = 'webdav_accounts_v1.json';
   static const String kSecondaryCategoryId = '__SECONDARY_FTA__';
   static const String kPublicTurkishFtaM3uUrl =
       'https://iptv-org.github.io/iptv/countries/tr.m3u';
 
   final SecureVault vault;
   final XtreamAndCatalogClient xtreamClient;
+  final StremioAddonClient stremioClient;
+  final TorrServerClient torrServerClient;
+  final WebDavClient webDavClient;
   final DownloadManager downloads;
   final MetadataSubtitleService metadataService;
   final SyncAndProfileService syncService;
@@ -36,6 +45,20 @@ class AppController extends ChangeNotifier {
 
   List<ExternalSourceEntry> _externalSources = const [];
   final Map<String, List<MediaItem>> _externalItemsBySource = {};
+  List<StremioAddonConfig> _stremioAddons = const [];
+  List<MediaCategory> _stremioMovieCategories = const [];
+  List<MediaCategory> _stremioSeriesCategories = const [];
+  List<MediaItem> _stremioMovies = const [];
+  List<MediaItem> _stremioSeries = const [];
+  List<MediaItem> _stremioSearchResults = const [];
+  bool _loadingStremio = false;
+  String? _lastStremioWarning;
+  bool _lastStremioMatchedIptv = false;
+  TorrServerConfig _torrServerConfig = const TorrServerConfig();
+  final Map<String, SeriesDetails> _matchedIptvSeriesCache = {};
+
+  List<WebDavAccount> _webDavAccounts = const [];
+
   List<MediaItem> _globalPlatformItems = const [];
   bool _loadingGlobalPlatforms = false;
 
@@ -80,12 +103,18 @@ class AppController extends ChangeNotifier {
   factory AppController({
     SecureVault? vault,
     XtreamAndCatalogClient? xtreamClient,
+    StremioAddonClient? stremioClient,
+    TorrServerClient? torrServerClient,
+    WebDavClient? webDavClient,
     LanStreamRelayService? lanRelay,
   }) {
     final sharedVault = vault ?? SecureVault();
     return AppController._(
       vault: sharedVault,
       xtreamClient: xtreamClient ?? XtreamAndCatalogClient(),
+      stremioClient: stremioClient ?? StremioAddonClient(),
+      torrServerClient: torrServerClient ?? TorrServerClient(),
+      webDavClient: webDavClient ?? WebDavClient(),
       lanRelay: lanRelay ?? LanStreamRelayService(),
     );
   }
@@ -93,6 +122,9 @@ class AppController extends ChangeNotifier {
   AppController._({
     required this.vault,
     required this.xtreamClient,
+    required this.stremioClient,
+    required this.torrServerClient,
+    required this.webDavClient,
     required this.lanRelay,
   })  : downloads = DownloadManager(vault: vault),
         metadataService = MetadataSubtitleService(vault: vault),
@@ -104,9 +136,18 @@ class AppController extends ChangeNotifier {
 
   bool get isInitializing => _initializing;
   bool get isLoadingCatalog => _loadingCatalog;
+  bool get isLoadingStremio => _loadingStremio;
   bool get isLoadingGlobalPlatforms => _loadingGlobalPlatforms;
   String? get errorMessage => _errorMessage;
+  String? get lastStremioWarning => _lastStremioWarning;
+  bool get lastStremioMatchedIptv => _lastStremioMatchedIptv;
   bool get lowResourceMode => _lowResourceMode;
+
+  TorrServerConfig get torrServerConfig => _torrServerConfig;
+  List<StremioAddonConfig> get stremioAddons =>
+      List.unmodifiable(_stremioAddons);
+  List<WebDavAccount> get webDavAccounts =>
+      List.unmodifiable(_webDavAccounts);
 
   XtreamCredentials? get credentials => _credentials;
   XtreamAccountStatus? get accountStatus => _accountStatus;
@@ -120,7 +161,26 @@ class AppController extends ChangeNotifier {
 
   List<ExternalSourceEntry> get externalSources =>
       List.unmodifiable(_externalSources);
+  List<MediaItem> get secondaryLiveStreams =>
+      List.unmodifiable(_secondaryLiveStreams);
   List<MediaItem> get globalPlatformItems => _globalPlatformItems;
+
+  /// Öğe bir harici kaynaktan (`ext_<id>`) geliyorsa ilgili kaynağın HTTP başlıklarını döndürür.
+  Map<String, String>? externalHeadersForItem(MediaItem item) {
+    final cat = item.categoryId;
+    if (cat.startsWith('ext_')) {
+      final srcId = cat.substring(4);
+      for (final s in _externalSources) {
+        if (s.id == srcId) return s.httpHeaders;
+      }
+    }
+    if (item.id.startsWith('ext_')) {
+      for (final s in _externalSources) {
+        if (item.id.startsWith('ext_${s.id}_')) return s.httpHeaders;
+      }
+    }
+    return null;
+  }
 
   /// Kanalın tek bağlantılı (max_connections: 1) ana Xtream aboneliğini kullanıp kullanmadığını döndürür.
   bool usesPrimarySingleConnectionLine(MediaItem item) {
@@ -197,14 +257,20 @@ class AppController extends ChangeNotifier {
               kind: MediaKind.live,
             ),
           ];
-    _idxMovieCats = filterCats(_movieCategories);
-    _idxSeriesCats = filterCats(_seriesCategories);
+    _idxMovieCats = filterCats([
+      ..._movieCategories,
+      ..._stremioMovieCategories,
+    ]);
+    _idxSeriesCats = filterCats([
+      ..._seriesCategories,
+      ..._stremioSeriesCategories,
+    ]);
 
     _idxLiveStreams = _secondaryLiveStreams.isEmpty
         ? filterItems(_liveStreams)
         : filterItems([..._liveStreams, ..._secondaryLiveStreams]);
-    _idxMovies = filterItems(_movies);
-    _idxSeries = filterItems(_series);
+    _idxMovies = filterItems([..._movies, ..._stremioMovies]);
+    _idxSeries = filterItems([..._series, ..._stremioSeries]);
 
     // Dil listesi ('TR' ve 'ALL' her zaman en üstte sabittir)
     final codes = <String>{};
@@ -480,6 +546,12 @@ class AppController extends ChangeNotifier {
     _initializing = true;
     notifyListeners();
     try {
+      // Uygulama veri dizinini ana isolate'te bir kez çözüp önbelleğe al (Web'de bellek içi fallback)
+      if (!kIsWeb) {
+        try {
+          await vault.getSupportDirectory();
+        } catch (_) {}
+      }
       final prefs = await vault.readJsonMap(_kUiPrefsFile);
       final savedLang = prefs['liveLanguageFilter']?.toString().trim();
       if (savedLang != null && savedLang.isNotEmpty) {
@@ -497,6 +569,12 @@ class AppController extends ChangeNotifier {
       await syncService.initialize();
       await downloads.initialize();
       await _loadExternalSourcesFromDisk();
+      await _loadStremioAddonsFromDisk();
+      _torrServerConfig = await TorrServerClient.loadConfig(vault);
+      await _loadWebDavAccountsFromDisk();
+      if (_stremioAddons.any((a) => a.enabled)) {
+        unawaited(refreshStremioCatalogs());
+      }
 
       _credentials = await vault.loadXtreamCredentials();
       _secondaryM3uUrl = await vault.loadSecondaryM3uUrl();
@@ -854,6 +932,7 @@ class AppController extends ChangeNotifier {
       _idxMovies,
       _idxSeries,
       _idxLiveStreams,
+      _stremioSearchResults,
       for (final extList in _externalItemsBySource.values) extList,
       _openArchiveItems,
     ]) {
@@ -868,8 +947,445 @@ class AppController extends ChangeNotifier {
     return out;
   }
 
+  // --- Stremio Addon Yönetimi ve Çözümleme ---
+
+  Future<void> _loadStremioAddonsFromDisk() async {
+    final map = await vault.readJsonMap(_kStremioAddonsFile);
+    final raw = map['addons'];
+    if (raw is! List) return;
+    _stremioAddons = raw
+        .whereType<Map>()
+        .map((m) => StremioAddonConfig.fromJson(Map<String, dynamic>.from(m)))
+        .where((a) => a.id.isNotEmpty && a.manifestUrl.isNotEmpty)
+        .toList();
+  }
+
+  Future<void> _persistStremioAddons() async {
+    await vault.writeJsonMap(_kStremioAddonsFile, {
+      'addons': _stremioAddons.map((a) => a.toJson()).toList(),
+    });
+  }
+
+  Future<StremioAddonConfig> validateStremioManifest(String manifestUrl) {
+    return stremioClient.fetchManifest(manifestUrl);
+  }
+
+  Future<void> saveValidatedStremioAddon(StremioAddonConfig cfg) async {
+    _stremioAddons = [
+      ..._stremioAddons.where((a) => a.id != cfg.id),
+      cfg,
+    ];
+    notifyListeners();
+    await _persistStremioAddons();
+    unawaited(refreshStremioCatalogs());
+  }
+
+  Future<StremioAddonConfig> addStremioAddonFromUrl(String manifestUrl) async {
+    final cfg = await validateStremioManifest(manifestUrl);
+    await saveValidatedStremioAddon(cfg);
+    return cfg;
+  }
+
+  Future<void> toggleStremioAddon(String addonId, bool enabled) async {
+    _stremioAddons = [
+      for (final a in _stremioAddons)
+        if (a.id == addonId) a.copyWith(enabled: enabled) else a,
+    ];
+    await _persistStremioAddons();
+    notifyListeners();
+    await refreshStremioCatalogs();
+  }
+
+  Future<void> removeStremioAddon(String addonId) async {
+    _stremioAddons = _stremioAddons.where((a) => a.id != addonId).toList();
+    await _persistStremioAddons();
+    await refreshStremioCatalogs();
+  }
+
+  Future<void> refreshStremioCatalogs() async {
+    final enabledAddons = _stremioAddons.where((a) => a.enabled).toList();
+    if (enabledAddons.isEmpty) {
+      _stremioMovieCategories = const [];
+      _stremioSeriesCategories = const [];
+      _stremioMovies = const [];
+      _stremioSeries = const [];
+      _rebuildIndexes();
+      notifyListeners();
+      return;
+    }
+
+    _loadingStremio = true;
+    notifyListeners();
+    try {
+      final movieCats = <MediaCategory>[];
+      final seriesCats = <MediaCategory>[];
+      final movieItems = <MediaItem>[];
+      final seriesItems = <MediaItem>[];
+
+      for (final addon in enabledAddons) {
+        for (final cat in addon.catalogs) {
+          final t = cat.type.toLowerCase();
+          if (t != 'movie' && t != 'series') continue;
+          try {
+            final fetched = await stremioClient.fetchCatalog(
+              addon: addon,
+              catalog: cat,
+            );
+            if (fetched.isEmpty) continue;
+            final catId = 'stremio_${addon.id}_${cat.type}_${cat.id}';
+            final catName = 'Stremio • ${addon.name} (${cat.name})';
+            if (t == 'movie') {
+              movieCats.add(
+                MediaCategory(id: catId, name: catName, kind: MediaKind.movie),
+              );
+              movieItems.addAll(fetched);
+            } else {
+              seriesCats.add(
+                MediaCategory(id: catId, name: catName, kind: MediaKind.series),
+              );
+              seriesItems.addAll(fetched);
+            }
+          } catch (_) {}
+        }
+      }
+
+      _stremioMovieCategories = movieCats;
+      _stremioSeriesCategories = seriesCats;
+      _stremioMovies = movieItems;
+      _stremioSeries = seriesItems;
+      _rebuildIndexes();
+    } finally {
+      _loadingStremio = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> searchStremioCatalogs(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return;
+    final enabledAddons = _stremioAddons.where((a) => a.enabled).toList();
+    if (enabledAddons.isEmpty) return;
+    final found = <MediaItem>[];
+    final seen = <String>{};
+
+    for (final addon in enabledAddons) {
+      for (final cat in addon.catalogs) {
+        if (!cat.supportsSearch) continue;
+        final t = cat.type.toLowerCase();
+        if (t != 'movie' && t != 'series') continue;
+        try {
+          final items = await stremioClient.fetchCatalog(
+            addon: addon,
+            catalog: cat,
+            searchQuery: q,
+          );
+          for (final item in items) {
+            if (seen.add(item.id)) found.add(item);
+          }
+        } catch (_) {}
+      }
+    }
+    _stremioSearchResults = found;
+    notifyListeners();
+  }
+
+  // --- TorrServer RAM Akış Köprüsü ---
+
+  Future<void> saveTorrServerConfig(
+    TorrServerConfig config, {
+    String? password,
+  }) async {
+    _torrServerConfig = config;
+    await TorrServerClient.saveConfig(vault, config, password: password);
+    notifyListeners();
+  }
+
+  Future<String?> loadTorrServerPassword() => vault.loadTorrServerPassword();
+
+  Future<String> testTorrServerConnection({
+    TorrServerConfig? config,
+    String? password,
+  }) async {
+    final targetCfg = config ?? _torrServerConfig;
+    final pass = password ?? await vault.loadTorrServerPassword();
+    return torrServerClient.testEcho(config: targetCfg, password: pass);
+  }
+
+  Future<({List<DownloadQualityOption> variants, Map<String, String> headers})>
+      _buildTorrServerVariants(List<StremioStreamCandidate> candidates) async {
+    if (!_torrServerConfig.enabled || candidates.isEmpty) {
+      return (
+        variants: const <DownloadQualityOption>[],
+        headers: const <String, String>{},
+      );
+    }
+    final pass = await vault.loadTorrServerPassword();
+    final authHeaders = TorrServerClient.buildAuthHeaders(
+      username: _torrServerConfig.username,
+      password: pass,
+    );
+    final variants = <DownloadQualityOption>[
+      for (final cand in candidates)
+        TorrServerClient.buildQualityOption(
+          config: _torrServerConfig,
+          candidate: cand,
+        ),
+    ];
+    return (variants: variants, headers: authHeaders);
+  }
+
+  Future<({EpisodeItem episode, String? warning, bool matchedIptv})>
+      resolveStremioEpisode(
+    MediaItem series,
+    EpisodeItem episode,
+  ) async {
+    final variants = <DownloadQualityOption>[];
+    final seenUrls = <String>{};
+    final mergedHeaders = <String, String>{};
+    var matchedIptv = false;
+
+    // 1) Mevcut IPTV VOD kataloğu eşleştirmesi (aynı sezon & bölüm)
+    var iptvSeriesDetails = _matchedIptvSeriesCache[series.id];
+    if (iptvSeriesDetails == null) {
+      final matchedSeries = VodBridgeMatcher.findMatchingVodItem(
+        stremioItem: series,
+        iptvCatalog: _series,
+      );
+      if (matchedSeries != null && _credentials != null) {
+        try {
+          iptvSeriesDetails = await xtreamClient.fetchSeriesDetails(
+            _credentials!,
+            matchedSeries,
+            m3uSeriesPool: _series,
+          );
+          _matchedIptvSeriesCache[series.id] = iptvSeriesDetails;
+        } catch (_) {}
+      }
+    }
+    if (iptvSeriesDetails != null) {
+      final iptvEp = VodBridgeMatcher.findMatchingEpisode(
+        iptvSeriesDetails: iptvSeriesDetails,
+        seasonNumber: episode.seasonNumber,
+        episodeNumber: episode.episodeNumber,
+      );
+      if (iptvEp != null && iptvEp.directUrl != null && seenUrls.add(iptvEp.directUrl!)) {
+        matchedIptv = true;
+        variants.add(
+          VodBridgeMatcher.buildIptvQualityOption(
+            url: iptvEp.directUrl!,
+            extension: iptvEp.containerExtension,
+            detail: iptvEp.codecDetail ?? 'Mevcut Xtream / M3U aboneliği',
+            sizeBytes: iptvEp.sizeBytes,
+            isEstimatedSize: iptvEp.isEstimatedSize,
+          ),
+        );
+      }
+    }
+
+    // 2) Stremio eklenti akışları (doğrudan HTTP + P2P adayları) ve OpenSubtitles/Stremio altyazıları
+    final streamRes = await stremioClient.fetchAggregatedStreams(
+      _stremioAddons,
+      type: 'series',
+      stremioId: episode.id,
+    );
+    final subs = await stremioClient.fetchAggregatedSubtitles(
+      _stremioAddons,
+      type: 'series',
+      stremioId: episode.id,
+    );
+
+    if (streamRes.primaryHeaders != null) {
+      mergedHeaders.addAll(streamRes.primaryHeaders!);
+    }
+    for (final v in streamRes.qualityVariants) {
+      if (seenUrls.add(v.url)) variants.add(v);
+    }
+
+    // 3) TorrServer RAM köprüsü (etkinse infoHash adaylarını doğrudan HTTP akışına çevir)
+    final torrRes = await _buildTorrServerVariants(streamRes.p2pCandidates);
+    if (torrRes.headers.isNotEmpty) {
+      mergedHeaders.addAll(torrRes.headers);
+    }
+    for (final v in torrRes.variants) {
+      if (seenUrls.add(v.url)) variants.add(v);
+    }
+
+    final primaryUrl =
+        variants.isNotEmpty ? variants.first.url : episode.directUrl;
+    final updated = episode.copyWith(
+      directUrl: primaryUrl,
+      httpHeaders: mergedHeaders.isNotEmpty ? mergedHeaders : episode.httpHeaders,
+      qualityVariants: variants.isNotEmpty ? variants : episode.qualityVariants,
+      remoteSubtitles: subs.isNotEmpty ? subs : episode.remoteSubtitles,
+    );
+    final warning =
+        variants.isEmpty ? streamRes.warningMessage : null;
+    return (episode: updated, warning: warning, matchedIptv: matchedIptv);
+  }
+
+  // --- WebDAV Bulut Hesapları Yönetimi ---
+
+  Future<void> _loadWebDavAccountsFromDisk() async {
+    final map = await vault.readJsonMap(_kWebDavAccountsFile);
+    final raw = map['accounts'];
+    if (raw is! List) return;
+    _webDavAccounts = raw
+        .whereType<Map>()
+        .map((m) => WebDavAccount.fromJson(Map<String, dynamic>.from(m)))
+        .where((a) => a.id.isNotEmpty && a.baseUrl.isNotEmpty)
+        .toList();
+  }
+
+  Future<void> _persistWebDavAccounts() async {
+    await vault.writeJsonMap(_kWebDavAccountsFile, {
+      'accounts': _webDavAccounts.map((a) => a.toJson()).toList(),
+    });
+  }
+
+  Future<void> addOrUpdateWebDavAccount(
+    WebDavAccount account, {
+    String? secret,
+  }) async {
+    _webDavAccounts = [
+      ..._webDavAccounts.where((a) => a.id != account.id),
+      account,
+    ];
+    await _persistWebDavAccounts();
+    if (secret != null) {
+      await vault.saveWebDavSecret(account.id, secret);
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleWebDavAccount(String id, bool enabled) async {
+    _webDavAccounts = [
+      for (final a in _webDavAccounts)
+        if (a.id == id) a.copyWith(enabled: enabled) else a,
+    ];
+    await _persistWebDavAccounts();
+    notifyListeners();
+  }
+
+  Future<void> removeWebDavAccount(String id) async {
+    _webDavAccounts = _webDavAccounts.where((a) => a.id != id).toList();
+    await _persistWebDavAccounts();
+    await vault.deleteWebDavSecret(id);
+    notifyListeners();
+  }
+
+  Future<String?> loadWebDavSecret(String accountId) =>
+      vault.loadWebDavSecret(accountId);
+
+  Future<bool> testWebDavAccount(
+    WebDavAccount account, {
+    String? secret,
+  }) =>
+      webDavClient.testConnection(account: account, secret: secret);
+
   Future<MediaItem> resolvePlayableItem(MediaItem item) async {
+    _lastStremioWarning = null;
+    _lastStremioMatchedIptv = false;
     var resolved = item;
+
+    if (StremioAddonClient.isStremioItemId(resolved.id)) {
+      final parsed = StremioAddonClient.parseItemId(resolved.id);
+      if (parsed != null) {
+        final originAddon = _stremioAddons
+            .where((a) => a.id == parsed.addonId && a.enabled)
+            .firstOrNull;
+        if (originAddon != null && originAddon.supportsResource('meta')) {
+          try {
+            final metaRes = await stremioClient.fetchMeta(
+              addon: originAddon,
+              type: parsed.type,
+              stremioId: parsed.stremioId,
+              fallbackItem: resolved,
+            );
+            resolved = metaRes.item;
+          } catch (_) {}
+        }
+
+        final variants = <DownloadQualityOption>[];
+        final seenUrls = <String>{};
+        final mergedHeaders = <String, String>{};
+
+        // 1) Mevcut IPTV VOD kataloğu otomatik eşleştirmesi (tek tıkla oynatma)
+        final matchedVod = VodBridgeMatcher.findMatchingVodItem(
+          stremioItem: resolved,
+          iptvCatalog: _movies,
+        );
+        if (matchedVod != null) {
+          var iptvMovie = matchedVod;
+          if (_credentials != null && !_credentials!.isM3uOnly) {
+            try {
+              iptvMovie =
+                  await xtreamClient.fetchVodDetails(_credentials!, matchedVod);
+            } catch (_) {}
+          }
+          final iptvUrl = iptvMovie.directStreamUrl ?? iptvMovie.directDownloadUrl;
+          if (iptvUrl != null && iptvUrl.isNotEmpty && seenUrls.add(iptvUrl)) {
+            _lastStremioMatchedIptv = true;
+            variants.add(
+              VodBridgeMatcher.buildIptvQualityOption(
+                url: iptvUrl,
+                extension: iptvMovie.containerExtension,
+                detail: iptvMovie.qualityBadge ?? iptvMovie.categoryName,
+                sizeBytes: iptvMovie.sizeBytes,
+                isEstimatedSize: iptvMovie.isEstimatedSize,
+              ),
+            );
+          }
+        }
+
+        // 2) Stremio eklenti akışları & altyazıları (OpenSubtitles v3 vb. TR öncelikli)
+        final streamRes = await stremioClient.fetchAggregatedStreams(
+          _stremioAddons,
+          type: parsed.type,
+          stremioId: parsed.stremioId,
+        );
+        final subs = await stremioClient.fetchAggregatedSubtitles(
+          _stremioAddons,
+          type: parsed.type,
+          stremioId: parsed.stremioId,
+        );
+        if (streamRes.primaryHeaders != null) {
+          mergedHeaders.addAll(streamRes.primaryHeaders!);
+        }
+        for (final v in streamRes.qualityVariants) {
+          if (seenUrls.add(v.url)) variants.add(v);
+        }
+
+        // 3) TorrServer RAM köprüsü (etkinse infoHash kayıtlarını HTTP akışa dönüştür)
+        final torrRes = await _buildTorrServerVariants(streamRes.p2pCandidates);
+        if (torrRes.headers.isNotEmpty) {
+          mergedHeaders.addAll(torrRes.headers);
+        }
+        for (final v in torrRes.variants) {
+          if (seenUrls.add(v.url)) variants.add(v);
+        }
+
+        _lastStremioWarning =
+            variants.isEmpty ? streamRes.warningMessage : null;
+        if (variants.isNotEmpty) {
+          final first = variants.first;
+          resolved = resolved.copyWith(
+            directStreamUrl: first.url,
+            directDownloadUrl: first.url,
+            containerExtension: first.extension,
+            sizeBytes: first.sizeBytes ?? resolved.sizeBytes,
+            httpHeaders:
+                mergedHeaders.isNotEmpty ? mergedHeaders : resolved.httpHeaders,
+            qualityVariants: variants,
+            remoteSubtitles: subs.isNotEmpty ? subs : resolved.remoteSubtitles,
+          );
+        } else if (subs.isNotEmpty) {
+          resolved = resolved.copyWith(remoteSubtitles: subs);
+        }
+      }
+      resolved = await metadataService.enrichWithTmdb(resolved);
+      return resolved;
+    }
+
     if (resolved.id.startsWith('ia_') && resolved.directStreamUrl == null) {
       resolved = await xtreamClient.resolveInternetArchiveStream(resolved);
     } else if (resolved.kind == MediaKind.movie &&
@@ -895,6 +1411,63 @@ class AppController extends ChangeNotifier {
   }
 
   Future<SeriesDetails> loadSeriesDetails(MediaItem seriesItem) async {
+    _lastStremioWarning = null;
+    _lastStremioMatchedIptv = false;
+    if (StremioAddonClient.isStremioItemId(seriesItem.id)) {
+      final parsed = StremioAddonClient.parseItemId(seriesItem.id);
+      SeriesDetails stremioDetails =
+          SeriesDetails(series: seriesItem, seasons: const {});
+      if (parsed != null) {
+        final metaAddon = _stremioAddons
+                .where(
+                  (a) =>
+                      a.id == parsed.addonId &&
+                      a.enabled &&
+                      a.supportsResource('meta'),
+                )
+                .firstOrNull ??
+            _stremioAddons
+                .where(
+                  (a) =>
+                      a.enabled &&
+                      a.supportsResource('meta') &&
+                      a.supportsType('series'),
+                )
+                .firstOrNull;
+        if (metaAddon != null) {
+          final metaRes = await stremioClient.fetchMeta(
+            addon: metaAddon,
+            type: 'series',
+            stremioId: parsed.stremioId,
+            fallbackItem: seriesItem,
+          );
+          if (metaRes.seriesDetails != null) {
+            stremioDetails = metaRes.seriesDetails!;
+          }
+        }
+      }
+
+      // Mevcut IPTV dizi kataloğunda eşleşen diziyi önceden önbellekle
+      final matchedIptv = VodBridgeMatcher.findMatchingVodItem(
+        stremioItem: stremioDetails.series,
+        iptvCatalog: _series,
+      );
+      if (matchedIptv != null && _credentials != null) {
+        try {
+          final iptvDetails = await xtreamClient.fetchSeriesDetails(
+            _credentials!,
+            matchedIptv,
+            m3uSeriesPool: _series,
+          );
+          if (iptvDetails.seasons.isNotEmpty) {
+            _matchedIptvSeriesCache[seriesItem.id] = iptvDetails;
+            _lastStremioMatchedIptv = true;
+          }
+        } catch (_) {}
+      }
+      return stremioDetails;
+    }
+
     if (seriesItem.id.startsWith('ext_') && seriesItem.directStreamUrl != null) {
       return SeriesDetails(
         series: seriesItem,

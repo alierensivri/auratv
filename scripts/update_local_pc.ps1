@@ -26,18 +26,38 @@ if (-not (Test-Path "$distDir\auratv.exe")) {
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 Set-Location -LiteralPath $projDir
 
-& $dartAot $feSnap `
-  --sdk-root $patchedSdk `
-  --target=flutter `
-  --no-print-incremental-dependencies `
-  "-Ddart.vm.profile=false" `
-  "-Ddart.vm.product=true" `
-  --aot `
-  --tfa `
-  --target-os windows `
-  --packages "$projDir\.dart_tool\package_config.json" `
-  --output-dill "$outDir\app.dill" `
-  "package:auratv/main.dart"
+# Windows Dart-FFI eklentilerinin (path_provider_windows, flutter_secure_storage_windows,
+# windows_file_picker, wakelock_plus) kayıt dosyasını doğrula ve derlemeye dahil et!
+$registrantFile = "$projDir\.dart_tool\flutter_build\dart_plugin_registrant.dart"
+if (-not (Test-Path $registrantFile)) {
+    $env:PUB_CACHE = "D:\DevTools\pub-cache"
+    & "$flRoot\bin\flutter.bat" pub get
+}
+
+$feArgs = @(
+  $feSnap,
+  "--sdk-root", $patchedSdk,
+  "--target=flutter",
+  "--no-print-incremental-dependencies",
+  "-Ddart.vm.profile=false",
+  "-Ddart.vm.product=true",
+  "--aot",
+  "--tfa",
+  "--target-os", "windows",
+  "--packages", "$projDir\.dart_tool\package_config.json",
+  "--output-dill", "$outDir\app.dill"
+)
+if (Test-Path $registrantFile) {
+    $regUri = ([System.Uri]$registrantFile).AbsoluteUri
+    $feArgs += @(
+      "--source", $regUri,
+      "--source", "package:flutter/src/dart_plugin_registrant.dart",
+      "-Dflutter.dart_plugin_registrant=$regUri"
+    )
+}
+$feArgs += "package:auratv/main.dart"
+
+& $dartAot @feArgs
 if ($LASTEXITCODE -ne 0) { throw "Dart AOT derlemesi başarısız oldu ($LASTEXITCODE)" }
 
 & $genSnap `

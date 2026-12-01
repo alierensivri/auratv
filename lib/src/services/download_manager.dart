@@ -26,6 +26,7 @@ class DownloadManager extends ChangeNotifier {
   final Dio _dio;
   final Duration queueCooldown;
   final Map<String, CancelToken> _activeTokens = {};
+  final Map<String, Map<String, String>> _headersByTaskId = {};
   final List<DownloadTaskItem> _tasks = [];
 
   bool _processingQueue = false;
@@ -118,7 +119,11 @@ class DownloadManager extends ChangeNotifier {
     required String sourceUrl,
     String extension = 'mp4',
     int? expectedBytes,
+    Map<String, String>? httpHeaders,
   }) {
+    if (httpHeaders != null && httpHeaders.isNotEmpty) {
+      _headersByTaskId[id] = Map<String, String>.from(httpHeaders);
+    }
     return enqueueBatchSequential([
       (
         id: id,
@@ -225,11 +230,15 @@ class DownloadManager extends ChangeNotifier {
     var lastNotifyMs = 0;
 
     try {
+      final extraHeaders = _headersByTaskId[item.id];
       await _dio.download(
         item.sourceUrl,
         partPath,
         cancelToken: cancelToken,
         deleteOnError: false,
+        options: (extraHeaders != null && extraHeaders.isNotEmpty)
+            ? Options(headers: extraHeaders)
+            : null,
         onReceiveProgress: (received, total) {
           final now = DateTime.now().millisecondsSinceEpoch;
           if (now - lastNotifyMs >= 250 || (total > 0 && received >= total)) {

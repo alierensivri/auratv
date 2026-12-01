@@ -254,6 +254,9 @@ class MediaItem {
   final bool isEstimatedSize;
   final String? qualityBadge;
   final int? durationSeconds;
+  final Map<String, String>? httpHeaders;
+  final List<DownloadQualityOption>? qualityVariants;
+  final List<SubtitleSearchResult>? remoteSubtitles;
 
   const MediaItem({
     required this.id,
@@ -275,6 +278,9 @@ class MediaItem {
     this.isEstimatedSize = false,
     this.qualityBadge,
     this.durationSeconds,
+    this.httpHeaders,
+    this.qualityVariants,
+    this.remoteSubtitles,
   });
 
   bool get isAdultContent {
@@ -306,6 +312,9 @@ class MediaItem {
     bool? isEstimatedSize,
     String? qualityBadge,
     int? durationSeconds,
+    Map<String, String>? httpHeaders,
+    List<DownloadQualityOption>? qualityVariants,
+    List<SubtitleSearchResult>? remoteSubtitles,
   }) {
     return MediaItem(
       id: id,
@@ -327,6 +336,9 @@ class MediaItem {
       isEstimatedSize: isEstimatedSize ?? this.isEstimatedSize,
       qualityBadge: qualityBadge ?? this.qualityBadge,
       durationSeconds: durationSeconds ?? this.durationSeconds,
+      httpHeaders: httpHeaders ?? this.httpHeaders,
+      qualityVariants: qualityVariants ?? this.qualityVariants,
+      remoteSubtitles: remoteSubtitles ?? this.remoteSubtitles,
     );
   }
 
@@ -346,6 +358,12 @@ class MediaItem {
         'directDownloadUrl': directDownloadUrl,
         'epgChannelId': epgChannelId,
         'tmdbId': tmdbId,
+        if (httpHeaders != null && httpHeaders!.isNotEmpty)
+          'httpHeaders': httpHeaders,
+        if (qualityVariants != null && qualityVariants!.isNotEmpty)
+          'qualityVariants': qualityVariants!.map((q) => q.toJson()).toList(),
+        if (remoteSubtitles != null && remoteSubtitles!.isNotEmpty)
+          'remoteSubtitles': remoteSubtitles!.map((s) => s.toJson()).toList(),
       };
 
   factory MediaItem.fromJson(Map<String, dynamic> json) {
@@ -370,6 +388,9 @@ class MediaItem {
       directDownloadUrl: _asNullableString(json['directDownloadUrl']),
       epgChannelId: _asNullableString(json['epgChannelId']),
       tmdbId: _asInt(json['tmdbId']),
+      httpHeaders: _asStringMap(json['httpHeaders']),
+      qualityVariants: _asQualityVariantList(json['qualityVariants']),
+      remoteSubtitles: _asRemoteSubtitleList(json['remoteSubtitles']),
     );
   }
 }
@@ -388,6 +409,9 @@ class EpisodeItem {
   final bool isEstimatedSize;
   final String? qualityBadge;
   final String? codecDetail;
+  final Map<String, String>? httpHeaders;
+  final List<DownloadQualityOption>? qualityVariants;
+  final List<SubtitleSearchResult>? remoteSubtitles;
 
   const EpisodeItem({
     required this.id,
@@ -403,7 +427,44 @@ class EpisodeItem {
     this.isEstimatedSize = false,
     this.qualityBadge,
     this.codecDetail,
+    this.httpHeaders,
+    this.qualityVariants,
+    this.remoteSubtitles,
   });
+
+  EpisodeItem copyWith({
+    String? overview,
+    String? stillUrl,
+    String? containerExtension,
+    int? durationSeconds,
+    String? directUrl,
+    int? sizeBytes,
+    bool? isEstimatedSize,
+    String? qualityBadge,
+    String? codecDetail,
+    Map<String, String>? httpHeaders,
+    List<DownloadQualityOption>? qualityVariants,
+    List<SubtitleSearchResult>? remoteSubtitles,
+  }) {
+    return EpisodeItem(
+      id: id,
+      seasonNumber: seasonNumber,
+      episodeNumber: episodeNumber,
+      title: title,
+      overview: overview ?? this.overview,
+      stillUrl: stillUrl ?? this.stillUrl,
+      containerExtension: containerExtension ?? this.containerExtension,
+      durationSeconds: durationSeconds ?? this.durationSeconds,
+      directUrl: directUrl ?? this.directUrl,
+      sizeBytes: sizeBytes ?? this.sizeBytes,
+      isEstimatedSize: isEstimatedSize ?? this.isEstimatedSize,
+      qualityBadge: qualityBadge ?? this.qualityBadge,
+      codecDetail: codecDetail ?? this.codecDetail,
+      httpHeaders: httpHeaders ?? this.httpHeaders,
+      qualityVariants: qualityVariants ?? this.qualityVariants,
+      remoteSubtitles: remoteSubtitles ?? this.remoteSubtitles,
+    );
+  }
 }
 
 class SeriesDetails {
@@ -506,6 +567,7 @@ class DownloadTaskItem {
   final String? posterUrl;
   final String sourceUrl;
   final String localFilePath;
+  final String? localSubtitlePath;
   final DownloadStatus status;
   final int receivedBytes;
   final int totalBytes;
@@ -519,6 +581,7 @@ class DownloadTaskItem {
     this.posterUrl,
     required this.sourceUrl,
     required this.localFilePath,
+    this.localSubtitlePath,
     required this.status,
     this.receivedBytes = 0,
     this.totalBytes = 0,
@@ -537,6 +600,7 @@ class DownloadTaskItem {
     int? receivedBytes,
     int? totalBytes,
     String? errorMessage,
+    String? localSubtitlePath,
   }) {
     return DownloadTaskItem(
       id: id,
@@ -545,6 +609,7 @@ class DownloadTaskItem {
       posterUrl: posterUrl,
       sourceUrl: sourceUrl,
       localFilePath: localFilePath,
+      localSubtitlePath: localSubtitlePath ?? this.localSubtitlePath,
       status: status ?? this.status,
       receivedBytes: receivedBytes ?? this.receivedBytes,
       totalBytes: totalBytes ?? this.totalBytes,
@@ -560,6 +625,8 @@ class DownloadTaskItem {
         'posterUrl': posterUrl,
         'sourceUrl': sourceUrl,
         'localFilePath': localFilePath,
+        if (localSubtitlePath != null && localSubtitlePath!.isNotEmpty)
+          'localSubtitlePath': localSubtitlePath,
         'status': status.name,
         'receivedBytes': receivedBytes,
         'totalBytes': totalBytes,
@@ -580,6 +647,7 @@ class DownloadTaskItem {
       posterUrl: _asNullableString(json['posterUrl']),
       sourceUrl: _asString(json['sourceUrl']),
       localFilePath: _asString(json['localFilePath']),
+      localSubtitlePath: _asNullableString(json['localSubtitlePath']),
       status: st == DownloadStatus.downloading ? DownloadStatus.paused : st,
       receivedBytes: _asInt(json['receivedBytes']) ?? 0,
       totalBytes: _asInt(json['totalBytes']) ?? 0,
@@ -683,6 +751,26 @@ class DownloadQualityOption {
   String get formattedSize =>
       formatByteSize(sizeBytes, isEstimated: isEstimatedSize);
 
+  Map<String, dynamic> toJson() => {
+        'label': label,
+        'detail': detail,
+        'url': url,
+        'extension': extension,
+        if (sizeBytes != null) 'sizeBytes': sizeBytes,
+        if (isEstimatedSize) 'isEstimatedSize': true,
+      };
+
+  factory DownloadQualityOption.fromJson(Map<String, dynamic> json) {
+    return DownloadQualityOption(
+      label: _asString(json['label'], fallback: 'Standart'),
+      detail: _asString(json['detail']),
+      url: _asString(json['url']),
+      extension: _asString(json['extension'], fallback: 'mp4'),
+      sizeBytes: _asInt(json['sizeBytes']),
+      isEstimatedSize: json['isEstimatedSize'] == true,
+    );
+  }
+
   static String formatByteSize(int? bytes, {bool isEstimated = false}) {
     if (bytes == null || bytes <= 0) return 'Boyut hesaplanamadı';
     final mb = bytes / (1024 * 1024);
@@ -699,17 +787,21 @@ class ExternalSourceEntry {
   final String id;
   final String name;
   final String url;
+  final Map<String, String>? httpHeaders;
 
   const ExternalSourceEntry({
     required this.id,
     required this.name,
     required this.url,
+    this.httpHeaders,
   });
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
         'url': url,
+        if (httpHeaders != null && httpHeaders!.isNotEmpty)
+          'httpHeaders': httpHeaders,
       };
 
   factory ExternalSourceEntry.fromJson(Map<String, dynamic> json) {
@@ -717,6 +809,7 @@ class ExternalSourceEntry {
       id: _asString(json['id']),
       name: _asString(json['name'], fallback: 'Harici Kaynak'),
       url: _asString(json['url']),
+      httpHeaders: _asStringMap(json['httpHeaders']),
     );
   }
 }
@@ -743,6 +836,7 @@ class SubtitleSearchResult {
   final String language;
   final String releaseName;
   final int downloadCount;
+  final String? url;
 
   const SubtitleSearchResult({
     required this.id,
@@ -750,7 +844,348 @@ class SubtitleSearchResult {
     required this.language,
     required this.releaseName,
     this.downloadCount = 0,
+    this.url,
   });
+
+  /// Doğrudan `SubtitleTrack.uri` ile yüklenebilecek uzak veya yerel URI.
+  String? get resolvedUri {
+    final direct = url?.trim();
+    if (direct != null && direct.isNotEmpty) return direct;
+    final fid = fileId.trim();
+    final lower = fid.toLowerCase();
+    if (lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('file://')) {
+      return fid;
+    }
+    return null;
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'fileId': fileId,
+        'language': language,
+        'releaseName': releaseName,
+        if (downloadCount != 0) 'downloadCount': downloadCount,
+        if (url != null && url!.isNotEmpty) 'url': url,
+      };
+
+  factory SubtitleSearchResult.fromJson(Map<String, dynamic> json) {
+    final directUrl = _asNullableString(json['url']);
+    return SubtitleSearchResult(
+      id: _asString(json['id'], fallback: directUrl ?? ''),
+      fileId: _asString(json['fileId'], fallback: directUrl ?? ''),
+      language: _asString(json['language'], fallback: 'TR'),
+      releaseName: _asString(json['releaseName'], fallback: 'Harici Altyazı'),
+      downloadCount: _asInt(json['downloadCount']) ?? 0,
+      url: directUrl,
+    );
+  }
+}
+
+/// Stremio manifest içindeki tek bir katalog tanımı (`/catalog/{type}/{id}.json`).
+class StremioCatalogRef {
+  final String type;
+  final String id;
+  final String name;
+  final bool supportsSearch;
+
+  const StremioCatalogRef({
+    required this.type,
+    required this.id,
+    required this.name,
+    this.supportsSearch = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'type': type,
+        'id': id,
+        'name': name,
+        if (supportsSearch) 'supportsSearch': true,
+      };
+
+  factory StremioCatalogRef.fromJson(Map<String, dynamic> json) {
+    return StremioCatalogRef(
+      type: _asString(json['type'], fallback: 'movie'),
+      id: _asString(json['id']),
+      name: _asString(json['name'], fallback: _asString(json['id'])),
+      supportsSearch: json['supportsSearch'] == true,
+    );
+  }
+}
+
+/// Stremio Addon yapılandırması (`SecureVault` ile saklanır).
+class StremioAddonConfig {
+  final String id;
+  final String name;
+  final String manifestUrl;
+  final bool enabled;
+  final List<String> supportedTypes;
+  final List<String> supportedResources;
+  final List<StremioCatalogRef> catalogs;
+
+  const StremioAddonConfig({
+    required this.id,
+    required this.name,
+    required this.manifestUrl,
+    this.enabled = true,
+    this.supportedTypes = const [],
+    this.supportedResources = const [],
+    this.catalogs = const [],
+  });
+
+  /// `/manifest.json` son eki temizlenmiş temel sunucu URL'si.
+  String get baseUrl {
+    var u = manifestUrl.trim();
+    if (u.startsWith('stremio://')) {
+      u = 'https://${u.substring('stremio://'.length)}';
+    }
+    if (u.toLowerCase().endsWith('/manifest.json')) {
+      u = u.substring(0, u.length - '/manifest.json'.length);
+    }
+    while (u.endsWith('/')) {
+      u = u.substring(0, u.length - 1);
+    }
+    return u;
+  }
+
+  bool supportsResource(String resource) =>
+      supportedResources.any((r) => r.toLowerCase() == resource.toLowerCase());
+
+  bool supportsType(String type) =>
+      supportedTypes.isEmpty ||
+      supportedTypes.any((t) => t.toLowerCase() == type.toLowerCase());
+
+  StremioAddonConfig copyWith({
+    String? name,
+    String? manifestUrl,
+    bool? enabled,
+    List<String>? supportedTypes,
+    List<String>? supportedResources,
+    List<StremioCatalogRef>? catalogs,
+  }) {
+    return StremioAddonConfig(
+      id: id,
+      name: name ?? this.name,
+      manifestUrl: manifestUrl ?? this.manifestUrl,
+      enabled: enabled ?? this.enabled,
+      supportedTypes: supportedTypes ?? this.supportedTypes,
+      supportedResources: supportedResources ?? this.supportedResources,
+      catalogs: catalogs ?? this.catalogs,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'manifestUrl': manifestUrl,
+        'enabled': enabled,
+        'supportedTypes': supportedTypes,
+        'supportedResources': supportedResources,
+        if (catalogs.isNotEmpty)
+          'catalogs': catalogs.map((c) => c.toJson()).toList(),
+      };
+
+  factory StremioAddonConfig.fromJson(Map<String, dynamic> json) {
+    final rawTypes = json['supportedTypes'];
+    final rawResources = json['supportedResources'];
+    final rawCatalogs = json['catalogs'];
+    return StremioAddonConfig(
+      id: _asString(json['id']),
+      name: _asString(json['name'], fallback: 'Stremio Eklentisi'),
+      manifestUrl: _asString(json['manifestUrl']),
+      enabled: json['enabled'] != false,
+      supportedTypes: rawTypes is List
+          ? rawTypes.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+          : const [],
+      supportedResources: rawResources is List
+          ? rawResources.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+          : const [],
+      catalogs: rawCatalogs is List
+          ? rawCatalogs
+              .whereType<Map>()
+              .map((m) => StremioCatalogRef.fromJson(Map<String, dynamic>.from(m)))
+              .where((c) => c.id.isNotEmpty)
+              .toList()
+          : const [],
+    );
+  }
+}
+
+/// WebDAV bulut hesabı meta verileri (`SecureVault`'ta saklanır; parola/token `flutter_secure_storage`'dadır).
+class WebDavAccount {
+  final String id;
+  final String name;
+  final String baseUrl;
+  final String username;
+  final String rootPath;
+  final bool enabled;
+  final bool useBearerAuth;
+
+  const WebDavAccount({
+    required this.id,
+    required this.name,
+    required this.baseUrl,
+    this.username = '',
+    this.rootPath = '/',
+    this.enabled = true,
+    this.useBearerAuth = false,
+  });
+
+  String get normalizedBaseUrl {
+    var u = baseUrl.trim();
+    if (u.isEmpty) return '';
+    if (!u.startsWith('http://') && !u.startsWith('https://')) {
+      u = 'https://$u';
+    }
+    while (u.endsWith('/')) {
+      u = u.substring(0, u.length - 1);
+    }
+    return u;
+  }
+
+  String get normalizedRootPath {
+    var p = rootPath.trim();
+    if (p.isEmpty) return '/';
+    if (!p.startsWith('/')) p = '/$p';
+    return p;
+  }
+
+  WebDavAccount copyWith({
+    String? name,
+    String? baseUrl,
+    String? username,
+    String? rootPath,
+    bool? enabled,
+    bool? useBearerAuth,
+  }) {
+    return WebDavAccount(
+      id: id,
+      name: name ?? this.name,
+      baseUrl: baseUrl ?? this.baseUrl,
+      username: username ?? this.username,
+      rootPath: rootPath ?? this.rootPath,
+      enabled: enabled ?? this.enabled,
+      useBearerAuth: useBearerAuth ?? this.useBearerAuth,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'baseUrl': baseUrl.trim(),
+        'username': username.trim(),
+        'rootPath': normalizedRootPath,
+        'enabled': enabled,
+        if (useBearerAuth) 'useBearerAuth': true,
+      };
+
+  factory WebDavAccount.fromJson(Map<String, dynamic> json) {
+    return WebDavAccount(
+      id: _asString(json['id']),
+      name: _asString(json['name'], fallback: 'WebDAV Bulut'),
+      baseUrl: _asString(json['baseUrl']),
+      username: _asString(json['username']),
+      rootPath: _asString(json['rootPath'], fallback: '/'),
+      enabled: json['enabled'] != false,
+      useBearerAuth: json['useBearerAuth'] == true,
+    );
+  }
+}
+
+/// Ücretsiz ve sıfır-disk TorrServer RAM akış köprüsü yapılandırması.
+/// Meta veriler `SecureVault` (`torrserver_config_v1.json`), opsiyonel şifre `flutter_secure_storage` içindedir.
+class TorrServerConfig {
+  static const String defaultBaseUrl = 'http://127.0.0.1:8090';
+
+  final bool enabled;
+  final String baseUrl;
+  final String username;
+
+  const TorrServerConfig({
+    this.enabled = false,
+    this.baseUrl = defaultBaseUrl,
+    this.username = '',
+  });
+
+  String get normalizedBaseUrl {
+    var u = baseUrl.trim();
+    if (u.isEmpty) u = defaultBaseUrl;
+    if (!u.startsWith('http://') && !u.startsWith('https://')) {
+      u = 'http://$u';
+    }
+    while (u.endsWith('/')) {
+      u = u.substring(0, u.length - 1);
+    }
+    return u;
+  }
+
+  TorrServerConfig copyWith({
+    bool? enabled,
+    String? baseUrl,
+    String? username,
+  }) {
+    return TorrServerConfig(
+      enabled: enabled ?? this.enabled,
+      baseUrl: baseUrl ?? this.baseUrl,
+      username: username ?? this.username,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'baseUrl': baseUrl.trim().isEmpty ? defaultBaseUrl : baseUrl.trim(),
+        'username': username.trim(),
+      };
+
+  factory TorrServerConfig.fromJson(Map<String, dynamic> json) {
+    return TorrServerConfig(
+      enabled: json['enabled'] == true,
+      baseUrl: _asString(json['baseUrl'], fallback: defaultBaseUrl),
+      username: _asString(json['username']),
+    );
+  }
+}
+
+Map<String, String>? _asStringMap(Object? v) {
+  if (v is! Map || v.isEmpty) return null;
+  final out = <String, String>{};
+  for (final entry in v.entries) {
+    final k = entry.key.toString().trim();
+    final val = entry.value?.toString().trim() ?? '';
+    if (k.isNotEmpty && val.isNotEmpty) {
+      out[k] = val;
+    }
+  }
+  return out.isEmpty ? null : out;
+}
+
+List<DownloadQualityOption>? _asQualityVariantList(Object? v) {
+  if (v is! List || v.isEmpty) return null;
+  final out = <DownloadQualityOption>[];
+  for (final item in v) {
+    if (item is Map) {
+      final parsed =
+          DownloadQualityOption.fromJson(Map<String, dynamic>.from(item));
+      if (parsed.url.isNotEmpty) out.add(parsed);
+    }
+  }
+  return out.isEmpty ? null : out;
+}
+
+List<SubtitleSearchResult>? _asRemoteSubtitleList(Object? v) {
+  if (v is! List || v.isEmpty) return null;
+  final out = <SubtitleSearchResult>[];
+  for (final item in v) {
+    if (item is Map) {
+      final parsed =
+          SubtitleSearchResult.fromJson(Map<String, dynamic>.from(item));
+      if (parsed.resolvedUri != null || parsed.fileId.isNotEmpty) {
+        out.add(parsed);
+      }
+    }
+  }
+  return out.isEmpty ? null : out;
 }
 
 String _asString(Object? v, {String fallback = ''}) {

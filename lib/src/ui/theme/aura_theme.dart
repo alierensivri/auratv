@@ -50,6 +50,20 @@ class AuraTheme {
         contentTextStyle: TextStyle(color: AuraColors.textPrimary),
         behavior: SnackBarBehavior.floating,
       ),
+      navigationBarTheme: NavigationBarThemeData(
+        height: 62,
+        backgroundColor: AuraColors.bgSurface,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+        labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            fontSize: 11,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            color: selected ? Colors.white : AuraColors.textSecondary,
+            overflow: TextOverflow.ellipsis,
+          );
+        }),
+      ),
     );
   }
 
@@ -71,6 +85,7 @@ class AuraPosterCard extends StatefulWidget {
   final bool isDownloaded;
   final bool isFavorite;
   final bool lowResourceMode;
+  final bool expandToCell;
   final double width;
   final double height;
 
@@ -82,6 +97,7 @@ class AuraPosterCard extends StatefulWidget {
     this.isDownloaded = false,
     this.isFavorite = false,
     this.lowResourceMode = true,
+    this.expandToCell = false,
     this.width = 165,
     this.height = 245,
   });
@@ -99,37 +115,32 @@ class _AuraPosterCardState extends State<AuraPosterCard> {
   @override
   Widget build(BuildContext context) {
     final isLive = widget.item.kind == MediaKind.live;
-    final cardBody = SizedBox(
-      width: widget.width,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    final posterContainer = Container(
+      width: widget.expandToCell ? double.infinity : widget.width,
+      height: widget.expandToCell ? null : widget.height,
+      decoration: BoxDecoration(
+        color: AuraColors.bgSurface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: _highlighted
+              ? AuraColors.accentCyan
+              : Colors.white.withValues(alpha: 0.07),
+          width: _highlighted ? 2.5 : 1.0,
+        ),
+        boxShadow: (_highlighted && !widget.lowResourceMode)
+            ? [
+                BoxShadow(
+                  color: AuraColors.accent.withValues(alpha: 0.45),
+                  blurRadius: 16,
+                ),
+              ]
+            : null,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        fit: StackFit.expand,
         children: [
-          Container(
-            width: widget.width,
-            height: widget.height,
-            decoration: BoxDecoration(
-              color: AuraColors.bgSurface,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: _highlighted
-                    ? AuraColors.accentCyan
-                    : Colors.white.withValues(alpha: 0.07),
-                width: _highlighted ? 2.5 : 1.0,
-              ),
-              boxShadow: (_highlighted && !widget.lowResourceMode)
-                  ? [
-                      BoxShadow(
-                        color: AuraColors.accent.withValues(alpha: 0.45),
-                        blurRadius: 16,
-                      ),
-                    ]
-                  : null,
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                _buildPosterImage(isLive),
+          _buildPosterImage(isLive),
                       Positioned(
                         left: 0,
                         right: 0,
@@ -265,44 +276,50 @@ class _AuraPosterCardState extends State<AuraPosterCard> {
                         ),
                     ],
                   ),
-                ),
-                const SizedBox(height: 6),
-                Tooltip(
-                  message: widget.item.title,
-                  waitDuration: const Duration(milliseconds: 450),
-                  child: Text(
-                    widget.item.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13,
-                      height: 1.22,
-                      fontWeight:
-                          _highlighted ? FontWeight.w700 : FontWeight.w500,
-                      color: _highlighted
-                          ? Colors.white
-                          : AuraColors.textPrimary,
-                    ),
-                  ),
-                ),
-                if (widget.item.categoryName.isNotEmpty ||
-                    widget.item.year != null)
-                  Text(
-                    [
-                      if (widget.item.year != null) widget.item.year!,
-                      if (widget.item.categoryName.isNotEmpty)
-                        widget.item.categoryName,
-                    ].join(' • '),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      color: AuraColors.textSecondary,
-                    ),
-                  ),
-              ],
+                );
+
+    final cardBody = SizedBox(
+      width: widget.expandToCell ? double.infinity : widget.width,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (widget.expandToCell)
+            Expanded(child: posterContainer)
+          else
+            posterContainer,
+          const SizedBox(height: 6),
+          Tooltip(
+            message: widget.item.title,
+            waitDuration: const Duration(milliseconds: 450),
+            child: Text(
+              widget.item.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12.8,
+                height: 1.2,
+                fontWeight: _highlighted ? FontWeight.w700 : FontWeight.w500,
+                color: _highlighted ? Colors.white : AuraColors.textPrimary,
+              ),
             ),
-          );
+          ),
+          if (widget.item.categoryName.isNotEmpty || widget.item.year != null)
+            Text(
+              [
+                if (widget.item.year != null) widget.item.year!,
+                if (widget.item.categoryName.isNotEmpty)
+                  widget.item.categoryName,
+              ].join(' • '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11,
+                color: AuraColors.textSecondary,
+              ),
+            ),
+        ],
+      ),
+    );
 
     return RepaintBoundary(
       child: FocusableActionDetector(

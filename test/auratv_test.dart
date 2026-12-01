@@ -6,12 +6,20 @@ import 'package:auratv/main.dart';
 import 'package:auratv/src/models/media_models.dart';
 import 'package:auratv/src/services/download_manager.dart';
 import 'package:auratv/src/services/lan_stream_relay_service.dart';
+import 'package:auratv/src/services/playback_watchdog.dart';
+import 'package:auratv/src/services/stremio_addon_client.dart';
 import 'package:auratv/src/services/sync_and_profile_service.dart';
+import 'package:auratv/src/services/torrserver_client.dart';
+import 'package:auratv/src/services/vod_bridge_matcher.dart';
+import 'package:auratv/src/services/webdav_client.dart';
 import 'package:auratv/src/services/xtream_client.dart';
 import 'package:auratv/src/state/app_controller.dart';
 import 'package:auratv/src/storage/secure_vault.dart';
+import 'package:auratv/src/ui/player/next_episode_overlay.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:media_kit/media_kit.dart';
 
 void main() {
   late Directory tempDir;
@@ -469,5 +477,905 @@ https://example.com/trt1.m3u8
     await tester.tap(find.text('Platformlar'));
     await tester.pump();
     expect(find.text('Platformlar ve İnternet Kaynakları'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Mobil (360x780) görünümde hiçbir taşma olmaz ve aşağı kaydırınca filtre barı gizlenip yukarı kaydırınca geri gelir',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final vault = SecureVault(supportDirectory: tempDir);
+    final ctrl = AppController(vault: vault);
+    await tester.runAsync(() async {
+      await ctrl.initialize();
+      final m3uBuf = StringBuffer('#EXTM3U\n');
+      for (var i = 1; i <= 28; i++) {
+        m3uBuf.writeln(
+          '#EXTINF:-1 group-title="TR: ULUSAL VE HABER KANALLARI PAKETI $i",TRT HABER CANLI YAYIN KANALI $i HD',
+        );
+        m3uBuf.writeln('https://example.com/live/$i.m3u8');
+      }
+      await ctrl.saveSecondaryM3u(m3uBuf.toString());
+    });
+
+    await tester.pumpWidget(AuraTvApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    // Alt navigasyon sekmeleri 360px telefonda taşmadan görünür
+    expect(find.text('Keşfet'), findsOneWidget);
+    expect(find.text('Canlı TV'), findsOneWidget);
+    expect(find.text('Filmler'), findsOneWidget);
+    expect(find.text('Diziler'), findsOneWidget);
+    expect(find.text('Platformlar'), findsOneWidget);
+
+    // Canlı TV sekmesine geç, 28 kanallık klasörü aç ve aşağı/yukarı kaydırmada filtre başlığının gizlenip geri geldiğini doğrula
+    await tester.tap(find.text('Canlı TV'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Canlı TV Klasörleri'), findsOneWidget);
+
+    await tester.tap(find.text('TÜM KANALLAR'));
+    await tester.pumpAndSettle();
+
+    final headerFinder = find.textContaining('Tüm Kanallar (28)');
+    expect(headerFinder, findsOneWidget);
+
+    // Aşağı doğru kaydır -> filtre barı tamamen gizlenmeli (ekrandan kaybolmalı)
+    await tester.drag(find.byType(CustomScrollView).first, const Offset(0, -420));
+    await tester.pumpAndSettle();
+    expect(headerFinder, findsNothing);
+
+    // Hafifçe yukarı kaydır -> filtre barı anında geri görünür olmalı
+    await tester.drag(find.byType(CustomScrollView).first, const Offset(0, 180));
+    await tester.pumpAndSettle();
+    expect(headerFinder, findsOneWidget);
+
+    // Diğer tüm mobil sekmeleri ve üst bar ekranlarını gez (sıfır RenderFlex overflow kontrolü)
+    await tester.tap(find.text('Filmler'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Diziler'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Platformlar'));
+    await tester.pumpAndSettle();
+    expect(find.text('Platformlar ve İnternet Kaynakları'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('İndirilenler'));
+    await tester.pumpAndSettle();
+    expect(find.text('Çevrimdışı İndirilenler'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Ara'));
+    await tester.pumpAndSettle();
+    expect(find.text('Archive.org\'da Ara'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Cihaz Eşitleme & Profiller'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('IPTV & Ayarlar'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Xtream Codes veya M3U'), findsOneWidget);
+  });
+
+  test(
+      'Model genişletmeleri geriye dönük uyumludur ve HTTP başlıkları doğru birleştirilir',
+      () {
+    // Eski şemalı JSON (yeni alanlar yok) hatasız çözünmeli
+    final legacyItem = MediaItem.fromJson({
+      'id': '10',
+      'title': 'Eski Kayıt',
+      'kind': 'movie',
+      'categoryId': '1',
+    });
+    expect(legacyItem.httpHeaders, isNull);
+    expect(legacyItem.qualityVariants, isNull);
+    expect(legacyItem.remoteSubtitles, isNull);
+
+    final legacySource = ExternalSourceEntry.fromJson({
+      'id': 's1',
+      'name': 'Eski Kaynak',
+      'url': 'https://example.com/list.m3u',
+    });
+    expect(legacySource.httpHeaders, isNull);
+
+    // Yeni alanlar JSON gidiş-dönüşünde korunmalı
+    const enriched = MediaItem(
+      id: '20',
+      title: 'Yeni Film',
+      kind: MediaKind.movie,
+      categoryId: 'ext_s1',
+      httpHeaders: {'Referer': 'https://origin.example.com'},
+      qualityVariants: [
+        DownloadQualityOption(
+          label: '1080p',
+          detail: 'H264',
+          url: 'https://cdn.example.com/1080.mp4',
+          extension: 'mp4',
+          sizeBytes: 1500000000,
+        ),
+      ],
+      remoteSubtitles: [
+        SubtitleSearchResult(
+          id: 'sub1',
+          fileId: 'sub1',
+          language: 'TR',
+          releaseName: 'Türkçe WebVTT',
+          url: 'https://cdn.example.com/tr.vtt',
+        ),
+      ],
+    );
+    final roundTrip = MediaItem.fromJson(enriched.toJson());
+    expect(roundTrip.httpHeaders?['Referer'], 'https://origin.example.com');
+    expect(roundTrip.qualityVariants?.length, 1);
+    expect(roundTrip.qualityVariants?.first.label, '1080p');
+    expect(roundTrip.remoteSubtitles?.length, 1);
+    expect(
+      roundTrip.remoteSubtitles?.first.resolvedUri,
+      'https://cdn.example.com/tr.vtt',
+    );
+
+    const ep = EpisodeItem(
+      id: 'ep1',
+      seasonNumber: 1,
+      episodeNumber: 1,
+      title: 'Pilot',
+      httpHeaders: {'user-agent': 'CustomPlayer/2.0', 'X-Token': 'abc'},
+    );
+
+    final merged = PlaybackWatchdog.mergeHttpHeaders(
+      sourceHeaders: {'Referer': 'https://src.example.com'},
+      itemHeaders: enriched.httpHeaders,
+      episodeHeaders: ep.httpHeaders,
+    );
+    expect(merged['Referer'], 'https://origin.example.com');
+    expect(merged['X-Token'], 'abc');
+    expect(merged['user-agent'], 'CustomPlayer/2.0');
+    expect(merged.containsKey('User-Agent'), isFalse);
+
+    final defaultOnly = PlaybackWatchdog.mergeHttpHeaders();
+    expect(defaultOnly['User-Agent'], PlaybackWatchdog.defaultUserAgent);
+  });
+
+  test(
+      'PlaybackWatchdog canlı donma/hatada önce .m3u8 yedeğine, 3 deneme sonrası sec_N yedek kanalına düşer',
+      () async {
+    const primaryChannel = MediaItem(
+      id: '501',
+      title: 'TR: TRT 1 FHD RAW',
+      kind: MediaKind.live,
+      categoryId: '10',
+      directStreamUrl: 'http://panel.example.com/live/u/p/501.ts',
+    );
+    const secondaryChannels = [
+      MediaItem(
+        id: 'sec_1',
+        title: 'NTV Haber HD',
+        kind: MediaKind.live,
+        categoryId: AppController.kSecondaryCategoryId,
+        directStreamUrl: 'https://fta.example.com/ntv.m3u8',
+      ),
+      MediaItem(
+        id: 'sec_2',
+        title: 'TRT 1 Açık Yayın',
+        kind: MediaKind.live,
+        categoryId: AppController.kSecondaryCategoryId,
+        directStreamUrl: 'https://fta.example.com/trt1.m3u8',
+      ),
+    ];
+
+    // Kanal eşleştirici doğrulaması (Türkçe karakter ve kalite etiketi temizliği)
+    expect(
+      PlaybackWatchdog.findBestBackupChannel(primaryChannel, secondaryChannels)
+          ?.id,
+      'sec_2',
+    );
+    const unrelated = MediaItem(
+      id: '999',
+      title: 'TR: BEIN SPORTS MAX 2 4K',
+      kind: MediaKind.live,
+      categoryId: '10',
+    );
+    expect(
+      PlaybackWatchdog.findBestBackupChannel(unrelated, secondaryChannels),
+      isNull,
+    );
+
+    final reconnectUrls = <String>[];
+    final notifications = <String>[];
+    MediaItem? switchedBackup;
+
+    final watchdog = PlaybackWatchdog(
+      stallThreshold: const Duration(milliseconds: 90),
+      pollInterval: const Duration(milliseconds: 25),
+      retryDelays: const [
+        Duration(milliseconds: 30),
+        Duration(milliseconds: 40),
+        Duration(milliseconds: 50),
+      ],
+      onReconnectUrl: (url) async {
+        reconnectUrls.add(url);
+      },
+      onBuildTsFallbackUrl: () => 'http://panel.example.com/live/u/p/501.m3u8',
+      onFindBackupChannel: () => PlaybackWatchdog.findBestBackupChannel(
+        primaryChannel,
+        secondaryChannels,
+      ),
+      onSwitchToBackupChannel: (backup) async {
+        switchedBackup = backup;
+      },
+      onNotifyUser: notifications.add,
+    );
+
+    try {
+      watchdog.startMonitoring(
+        activeUrl: primaryChannel.directStreamUrl!,
+        isLive: true,
+      );
+
+      // İlk hata: .ts -> .m3u8 tek seferlik geçiş
+      watchdog.onStreamError('connection reset');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(watchdog.triedTsFallback, isTrue);
+      expect(reconnectUrls, ['http://panel.example.com/live/u/p/501.m3u8']);
+
+      // Akış ilerlemezse bekçi 3 kademeli denemeyi yapıp sec_2 yedeğine düşmeli
+      final deadline = DateTime.now().add(const Duration(seconds: 3));
+      while (switchedBackup == null && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+
+      expect(reconnectUrls.length, 4); // 1 HLS geçişi + 3 kademeli yeniden bağlanma
+      expect(switchedBackup?.id, 'sec_2');
+      expect(watchdog.usedBackupChannel, isTrue);
+      expect(
+        notifications.any((m) => m.contains('TRT 1 Açık Yayın')),
+        isTrue,
+      );
+    } finally {
+      watchdog.dispose();
+    }
+  });
+
+  test(
+      'PlayerComfortPrefs SecureVault ile saklanır, yerel yan altyazı ve video izi sıralaması doğru çalışır',
+      () async {
+    final vault = SecureVault(supportDirectory: tempDir);
+    const saved = PlayerComfortPrefs(
+      liveBufferProfile: LiveBufferProfile.stable,
+      subtitleFontSize: 48.0,
+      subtitlePos: 85,
+      subtitleBackgroundBox: false,
+      nightModeAudio: true,
+      aspectMode: VideoAspectMode.zoom,
+    );
+    await saved.save(vault);
+
+    final loaded = await PlayerComfortPrefs.load(vault);
+    expect(loaded.liveBufferProfile, LiveBufferProfile.stable);
+    expect(loaded.liveBufferProfile.cacheSecs, '12');
+    expect(loaded.liveBufferProfile.demuxerMaxBytes, '32MiB');
+    expect(LiveBufferProfile.lowLatency.cacheSecs, '2');
+    expect(LiveBufferProfile.lowLatency.demuxerMaxBytes, '8MiB');
+    expect(loaded.subtitleFontSize, 48.0);
+    expect(loaded.subtitlePos, 85);
+    expect(loaded.subtitleBackgroundBox, isFalse);
+    expect(loaded.nightModeAudio, isTrue);
+    expect(loaded.aspectMode, VideoAspectMode.zoom);
+
+    // Ekran oranı döngüsü: Sığdır -> Doldur -> 16:9 -> Yakınlaştır -> Sığdır
+    expect(VideoAspectMode.fit.next(), VideoAspectMode.fill);
+    expect(VideoAspectMode.fill.next(), VideoAspectMode.ratio16x9);
+    expect(VideoAspectMode.ratio16x9.next(), VideoAspectMode.zoom);
+    expect(VideoAspectMode.zoom.next(), VideoAspectMode.fit);
+
+    // Yerel yan altyazı bulucu (.tr.srt ve birebir .vtt)
+    final videoFile =
+        File('${tempDir.path}${Platform.pathSeparator}ornek_film.mp4');
+    await videoFile.writeAsBytes(const [0, 1, 2]);
+    final trSrt =
+        File('${tempDir.path}${Platform.pathSeparator}ornek_film.tr.srt');
+    await trSrt.writeAsString('1\n00:00:01,000 --> 00:00:02,000\nMerhaba\n');
+    expect(
+      PlaybackWatchdog.findLocalSidecarSubtitle(videoFilePath: videoFile.path),
+      trSrt.path,
+    );
+    final exactVtt =
+        File('${tempDir.path}${Platform.pathSeparator}ornek_film.vtt');
+    await exactVtt.writeAsString('WEBVTT\n');
+    expect(
+      PlaybackWatchdog.findLocalSidecarSubtitle(videoFilePath: videoFile.path),
+      exactVtt.path,
+    );
+
+    // HLS/DASH video izi sıralaması (yüksek çözünürlükten düşüğe)
+    final tracks = PlaybackWatchdog.selectableVideoTracks([
+      VideoTrack.auto(),
+      VideoTrack.no(),
+      const VideoTrack('1', null, null, w: 854, h: 480, bitrate: 1200000),
+      const VideoTrack('2', null, null, w: 1920, h: 1080, bitrate: 5400000, codec: 'h264'),
+      const VideoTrack('3', null, null, w: 1280, h: 720, bitrate: 2600000),
+      const VideoTrack('4', null, null, image: true),
+    ]);
+    expect(tracks.map((t) => t.id).toList(), ['2', '3', '1']);
+    expect(
+      PlaybackWatchdog.formatVideoTrackLabel(tracks.first),
+      '1080p • 5.4 Mbps • H264',
+    );
+  });
+
+  testWidgets(
+      'NextEpisodeCountdownOverlay geri sayımla geçiş yapar ve İptal ile durur',
+      (tester) async {
+    var playedNext = false;
+    var cancelled = false;
+    const ep2 = EpisodeItem(
+      id: 'e2',
+      seasonNumber: 1,
+      episodeNumber: 2,
+      title: 'İkinci Bölüm',
+      directUrl: 'https://example.com/e2.mp4',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Stack(
+            children: [
+              const ReconnectingStatusBadge(
+                message: 'Yeniden bağlanıyor... (1/3)',
+              ),
+              NextEpisodeCountdownOverlay(
+                nextEpisode: ep2,
+                countdownSeconds: 2,
+                onPlayNext: () => playedNext = true,
+                onCancel: () => cancelled = true,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('Yeniden bağlanıyor... (1/3)'), findsOneWidget);
+    expect(find.text('Sonraki Bölüm (2 sn)'), findsOneWidget);
+    expect(find.text('S1B2 • İkinci Bölüm'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Sonraki Bölüm (1 sn)'), findsOneWidget);
+    expect(playedNext, isFalse);
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(playedNext, isTrue);
+
+    // İptal düğmesi akışı durdurur
+    playedNext = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: NextEpisodeCountdownOverlay(
+            key: const ValueKey('cancel_test'),
+            nextEpisode: ep2,
+            countdownSeconds: 5,
+            onPlayNext: () => playedNext = true,
+            onCancel: () => cancelled = true,
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('İptal'));
+    await tester.pump(const Duration(seconds: 6));
+    expect(cancelled, isTrue);
+    expect(playedNext, isFalse);
+  });
+
+  test(
+      'StremioAddonClient doğrudan HTTP akışlarını ve proxyHeaders başlıklarını çözer, P2P infoHash kayıtlarını çökmeden filtreler ve TR altyazıları öne alır',
+      () {
+    expect(
+      StremioAddonClient.normalizeManifestUrl(
+        '  [https://addon.example.com/manifest.json](https://addon.example.com/manifest.json)  ',
+      ),
+      'https://addon.example.com/manifest.json',
+    );
+    expect(
+      StremioAddonClient.normalizeManifestUrl(
+        '  "[Demo Eklenti](https://addon.example.com/v1)"  ',
+      ),
+      'https://addon.example.com/v1/manifest.json',
+    );
+    expect(
+      StremioAddonClient.normalizeManifestUrl(
+        "  '`stremio://addon.example.com/sub`'  ",
+      ),
+      'https://addon.example.com/sub/manifest.json',
+    );
+
+    // 1) Manifest ayrıştırma (string + object resources & search destekli katalog)
+    final cfg = StremioAddonClient.parseManifestResponse(
+      {
+        'id': 'org.auratv.demo',
+        'name': 'Demo HTTP Addon',
+        'types': ['movie', 'series'],
+        'resources': [
+          'catalog',
+          {'name': 'meta', 'types': ['movie', 'series']},
+          'stream',
+          'subtitles',
+        ],
+        'catalogs': [
+          {
+            'type': 'movie',
+            'id': 'top',
+            'name': 'Popüler Filmler',
+            'extra': [
+              {'name': 'search'},
+            ],
+          },
+        ],
+      },
+      manifestUrl: 'https://addon.example.com/manifest.json',
+    );
+    expect(cfg.id, 'org.auratv.demo');
+    expect(cfg.baseUrl, 'https://addon.example.com');
+    expect(cfg.supportsResource('stream'), isTrue);
+    expect(cfg.supportsResource('meta'), isTrue);
+    expect(cfg.catalogs.single.supportsSearch, isTrue);
+
+    // 2) Karışık /stream yanıtı: doğrudan HTTP + proxyHeaders + P2P infoHash + bozuk kayıt
+    final mixed = StremioAddonClient.parseStreamsResponse(
+      {
+        'streams': [
+          {
+            'name': '1080p CDN',
+            'title': 'Direct MP4',
+            'url': 'https://cdn.example.com/movie_1080p.mp4',
+            'behaviorHints': {
+              'videoSize': 1800000000,
+              'proxyHeaders': {
+                'request': {
+                  'Referer': 'https://player.example.com',
+                  'X-Custom-Key': 'secret123',
+                },
+              },
+            },
+          },
+          {
+            'name': 'Torrent 4K',
+            'infoHash': '0123456789abcdef0123456789abcdef01234567',
+          },
+          {
+            'name': 'Magnet',
+            'url': 'magnet:?xt=urn:btih:abcdef',
+            'infoHash': 'abcdef',
+          },
+          'bozuk-satir',
+        ],
+      },
+      addonName: cfg.name,
+    );
+    expect(mixed.hasPlayableStreams, isTrue);
+    expect(mixed.qualityVariants.length, 1);
+    expect(mixed.qualityVariants.first.url, 'https://cdn.example.com/movie_1080p.mp4');
+    expect(mixed.qualityVariants.first.sizeBytes, 1800000000);
+    expect(mixed.primaryHeaders?['Referer'], 'https://player.example.com');
+    expect(mixed.primaryHeaders?['X-Custom-Key'], 'secret123');
+    expect(mixed.filteredP2pCount, 2);
+    expect(mixed.onlyP2pFound, isFalse);
+
+    // 3) Yalnızca P2P infoHash dönen /stream yanıtı -> çökmeden uyarı üretmeli
+    final p2pOnly = StremioAddonClient.parseStreamsResponse({
+      'streams': [
+        {
+          'name': 'Torrent Only',
+          'infoHash': 'deadbeef0123456789deadbeef0123456789dead',
+        },
+      ],
+    });
+    expect(p2pOnly.hasPlayableStreams, isFalse);
+    expect(p2pOnly.onlyP2pFound, isTrue);
+    expect(p2pOnly.warningMessage, contains('yalnızca doğrudan HTTP akışı desteklenir'));
+
+    // 4) /subtitles yanıtı: Türkçe ('tr'/'tur') altyazılar en üstte olmalı
+    final subs = StremioAddonClient.parseSubtitlesResponse(
+      {
+        'subtitles': [
+          {'id': 'en1', 'lang': 'eng', 'url': 'https://subs.example.com/en.vtt'},
+          {'id': 'tr1', 'lang': 'tur', 'url': 'https://subs.example.com/tr.srt'},
+          {'id': 'de1', 'lang': 'de', 'url': 'https://subs.example.com/de.vtt'},
+          {'id': 'tr2', 'lang': 'tr', 'url': 'https://subs.example.com/tr2.vtt'},
+        ],
+      },
+      addonName: cfg.name,
+    );
+    expect(subs.length, 4);
+    expect(subs[0].language, 'TR');
+    expect(subs[1].language, 'TR');
+    expect(subs[0].resolvedUri, startsWith('https://subs.example.com/tr'));
+  });
+
+  test(
+      'WebDavClient saf Dart XML parser (d:, D: ve ön eksiz namespace), dosya adı temizleme ve PROPFIND 207 akışı doğru çalışır',
+      () async {
+    // 1) Karışık namespace ön ekli (`d:`, `D:` ve ön eksiz) multistatus XML testi
+    const sampleXml = '''<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/Filmler/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:resourcetype><D:collection/></D:resourcetype>
+        <D:displayname>Filmler</D:displayname>
+      </D:prop>
+    </D:propstat>
+  </D:response>
+  <d:response xmlns:d="DAV:">
+    <d:href>/dav/Filmler/Aksiyon%202025/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection /></d:resourcetype>
+        <d:displayname>Aksiyon &amp; Bilim</d:displayname>
+      </d:prop>
+    </d:propstat>
+  </d:response>
+  <response>
+    <href>/dav/Filmler/Dune.Part.Two.2024.2160p.WEB-DL.x265.mkv</href>
+    <propstat>
+      <prop>
+        <resourcetype/>
+        <getcontentlength>4294967296</getcontentlength>
+        <getcontenttype>video/x-matroska</getcontenttype>
+        <getlastmodified>Mon, 20 Jan 2025 14:30:00 GMT</getlastmodified>
+      </prop>
+    </propstat>
+  </response>
+  <D:response>
+    <D:href>/dav/Filmler/Dune.Part.Two.2024.2160p.WEB-DL.x265.tr.srt</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:resourcetype/>
+        <D:getcontentlength>54210</D:getcontentlength>
+      </D:prop>
+    </D:propstat>
+  </D:response>
+</D:multistatus>''';
+
+    final entries = WebDavClient.parseMultistatusXml(
+      sampleXml,
+      requestedPath: '/dav/Filmler/',
+    );
+    // İstenen klasörün kendisi (`/dav/Filmler/`) filtrelenmiş olmalı -> 3 öğe
+    expect(entries.length, 3);
+    // Klasör önce sıralanmalı
+    expect(entries[0].isDirectory, isTrue);
+    expect(entries[0].name, 'Aksiyon & Bilim');
+
+    final video = entries.firstWhere((e) => e.isVideo);
+    expect(video.name, 'Dune.Part.Two.2024.2160p.WEB-DL.x265.mkv');
+    expect(video.sizeBytes, 4294967296);
+    expect(video.contentType, 'video/x-matroska');
+    expect(video.lastModified, isNotNull);
+
+    // Aynı klasördeki eşleşen .tr.srt altyazısı otomatik bulunmalı
+    final matchedSub = WebDavClient.findMatchingSubtitleEntry(video, entries);
+    expect(matchedSub, isNotNull);
+    expect(matchedSub!.name, endsWith('.tr.srt'));
+
+    // 2) Sürüm etiketi temizleyici (Film & Dizi)
+    final parsedMovie = WebDavClient.parseReleaseFileName(
+      'Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.x265-GRP.mkv',
+    );
+    expect(parsedMovie.title, 'Dune Part Two');
+    expect(parsedMovie.year, '2024');
+    expect(parsedMovie.season, isNull);
+
+    final parsedEp = WebDavClient.parseReleaseFileName(
+      '[Fansub] Severance.S02E03.1080p.HEVC.10bit.DUAL.TR.mkv',
+    );
+    expect(parsedEp.title, 'Severance');
+    expect(parsedEp.season, 2);
+    expect(parsedEp.episode, 3);
+
+    // 3) Basic & Bearer Auth başlıkları + SecureVault/flutter_secure_storage ayrımı
+    final basicAuth = WebDavClient.buildAuthHeaders(
+      username: 'ali',
+      secret: 'sifre123',
+    );
+    expect(basicAuth['Authorization'], startsWith('Basic '));
+
+    final bearerAuth = WebDavClient.buildAuthHeaders(
+      username: '',
+      secret: 'my-token-xyz',
+      useBearerAuth: true,
+    );
+    expect(bearerAuth['Authorization'], 'Bearer my-token-xyz');
+
+    final vault = SecureVault(supportDirectory: tempDir);
+    final ctrl = AppController(vault: vault);
+    await ctrl.initialize();
+    const acc = WebDavAccount(
+      id: 'wd_1',
+      name: 'Ev NAS',
+      baseUrl: 'https://nas.example.com/dav',
+      username: 'ali',
+      rootPath: '/Filmler',
+    );
+    await ctrl.addOrUpdateWebDavAccount(acc, secret: 'cok-gizli-parola');
+    // JSON dosyasında parola bulunmamalı, şifreli kasadan okunmalı
+    final rawAccountsJson = await vault.readJsonMap('webdav_accounts_v1.json');
+    expect(rawAccountsJson.toString(), isNot(contains('cok-gizli-parola')));
+    expect(await ctrl.loadWebDavSecret('wd_1'), 'cok-gizli-parola');
+
+    // 4) Yerel 127.0.0.1 loopback PROPFIND (207 Multi-Status) uçtan uca istemci testi
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    final mockDav = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    String? receivedAuth;
+    String? receivedDepth;
+    mockDav.listen((req) async {
+      receivedAuth = req.headers.value(HttpHeaders.authorizationHeader);
+      receivedDepth = req.headers.value('Depth');
+      req.response.statusCode = 207;
+      req.response.headers.contentType =
+          ContentType('application', 'xml', charset: 'utf-8');
+      req.response.write(sampleXml);
+      await req.response.close();
+    });
+
+    try {
+      final localAcc = WebDavAccount(
+        id: 'wd_local',
+        name: 'Loopback DAV',
+        baseUrl: 'http://127.0.0.1:${mockDav.port}/dav',
+        username: 'testuser',
+        rootPath: '/Filmler',
+      );
+      final davClient = WebDavClient();
+      final ok = await davClient.testConnection(
+        account: localAcc,
+        secret: 'testpass',
+      );
+      expect(ok, isTrue);
+      expect(receivedAuth, startsWith('Basic '));
+      expect(receivedDepth, '1');
+
+      final listed = await davClient.listDirectory(
+        account: localAcc,
+        secret: 'testpass',
+      );
+      expect(listed.length, 3);
+      expect(
+        WebDavClient.resolveEntryUrl(localAcc, listed.firstWhere((e) => e.isVideo)),
+        'http://127.0.0.1:${mockDav.port}/dav/Filmler/Dune.Part.Two.2024.2160p.WEB-DL.x265.mkv',
+      );
+    } finally {
+      await mockDav.close(force: true);
+      HttpOverrides.global = prevHttpOverrides;
+    }
+  });
+
+  test(
+      'VodBridgeMatcher Cinemeta/Stremio film ve dizi bölümlerini mevcut IPTV VOD kataloğuyla doğru eşleştirir',
+      () {
+    // Türkçe karakter, ön ek, yıl ve kalite etiketi temizliği
+    expect(
+      VodBridgeMatcher.normalizeTitle('TR: DUNE: PART TWO (2024) 4K HDR DUBLAJ'),
+      'dune part two',
+    );
+    expect(
+      VodBridgeMatcher.normalizeTitle('NF - İstanbul İşgali 1080p WEB-DL'),
+      'istanbul isgali',
+    );
+
+    const cinemetaMovie = MediaItem(
+      id: 'stremio::com.linvo.cinemeta|movie|tt15239678',
+      title: 'Dune: Part Two',
+      kind: MediaKind.movie,
+      categoryId: 'stremio_cinemeta_movie_top',
+      year: '2024',
+    );
+    const iptvMovies = [
+      MediaItem(
+        id: '101',
+        title: 'TR: Dune (1984) FHD',
+        kind: MediaKind.movie,
+        categoryId: '5',
+        year: '1984',
+        directStreamUrl: 'http://panel.example.com/movie/u/p/101.mp4',
+      ),
+      MediaItem(
+        id: '102',
+        title: 'TR: DUNE PART TWO (2024) 4K HEVC',
+        kind: MediaKind.movie,
+        categoryId: '5',
+        year: '2024',
+        directStreamUrl: 'http://panel.example.com/movie/u/p/102.mkv',
+      ),
+      MediaItem(
+        id: '103',
+        title: 'TR: Yıldızlararası (2014) 1080p',
+        kind: MediaKind.movie,
+        categoryId: '5',
+        year: '2014',
+        directStreamUrl: 'http://panel.example.com/movie/u/p/103.mp4',
+      ),
+    ];
+
+    final matchedMovie = VodBridgeMatcher.findMatchingVodItem(
+      stremioItem: cinemetaMovie,
+      iptvCatalog: iptvMovies,
+    );
+    expect(matchedMovie?.id, '102');
+
+    const unrelatedMovie = MediaItem(
+      id: 'stremio::com.linvo.cinemeta|movie|tt9999999',
+      title: 'Totally Different Documentary',
+      kind: MediaKind.movie,
+      categoryId: 'stremio_cinemeta_movie_top',
+      year: '2025',
+    );
+    expect(
+      VodBridgeMatcher.findMatchingVodItem(
+        stremioItem: unrelatedMovie,
+        iptvCatalog: iptvMovies,
+      ),
+      isNull,
+    );
+
+    // Dizi sezon/bölüm eşleştirmesi
+    const iptvSeries = MediaItem(
+      id: 's_44',
+      title: 'TR: SEVERANCE (2022) 4K',
+      kind: MediaKind.series,
+      categoryId: '8',
+      year: '2022',
+    );
+    const iptvDetails = SeriesDetails(
+      series: iptvSeries,
+      seasons: {
+        1: [
+          EpisodeItem(
+            id: 'ep_11',
+            seasonNumber: 1,
+            episodeNumber: 1,
+            title: '1. Bölüm',
+            directUrl: 'http://panel.example.com/series/u/p/ep11.mkv',
+          ),
+        ],
+        2: [
+          EpisodeItem(
+            id: 'ep_23',
+            seasonNumber: 2,
+            episodeNumber: 3,
+            title: '3. Bölüm',
+            containerExtension: 'mkv',
+            directUrl: 'http://panel.example.com/series/u/p/ep23.mkv',
+            sizeBytes: 1600000000,
+          ),
+        ],
+      },
+    );
+    final matchedEp = VodBridgeMatcher.findMatchingEpisode(
+      iptvSeriesDetails: iptvDetails,
+      seasonNumber: 2,
+      episodeNumber: 3,
+    );
+    expect(matchedEp?.id, 'ep_23');
+    final opt = VodBridgeMatcher.buildIptvQualityOption(
+      url: matchedEp!.directUrl!,
+      extension: matchedEp.containerExtension,
+      sizeBytes: matchedEp.sizeBytes,
+    );
+    expect(opt.label, 'IPTV VOD • Mevcut Katalog');
+    expect(opt.url, 'http://panel.example.com/series/u/p/ep23.mkv');
+  });
+
+  test(
+      'TorrServerClient infoHash + 0-tabanlı fileIdx değerini 1-tabanlı HTTP akışına çevirir ve /echo loopback bağlantısını doğrular',
+      () async {
+    // 1) StremioStreamCandidate yakalama (infoHash, fileIdx, sources)
+    final res = StremioAddonClient.parseStreamsResponse({
+      'streams': [
+        {
+          'name': '4K REMUX',
+          'title': 'Dune.Part.Two.2024.2160p.REMUX.mkv',
+          'infoHash': 'abcdef0123456789abcdef0123456789abcdef01',
+          'fileIdx': 2,
+          'sources': ['tracker:udp://tracker.example.com:80'],
+          'behaviorHints': {
+            'videoSize': 5000000000,
+            'filename': 'Dune.Part.Two.2024.2160p.REMUX.mkv',
+          },
+        },
+        {
+          'name': '1080p',
+          'title': 'Dune.Part.Two.1080p.mp4',
+          'infoHash': '1111111111111111111111111111111111111111',
+        },
+      ],
+    });
+    expect(res.p2pCandidates.length, 2);
+    expect(res.p2pCandidates.first.fileIdx, 2);
+    expect(
+      res.p2pCandidates.first.sources,
+      contains('tracker:udp://tracker.example.com:80'),
+    );
+    expect(res.warningMessage, contains('TorrServer RAM Köprüsü'));
+
+    // 2) 0-tabanlı fileIdx -> 1-tabanlı TorrServer index dönüşümü
+    const cfg = TorrServerConfig(
+      enabled: true,
+      baseUrl: 'http://127.0.0.1:8090/',
+      username: 'admin',
+    );
+    expect(
+      TorrServerClient.buildStreamUrl(
+        config: cfg,
+        infoHash: res.p2pCandidates[0].infoHash,
+        fileIdx: res.p2pCandidates[0].fileIdx,
+      ),
+      'http://127.0.0.1:8090/stream/video?link=abcdef0123456789abcdef0123456789abcdef01&index=3&play',
+    );
+    expect(
+      TorrServerClient.buildStreamUrl(
+        config: cfg,
+        infoHash: res.p2pCandidates[1].infoHash,
+        fileIdx: res.p2pCandidates[1].fileIdx,
+      ),
+      'http://127.0.0.1:8090/stream/video?link=1111111111111111111111111111111111111111&index=1&play',
+    );
+
+    final opt4k = TorrServerClient.buildQualityOption(
+      config: cfg,
+      candidate: res.p2pCandidates[0],
+    );
+    expect(opt4k.label, '4K • TorrServer RAM');
+    expect(opt4k.url, endsWith('&index=3&play'));
+    expect(opt4k.sizeBytes, 5000000000);
+
+    // 3) SecureVault + flutter_secure_storage ayrımı
+    final vault = SecureVault(supportDirectory: tempDir);
+    await TorrServerClient.saveConfig(vault, cfg, password: 'ram-secret-pass');
+    final rawJson = await vault.readJsonMap(TorrServerClient.kConfigFile);
+    expect(rawJson.toString(), isNot(contains('ram-secret-pass')));
+    final loadedCfg = await TorrServerClient.loadConfig(vault);
+    expect(loadedCfg.enabled, isTrue);
+    expect(loadedCfg.username, 'admin');
+    expect(await vault.loadTorrServerPassword(), 'ram-secret-pass');
+
+    // 4) Loopback GET /echo doğrulaması
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    final mockTorr = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    String? seenAuth;
+    mockTorr.listen((req) async {
+      if (req.uri.path == '/echo') {
+        seenAuth = req.headers.value(HttpHeaders.authorizationHeader);
+        req.response.statusCode = HttpStatus.ok;
+        req.response.write('MatriX.136');
+      } else {
+        req.response.statusCode = HttpStatus.notFound;
+      }
+      await req.response.close();
+    });
+
+    try {
+      final version = await TorrServerClient().testEcho(
+        config: TorrServerConfig(
+          enabled: true,
+          baseUrl: 'http://127.0.0.1:${mockTorr.port}',
+          username: 'admin',
+        ),
+        password: 'ram-secret-pass',
+      );
+      expect(version, 'MatriX.136');
+      expect(seenAuth, startsWith('Basic '));
+    } finally {
+      await mockTorr.close(force: true);
+      HttpOverrides.global = prevHttpOverrides;
+    }
   });
 }
