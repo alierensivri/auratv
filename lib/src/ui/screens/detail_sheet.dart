@@ -6,15 +6,20 @@ import '../../services/stremio_addon_client.dart';
 import '../../state/app_controller.dart';
 import '../player/aura_player_screen.dart';
 import '../theme/aura_theme.dart';
+import 'lan_remote_sheet.dart';
 
 class MediaDetailScreen extends StatefulWidget {
   final AppController controller;
   final MediaItem initialItem;
+  final int? initialSeason;
+  final int? highlightEpisodeNumber;
 
   const MediaDetailScreen({
     super.key,
     required this.controller,
     required this.initialItem,
+    this.initialSeason,
+    this.highlightEpisodeNumber,
   });
 
   @override
@@ -52,7 +57,11 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
           _item = details.series;
           _matchedIptvVod = widget.controller.lastStremioMatchedIptv;
           if (details.seasons.isNotEmpty) {
-            _selectedSeason = details.seasons.keys.first;
+            final wanted = widget.initialSeason;
+            _selectedSeason =
+                (wanted != null && details.seasons.containsKey(wanted))
+                    ? wanted
+                    : details.seasons.keys.first;
           }
         });
       } else {
@@ -411,6 +420,21 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
           ),
           label: Text(isFav ? 'Favorilerde' : 'Favorilere Ekle'),
         ),
+        if (canDirectPlay)
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+            ),
+            onPressed: () => showCastToDeviceDialog(
+              context: context,
+              controller: widget.controller,
+              item: _item,
+              streamUrl: streamUrl,
+              startPositionSeconds: savedProg?.positionSeconds ?? 0,
+            ),
+            icon: const Icon(Icons.cast_rounded),
+            label: const Text('TV / PC\'ye Gönder'),
+          ),
       ],
     );
   }

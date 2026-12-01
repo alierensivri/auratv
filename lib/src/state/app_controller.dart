@@ -8,13 +8,16 @@ import 'package:flutter/foundation.dart';
 
 import '../models/media_models.dart';
 import '../services/download_manager.dart';
+import '../services/lan_remote_control_service.dart';
 import '../services/lan_stream_relay_service.dart';
 import '../services/metadata_subtitle_service.dart';
 import '../services/playback_watchdog.dart';
 import '../services/stremio_addon_client.dart';
 import '../services/sync_and_profile_service.dart';
 import '../services/torrserver_client.dart';
+import '../services/trakt_sync_service.dart';
 import '../services/vod_bridge_matcher.dart';
+import '../services/voice_search_service.dart';
 import '../services/webdav_client.dart';
 import '../services/xtream_client.dart';
 import '../storage/secure_vault.dart';
@@ -38,6 +41,8 @@ class AppController extends ChangeNotifier {
   final MetadataSubtitleService metadataService;
   final SyncAndProfileService syncService;
   final LanStreamRelayService lanRelay;
+  final LanRemoteControlService lanRemote;
+  final TraktSyncService trakt;
 
   XtreamCredentials? _credentials;
   XtreamAccountStatus? _accountStatus;
@@ -63,6 +68,13 @@ class AppController extends ChangeNotifier {
 
   List<MediaItem> _globalPlatformItems = const [];
   bool _loadingGlobalPlatforms = false;
+  bool _searchingStremio = false;
+  int _globalPlatformSearchSeq = 0;
+  int _stremioSearchSeq = 0;
+  int _archiveSearchSeq = 0;
+  CancelToken? _globalPlatformCancelToken;
+  CancelToken? _stremioSearchCancelToken;
+  CancelToken? _archiveSearchCancelToken;
 
   String _liveLanguageFilter = 'TR';
   bool _lowResourceMode = true;
@@ -109,6 +121,8 @@ class AppController extends ChangeNotifier {
     TorrServerClient? torrServerClient,
     WebDavClient? webDavClient,
     LanStreamRelayService? lanRelay,
+    LanRemoteControlService? lanRemote,
+    TraktSyncService? trakt,
   }) {
     final sharedVault = vault ?? SecureVault();
     return AppController._(
@@ -118,6 +132,8 @@ class AppController extends ChangeNotifier {
       torrServerClient: torrServerClient ?? TorrServerClient(),
       webDavClient: webDavClient ?? WebDavClient(),
       lanRelay: lanRelay ?? LanStreamRelayService(),
+      lanRemote: lanRemote ?? LanRemoteControlService(vault: sharedVault),
+      trakt: trakt ?? TraktSyncService(vault: sharedVault),
     );
   }
 
@@ -128,6 +144,8 @@ class AppController extends ChangeNotifier {
     required this.torrServerClient,
     required this.webDavClient,
     required this.lanRelay,
+    required this.lanRemote,
+    required this.trakt,
   })  : metadataService = MetadataSubtitleService(vault: vault),
         syncService = SyncAndProfileService(vault: vault),
         downloads = DownloadManager(
@@ -138,13 +156,18 @@ class AppController extends ChangeNotifier {
     downloads.watchRatioLookup = _watchRatioForDownloadTask;
     downloads.addListener(notifyListeners);
     lanRelay.addListener(notifyListeners);
+    lanRemote.addListener(notifyListeners);
+    trakt.addListener(notifyListeners);
     _rebuildIndexes();
   }
 
   bool get isInitializing => _initializing;
   bool get isLoadingCatalog => _loadingCatalog;
   bool get isLoadingStremio => _loadingStremio;
+  bool get isSearchingStremio => _searchingStremio;
   bool get isLoadingGlobalPlatforms => _loadingGlobalPlatforms;
+  int get searchRequestSeq =>
+      _globalPlatformSearchSeq + _stremioSearchSeq + _archiveSearchSeq;
   String? get errorMessage => _errorMessage;
   String? get lastStremioWarning => _lastStremioWarning;
   bool get lastStremioMatchedIptv => _lastStremioMatchedIptv;
@@ -209,6 +232,8 @@ class AppController extends ChangeNotifier {
   List<MediaItem> get liveStreams => _idxLiveStreams;
   List<MediaItem> get movies => _idxMovies;
   List<MediaItem> get series => _idxSeries;
+  List<MediaItem> get seriesCatalog => _idxSeries;
+  List<MediaItem> get stremioSeriesCatalog => List.unmodifiable(_stremioSeries);
   List<MediaItem> get openArchiveItems => _openArchiveItems;
 
   String get liveLanguageFilter => _liveLanguageFilter;
@@ -572,9 +597,22 @@ class AppController extends ChangeNotifier {
       if (savedRelay is bool) {
         lanRelay.setRelayEnabledPref(savedRelay);
       }
+      final savedRemoteReceiver = prefs['lanRemoteReceiverEnabled'];
+      final defaultRemoteReceiver = !kIsWeb && Platform.isWindows;
+      final startRemoteReceiver = savedRemoteReceiver is bool
+          ? savedRemoteReceiver
+          : defaultRemoteReceiver;
 
       await syncService.initialize();
       await downloads.initialize();
+      await lanRemote.initialize(
+        startReceiverImmediately: startRemoteReceiver,
+        startDiscoveryImmediately: true,
+      );
+      await trakt.initialize();
+      if (trakt.isConnected) {
+        unawaited(trakt.syncUpNext());
+      }
       await _loadExternalSourcesFromDisk();
       await _loadStremioAddonsFromDisk();
       _torrServerConfig = await TorrServerClient.loadConfig(vault);
@@ -882,14 +920,34 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> loadGlobalPlatformShowcase({String query = ''}) async {
+    final cleaned = VoiceSearchService.sanitizeDictatedQuery(query);
+    if (_globalPlatformCancelToken != null &&
+        !_globalPlatformCancelToken!.isCancelled) {
+      _globalPlatformCancelToken!.cancel('superseded');
+    }
+    final cancelToken = CancelToken();
+    _globalPlatformCancelToken = cancelToken;
+    final seq = ++_globalPlatformSearchSeq;
+
     _loadingGlobalPlatforms = true;
     notifyListeners();
     try {
-      _globalPlatformItems =
-          await xtreamClient.fetchGlobalPlatformCatalog(query: query);
-    } catch (_) {} finally {
-      _loadingGlobalPlatforms = false;
-      notifyListeners();
+      final fetched = await xtreamClient.fetchGlobalPlatformCatalog(
+        query: cleaned,
+        cancelToken: cancelToken,
+      );
+      if (seq != _globalPlatformSearchSeq) return;
+      _globalPlatformItems = fetched;
+    } catch (e) {
+      if ((e is DioException && CancelToken.isCancel(e)) ||
+          seq != _globalPlatformSearchSeq) {
+        return;
+      }
+    } finally {
+      if (seq == _globalPlatformSearchSeq) {
+        _loadingGlobalPlatforms = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -918,8 +976,21 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> searchPublicDomainArchive(String query) async {
+    final cleaned = VoiceSearchService.sanitizeDictatedQuery(query);
+    if (_archiveSearchCancelToken != null &&
+        !_archiveSearchCancelToken!.isCancelled) {
+      _archiveSearchCancelToken!.cancel('superseded');
+    }
+    final cancelToken = CancelToken();
+    _archiveSearchCancelToken = cancelToken;
+    final seq = ++_archiveSearchSeq;
+
     try {
-      final found = await xtreamClient.searchInternetArchiveMovies(query);
+      final found = await xtreamClient.searchInternetArchiveMovies(
+        cleaned,
+        cancelToken: cancelToken,
+      );
+      if (seq != _archiveSearchSeq) return;
       if (found.isNotEmpty) {
         _openArchiveItems = [
           ...XtreamAndCatalogClient.builtInOpenShowcase(),
@@ -928,11 +999,16 @@ class AppController extends ChangeNotifier {
         _rebuildIndexes();
         notifyListeners();
       }
-    } catch (_) {}
+    } catch (e) {
+      if ((e is DioException && CancelToken.isCancel(e)) ||
+          seq != _archiveSearchSeq) {
+        return;
+      }
+    }
   }
 
   List<MediaItem> searchAll(String query) {
-    final q = query.trim().toLowerCase();
+    final q = VoiceSearchService.sanitizeDictatedQuery(query).toLowerCase();
     if (q.isEmpty) return const [];
     final out = <MediaItem>[];
     for (final list in [
@@ -1068,32 +1144,60 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> searchStremioCatalogs(String query) async {
-    final q = query.trim();
+    final q = VoiceSearchService.sanitizeDictatedQuery(query);
     if (q.isEmpty) return;
     final enabledAddons = _stremioAddons.where((a) => a.enabled).toList();
     if (enabledAddons.isEmpty) return;
+
+    if (_stremioSearchCancelToken != null &&
+        !_stremioSearchCancelToken!.isCancelled) {
+      _stremioSearchCancelToken!.cancel('superseded');
+    }
+    final cancelToken = CancelToken();
+    _stremioSearchCancelToken = cancelToken;
+    final seq = ++_stremioSearchSeq;
+
+    _searchingStremio = true;
+    notifyListeners();
+
     final found = <MediaItem>[];
     final seen = <String>{};
 
-    for (final addon in enabledAddons) {
-      for (final cat in addon.catalogs) {
-        if (!cat.supportsSearch) continue;
-        final t = cat.type.toLowerCase();
-        if (t != 'movie' && t != 'series') continue;
-        try {
-          final items = await stremioClient.fetchCatalog(
-            addon: addon,
-            catalog: cat,
-            searchQuery: q,
-          );
-          for (final item in items) {
-            if (seen.add(item.id)) found.add(item);
+    try {
+      for (final addon in enabledAddons) {
+        if (seq != _stremioSearchSeq || cancelToken.isCancelled) return;
+        for (final cat in addon.catalogs) {
+          if (seq != _stremioSearchSeq || cancelToken.isCancelled) return;
+          if (!cat.supportsSearch) continue;
+          final t = cat.type.toLowerCase();
+          if (t != 'movie' && t != 'series') continue;
+          try {
+            final items = await stremioClient.fetchCatalog(
+              addon: addon,
+              catalog: cat,
+              searchQuery: q,
+              cancelToken: cancelToken,
+            );
+            if (seq != _stremioSearchSeq) return;
+            for (final item in items) {
+              if (seen.add(item.id)) found.add(item);
+            }
+          } catch (e) {
+            if ((e is DioException && CancelToken.isCancel(e)) ||
+                seq != _stremioSearchSeq) {
+              return;
+            }
           }
-        } catch (_) {}
+        }
+      }
+      if (seq != _stremioSearchSeq) return;
+      _stremioSearchResults = found;
+    } finally {
+      if (seq == _stremioSearchSeq) {
+        _searchingStremio = false;
+        notifyListeners();
       }
     }
-    _stremioSearchResults = found;
-    notifyListeners();
   }
 
   // --- TorrServer RAM Akış Köprüsü ---
@@ -1702,6 +1806,23 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setLanRemoteReceiverEnabled(bool enabled) async {
+    await lanRemote.setReceiverEnabled(enabled);
+    final prefs = await vault.readJsonMap(_kUiPrefsFile);
+    prefs['lanRemoteReceiverEnabled'] = enabled;
+    await vault.writeJsonMap(_kUiPrefsFile, prefs);
+    notifyListeners();
+  }
+
+  /// Google TV / Android TV ortamında kullanıcı henüz özel bir tercih kaydetmediyse
+  /// LAN Uzaktan Kontrol alıcısını varsayılan olarak etkinleştirir.
+  Future<void> ensureTvDefaultLanRemoteReceiver() async {
+    if (kIsWeb || lanRemote.receiverEnabled) return;
+    final prefs = await vault.readJsonMap(_kUiPrefsFile);
+    if (prefs.containsKey('lanRemoteReceiverEnabled')) return;
+    await lanRemote.startReceiver();
+  }
+
   Future<void> saveSecondaryM3u(String? url) async {
     final cleaned = url?.trim() ?? '';
     await vault.saveSecondaryM3uUrl(cleaned.isEmpty ? null : cleaned);
@@ -1746,10 +1867,26 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_globalPlatformCancelToken != null &&
+        !_globalPlatformCancelToken!.isCancelled) {
+      _globalPlatformCancelToken!.cancel('disposed');
+    }
+    if (_stremioSearchCancelToken != null &&
+        !_stremioSearchCancelToken!.isCancelled) {
+      _stremioSearchCancelToken!.cancel('disposed');
+    }
+    if (_archiveSearchCancelToken != null &&
+        !_archiveSearchCancelToken!.isCancelled) {
+      _archiveSearchCancelToken!.cancel('disposed');
+    }
     downloads.removeListener(notifyListeners);
     lanRelay.removeListener(notifyListeners);
+    lanRemote.removeListener(notifyListeners);
+    trakt.removeListener(notifyListeners);
     downloads.dispose();
     lanRelay.disposeAll();
+    lanRemote.dispose();
+    trakt.dispose();
     syncService.stopLanPairingHost();
     super.dispose();
   }

@@ -7,9 +7,11 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../models/media_models.dart';
+import '../../services/lan_remote_control_service.dart';
 import '../../services/lan_stream_relay_service.dart';
 import '../../services/playback_watchdog.dart';
 import '../../state/app_controller.dart';
+import '../screens/lan_remote_sheet.dart';
 import '../theme/aura_theme.dart';
 import 'next_episode_overlay.dart';
 import 'player_comfort_sheet.dart';
@@ -79,6 +81,10 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   late MediaItem _currentItem;
   EpisodeItem? _currentEpisode;
   ActiveLanBroadcast? _joinedRelay;
+  late final LanRemoteActivePlayerBridge _lanRemoteBridge;
+  bool _traktStarted = false;
+  bool _traktStopped = false;
+  bool _lastPlayingForTrakt = false;
 
   @override
   void initState() {
@@ -117,9 +123,16 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     unawaited(_loadAndApplyComfortPrefs(isLive: isLiveInitial));
 
-    _playingSub = _player.stream.playing.listen(_watchdog.onPlayingChanged);
+    _playingSub = _player.stream.playing.listen(_handlePlayingChanged);
     _posSub = _player.stream.position.listen(_handlePositionUpdate);
     _errSub = _player.stream.error.listen(_watchdog.onStreamError);
+
+    _lanRemoteBridge = LanRemoteActivePlayerBridge(
+      getStatus: _buildRemoteStatus,
+      onReplacePlayback: _handleIncomingRemotePlay,
+      onCommand: _handleIncomingRemoteCommand,
+    );
+    widget.controller.lanRemote.registerActivePlayer(_lanRemoteBridge);
 
     _startPlayback(widget.streamUrl);
     _loadLiveEpgIfNeeded();
@@ -172,6 +185,110 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await next.save(widget.controller.vault);
   }
 
+  double _currentProgressPercent() {
+    final dur = _player.state.duration.inSeconds;
+    if (dur <= 0) return 0.0;
+    return ((_player.state.position.inSeconds / dur) * 100.0).clamp(0.0, 100.0);
+  }
+
+  void _handlePlayingChanged(bool playing) {
+    _watchdog.onPlayingChanged(playing);
+    if (_currentItem.kind == MediaKind.live || _traktStopped) return;
+    if (playing && !_traktStarted) {
+      _traktStarted = true;
+      _lastPlayingForTrakt = true;
+      unawaited(
+        widget.controller.trakt.scrobble(
+          action: 'start',
+          item: _currentItem,
+          episode: _currentEpisode,
+          progressPercent: _currentProgressPercent(),
+        ),
+      );
+    } else if (_traktStarted && playing != _lastPlayingForTrakt) {
+      _lastPlayingForTrakt = playing;
+      unawaited(
+        widget.controller.trakt.scrobble(
+          action: playing ? 'start' : 'pause',
+          item: _currentItem,
+          episode: _currentEpisode,
+          progressPercent: _currentProgressPercent(),
+        ),
+      );
+    }
+  }
+
+  LanRemotePlaybackStatus _buildRemoteStatus() {
+    return LanRemotePlaybackStatus(
+      hasActivePlayer: true,
+      playing: _player.state.playing,
+      itemId: _currentItem.id,
+      title: _currentItem.title,
+      subtitle: _currentEpisode != null
+          ? 'S${_currentEpisode!.seasonNumber}B${_currentEpisode!.episodeNumber} - ${_currentEpisode!.title}'
+          : _currentItem.categoryName,
+      kind: _currentItem.kind.name,
+      positionSeconds: _player.state.position.inSeconds,
+      durationSeconds: _player.state.duration.inSeconds,
+      volume: _player.state.volume,
+    );
+  }
+
+  Future<void> _handleIncomingRemotePlay(LanRemotePlayRequest req) async {
+    if (!mounted) return;
+    setState(() {
+      _currentItem = req.item;
+      _currentEpisode = req.episode;
+      _joinedRelay = null;
+      _pendingSeekSeconds = req.startPositionSeconds;
+      _traktStarted = false;
+      _traktStopped = false;
+      _lastPlayingForTrakt = false;
+      _nextEpisodePromptVisible = false;
+      _nextEpisodePromptDismissed = false;
+      _liveEpg = const [];
+    });
+    await _startPlayback(req.streamUrl);
+    _loadLiveEpgIfNeeded();
+    _showControlsTemporarily();
+  }
+
+  Future<void> _handleIncomingRemoteCommand(LanRemoteCommand cmd) async {
+    if (!mounted) return;
+    _showControlsTemporarily();
+    switch (cmd.command) {
+      case 'togglePlay':
+        await _player.playOrPause();
+        break;
+      case 'seekDelta':
+        final delta = cmd.deltaSeconds ?? 0;
+        final dur = _player.state.duration;
+        var next = _player.state.position + Duration(seconds: delta);
+        if (next < Duration.zero) next = Duration.zero;
+        if (dur > Duration.zero && next > dur) next = dur;
+        await _player.seek(next);
+        break;
+      case 'seekTo':
+        final sec = (cmd.positionSeconds ?? 0).clamp(0, 86400);
+        await _player.seek(Duration(seconds: sec));
+        break;
+      case 'setVolume':
+        final vol = (cmd.volume ?? 100.0).clamp(0.0, 100.0);
+        await _player.setVolume(vol);
+        break;
+      case 'nextChannel':
+        await _stepLiveChannel(1);
+        break;
+      case 'prevChannel':
+        await _stepLiveChannel(-1);
+        break;
+      case 'stop':
+        await _player.stop();
+        if (mounted) Navigator.of(context).maybePop();
+        break;
+    }
+  }
+
   void _handlePositionUpdate(Duration pos) {
     _watchdog.onPositionChanged(pos);
 
@@ -180,6 +297,24 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       final target = _pendingSeekSeconds;
       _pendingSeekSeconds = 0;
       _player.seek(Duration(seconds: target));
+    }
+
+    if (_currentItem.kind != MediaKind.live && !_traktStopped) {
+      final durSec = _player.state.duration.inSeconds;
+      if (durSec > 60) {
+        final pct = (pos.inSeconds / durSec) * 100.0;
+        if (pct >= 85.0) {
+          _traktStopped = true;
+          unawaited(
+            widget.controller.trakt.scrobble(
+              action: 'stop',
+              item: _currentItem,
+              episode: _currentEpisode,
+              progressPercent: pct,
+            ),
+          );
+        }
+      }
     }
 
     if (_currentItem.kind != MediaKind.live &&
@@ -700,6 +835,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   @override
   void dispose() {
+    widget.controller.lanRemote.unregisterActivePlayer(_lanRemoteBridge);
+    if (_traktStarted && !_traktStopped && _currentItem.kind != MediaKind.live) {
+      _traktStopped = true;
+      unawaited(
+        widget.controller.trakt.scrobble(
+          action: 'stop',
+          item: _currentItem,
+          episode: _currentEpisode,
+          progressPercent: _currentProgressPercent(),
+        ),
+      );
+    }
     if (_isFullscreen) {
       defaultExitNativeFullscreen().catchError((_) {});
     }
@@ -949,6 +1096,36 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                             label: const Text('Sonraki Bölüm'),
                           ),
                   const SizedBox(width: 2),
+                  IconButton(
+                    visualDensity:
+                        isNarrow ? VisualDensity.compact : VisualDensity.standard,
+                    tooltip: 'TV / PC\'ye Gönder',
+                    onPressed: () {
+                      final outboundUrl =
+                          _activeStreamUrl.isNotEmpty &&
+                                  !_activeStreamUrl.startsWith('http://127.0.0.1')
+                              ? _activeStreamUrl
+                              : (_currentItem.directStreamUrl ??
+                                  widget.streamUrl);
+                      showCastToDeviceDialog(
+                        context: context,
+                        controller: widget.controller,
+                        item: _currentItem,
+                        streamUrl: outboundUrl,
+                        episode: _currentEpisode,
+                        startPositionSeconds:
+                            _player.state.position.inSeconds,
+                        onStopLocalPlayback: () async {
+                          await _player.stop();
+                          if (mounted) Navigator.of(context).maybePop();
+                        },
+                      );
+                    },
+                    icon: Icon(
+                      Icons.cast_rounded,
+                      size: isNarrow ? 21 : 24,
+                    ),
+                  ),
                   IconButton(
                     visualDensity:
                         isNarrow ? VisualDensity.compact : VisualDensity.standard,

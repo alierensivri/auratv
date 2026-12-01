@@ -108,8 +108,8 @@ jobs:
       - name: Update Latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.2.1
-          name: "AuraTV v1.2.1 (Mobil Arayüz & Akıllı Kaydırma • PC + Telefon + Google TV)"
+          tag_name: v1.3.0
+          name: "AuraTV v1.3.0 (Tür/IMDb Sıralama, LAN Kumanda, Trakt, Sesli Arama, HLS Kota • PC + Telefon + Google TV)"
           make_latest: true
           files: |
             apk_dist/AuraTV-Phone-and-GoogleTV.apk

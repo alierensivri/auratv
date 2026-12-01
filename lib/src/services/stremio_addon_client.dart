@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 
 import '../models/media_models.dart';
+import 'catalog_filter_service.dart';
 
 /// Stremio `/stream` yanıtındaki P2P (`infoHash`) akış adayı (TorrServer köprüsü için).
 class StremioStreamCandidate {
@@ -284,6 +285,7 @@ class StremioAddonClient {
     required StremioAddonConfig addon,
     required StremioCatalogRef catalog,
     String? searchQuery,
+    CancelToken? cancelToken,
   }) async {
     final base = addon.baseUrl;
     final encType = Uri.encodeComponent(catalog.type);
@@ -293,7 +295,7 @@ class StremioAddonClient {
         ? '$base/catalog/$encType/$encId.json'
         : '$base/catalog/$encType/$encId/search=${Uri.encodeComponent(q)}.json';
 
-    final res = await _dio.get<dynamic>(url);
+    final res = await _dio.get<dynamic>(url, cancelToken: cancelToken);
     return parseCatalogResponse(
       res.data,
       addon: addon,
@@ -337,7 +339,12 @@ class StremioAddonClient {
           backdropUrl: _cleanHttpUrl(m['background']),
           overview: _nullableStr(m['description']),
           year: _extractYear(m['releaseInfo'] ?? m['year']),
-          rating: _asDouble(m['imdbRating']),
+          rating: CatalogFilterService.parseImdbRating(
+            m['imdbRating'] ?? m['rating'],
+          ),
+          genres: CatalogFilterService.parseGenresFromRaw(
+            m['genres'] ?? m['genre'],
+          ),
         ),
       );
     }
@@ -372,12 +379,19 @@ class StremioAddonClient {
       return (item: fallbackItem, seriesDetails: null);
     }
 
+    final metaGenres = CatalogFilterService.parseGenresFromRaw(
+      meta['genres'] ?? meta['genre'],
+    );
     final enriched = fallbackItem.copyWith(
       posterUrl: _cleanHttpUrl(meta['poster']) ?? fallbackItem.posterUrl,
       backdropUrl: _cleanHttpUrl(meta['background']) ?? fallbackItem.backdropUrl,
       overview: _nullableStr(meta['description']) ?? fallbackItem.overview,
       year: _extractYear(meta['releaseInfo'] ?? meta['year']) ?? fallbackItem.year,
-      rating: _asDouble(meta['imdbRating']) ?? fallbackItem.rating,
+      rating: CatalogFilterService.parseImdbRating(
+            meta['imdbRating'] ?? meta['rating'],
+          ) ??
+          fallbackItem.rating,
+      genres: metaGenres.isNotEmpty ? metaGenres : fallbackItem.genres,
     );
 
     if (type.toLowerCase() != 'series' && fallbackItem.kind != MediaKind.series) {
@@ -830,12 +844,6 @@ class StremioAddonClient {
     if (v is int) return v;
     if (v is num) return v.toInt();
     return int.tryParse('${v ?? ''}'.trim());
-  }
-
-  static double? _asDouble(Object? v) {
-    if (v is double) return v;
-    if (v is num) return v.toDouble();
-    return double.tryParse('${v ?? ''}'.trim().replaceAll(',', '.'));
   }
 
   static String? _extractYear(Object? raw) {

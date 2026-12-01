@@ -21,6 +21,8 @@ class SecureVault {
   static const _kCloudSyncConfig = 'auratv_cloud_sync_v1';
   static const _kWebDavSecretPrefix = 'auratv_webdav_secret_v1_';
   static const _kTorrServerPassword = 'auratv_torrserver_pass_v1';
+  static const _kLanRemoteSecrets = 'auratv_lan_remote_secrets_v1';
+  static const _kTraktSecrets = 'auratv_trakt_secrets_v1';
 
   final FlutterSecureStorage _secureStorage;
   Directory? _supportDir;
@@ -245,6 +247,54 @@ class SecureVault {
       await _safeSecureDelete(_kTorrServerPassword);
     } else {
       await _safeSecureWrite(_kTorrServerPassword, password);
+    }
+  }
+
+  /// LAN Uzaktan Kumanda alıcı PIN kaydı ve eşleştirilmiş cihaz token haritası (`flutter_secure_storage`).
+  Future<Map<String, dynamic>> loadLanRemoteSecrets() async {
+    try {
+      final raw = await _safeSecureRead(_kLanRemoteSecrets);
+      if (raw == null || raw.isEmpty) return <String, dynamic>{};
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      return <String, dynamic>{};
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
+  Future<void> saveLanRemoteSecrets(Map<String, dynamic> map) async {
+    if (map.isEmpty) {
+      await _safeSecureDelete(_kLanRemoteSecrets);
+    } else {
+      await _safeSecureWrite(_kLanRemoteSecrets, jsonEncode(map));
+    }
+  }
+
+  /// Trakt.tv Client ID, Client Secret ve OAuth token'ları (`flutter_secure_storage`).
+  Future<Map<String, String>> loadTraktSecrets() async {
+    try {
+      final raw = await _safeSecureRead(_kTraktSecrets);
+      if (raw == null || raw.isEmpty) return <String, String>{};
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return {
+          for (final e in decoded.entries)
+            if (e.value != null && e.value.toString().isNotEmpty)
+              e.key.toString(): e.value.toString(),
+        };
+      }
+      return <String, String>{};
+    } catch (_) {
+      return <String, String>{};
+    }
+  }
+
+  Future<void> saveTraktSecrets(Map<String, String>? map) async {
+    if (map == null || map.isEmpty) {
+      await _safeSecureDelete(_kTraktSecrets);
+    } else {
+      await _safeSecureWrite(_kTraktSecrets, jsonEncode(map));
     }
   }
 

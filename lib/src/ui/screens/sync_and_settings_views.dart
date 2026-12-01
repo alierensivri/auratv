@@ -3,7 +3,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../models/media_models.dart';
 import '../../state/app_controller.dart';
 import '../theme/aura_theme.dart';
+import 'lan_remote_sheet.dart';
 import 'stremio_addons_sheet.dart';
+import 'trakt_auth_dialog.dart';
 import 'webdav_browser_view.dart';
 
 class SyncAndProfilesView extends StatefulWidget {
@@ -939,6 +941,10 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
         StremioAddonsSettingsCard(controller: widget.controller),
         const SizedBox(height: 18),
         WebDavSettingsSection(controller: widget.controller),
+        const SizedBox(height: 18),
+        LanRemoteSettingsCard(controller: widget.controller),
+        const SizedBox(height: 18),
+        TraktSettingsCard(controller: widget.controller),
         const SizedBox(height: 18),
         DownloadStorageQuotaCard(controller: widget.controller),
         const SizedBox(height: 18),

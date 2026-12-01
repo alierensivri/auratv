@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'package:dio/dio.dart';
 
 import '../models/media_models.dart';
+import 'catalog_filter_service.dart';
 
 /// Standart Xtream Codes API + M3U ayrıştırıcı + Yasal Açık Arşiv (Archive.org) istemcisi.
 /// Hiçbir WebView, arka plan proxy'si veya kazıyıcı (scraper) içermez.
@@ -196,15 +197,25 @@ class XtreamAndCatalogClient {
       final catId = '${m['category_id'] ?? ''}';
       final ext = _nonEmpty('${m['container_extension'] ?? ''}', 'mp4');
       final streamUrl = '$base/movie/$u/$p/$streamId.$ext';
+      final catName = categoryNames[catId] ?? '';
+      final parsedGenres =
+          CatalogFilterService.parseGenresFromRaw(m['genre'] ?? m['genres']);
+      final resolvedGenres = parsedGenres.isNotEmpty
+          ? parsedGenres
+          : CatalogFilterService.extractFallbackGenresFromCategory(catName);
       return MediaItem(
         id: streamId,
         title: '${m['name'] ?? 'Film'}'.trim(),
         kind: MediaKind.movie,
         categoryId: catId,
-        categoryName: categoryNames[catId] ?? '',
+        categoryName: catName,
         posterUrl: _cleanUrl(m['stream_icon']),
-        rating: _parseRating(m['rating']),
+        rating: CatalogFilterService.parseXtreamRating(
+          m['rating'],
+          m['rating_5based'],
+        ),
         year: _extractYear('${m['name'] ?? ''}', m['year']),
+        genres: resolvedGenres,
         containerExtension: ext,
         directStreamUrl: streamUrl,
         directDownloadUrl: streamUrl,
@@ -255,12 +266,19 @@ class XtreamAndCatalogClient {
         estimated = true;
       }
 
+      final detailGenres =
+          CatalogFilterService.parseGenresFromRaw(info['genre'] ?? info['genres']);
       return item.copyWith(
         posterUrl: _cleanUrl(info['movie_image']) ?? item.posterUrl,
         backdropUrl: backdrop ?? item.backdropUrl,
         overview: _nonEmptyNullable(info['plot'] ?? info['description']),
-        rating: _parseRating(info['rating']) ?? item.rating,
+        rating: CatalogFilterService.parseXtreamRating(
+              info['rating'],
+              info['rating_5based'],
+            ) ??
+            item.rating,
         year: _extractYear(item.title, info['releasedate']) ?? item.year,
+        genres: detailGenres.isNotEmpty ? detailGenres : item.genres,
         containerExtension: ext,
         directStreamUrl: url,
         directDownloadUrl: url,
@@ -309,17 +327,27 @@ class XtreamAndCatalogClient {
       final seriesId = '${m['series_id'] ?? ''}';
       final catId = '${m['category_id'] ?? ''}';
       final backdrops = _asList(m['backdrop_path']);
+      final catName = categoryNames[catId] ?? '';
+      final parsedGenres =
+          CatalogFilterService.parseGenresFromRaw(m['genre'] ?? m['genres']);
+      final resolvedGenres = parsedGenres.isNotEmpty
+          ? parsedGenres
+          : CatalogFilterService.extractFallbackGenresFromCategory(catName);
       return MediaItem(
         id: seriesId,
         title: '${m['name'] ?? 'Dizi'}'.trim(),
         kind: MediaKind.series,
         categoryId: catId,
-        categoryName: categoryNames[catId] ?? '',
+        categoryName: catName,
         posterUrl: _cleanUrl(m['cover']),
         backdropUrl: backdrops.isNotEmpty ? _cleanUrl(backdrops.first) : null,
         overview: _nonEmptyNullable(m['plot']),
-        rating: _parseRating(m['rating']),
+        rating: CatalogFilterService.parseXtreamRating(
+          m['rating'],
+          m['rating_5based'],
+        ),
         year: _extractYear('${m['name'] ?? ''}', m['releaseDate']),
+        genres: resolvedGenres,
         tmdbId: int.tryParse('${m['tmdb'] ?? ''}'),
       );
     }).where((i) => i.id.isNotEmpty).toList();
@@ -448,15 +476,22 @@ class XtreamAndCatalogClient {
     );
 
     final backdrops = _asList(info['backdrop_path']);
+    final detailGenres =
+        CatalogFilterService.parseGenresFromRaw(info['genre'] ?? info['genres']);
     final updatedSeries = seriesItem.copyWith(
       posterUrl: _cleanUrl(info['cover']) ?? seriesItem.posterUrl,
       backdropUrl: backdrops.isNotEmpty
           ? _cleanUrl(backdrops.first)
           : seriesItem.backdropUrl,
       overview: _nonEmptyNullable(info['plot']) ?? seriesItem.overview,
-      rating: _parseRating(info['rating']) ?? seriesItem.rating,
+      rating: CatalogFilterService.parseXtreamRating(
+            info['rating'],
+            info['rating_5based'],
+          ) ??
+          seriesItem.rating,
       year: _extractYear(seriesItem.title, info['releaseDate']) ??
           seriesItem.year,
+      genres: detailGenres.isNotEmpty ? detailGenres : seriesItem.genres,
     );
 
     return SeriesDetails(
@@ -666,12 +701,13 @@ class XtreamAndCatalogClient {
   /// Resmi açık TVMaze API üzerinden küresel dijital platform vitrinini (Netflix, HBO, Prime, Disney+, Apple TV+) getirir.
   Future<List<MediaItem>> fetchGlobalPlatformCatalog({
     String query = '',
+    CancelToken? cancelToken,
   }) async {
     final trimmed = query.trim();
     final uri = trimmed.isEmpty
         ? Uri.https('api.tvmaze.com', '/shows', {'page': '0'})
         : Uri.https('api.tvmaze.com', '/search/shows', {'q': trimmed});
-    final res = await _dio.getUri<dynamic>(uri);
+    final res = await _dio.getUri<dynamic>(uri, cancelToken: cancelToken);
     final rawList = _asList(res.data);
     final out = <MediaItem>[];
 
@@ -862,7 +898,10 @@ class XtreamAndCatalogClient {
   }
 
   /// Internet Archive (archive.org) resmi JSON API üzerinden kamu malı film araması
-  Future<List<MediaItem>> searchInternetArchiveMovies(String query) async {
+  Future<List<MediaItem>> searchInternetArchiveMovies(
+    String query, {
+    CancelToken? cancelToken,
+  }) async {
     final trimmed = query.trim();
     final q = trimmed.isEmpty
         ? 'collection:(feature_films) AND mediatype:(movies)'
@@ -875,7 +914,7 @@ class XtreamAndCatalogClient {
       'page': '1',
       'output': 'json',
     });
-    final res = await _dio.getUri<dynamic>(uri);
+    final res = await _dio.getUri<dynamic>(uri, cancelToken: cancelToken);
     final root = _asMap(res.data);
     final response = _asMap(root['response']);
     final docs = _asList(response['docs']);
@@ -1284,12 +1323,8 @@ class XtreamAndCatalogClient {
     return (t.isEmpty || t.toLowerCase() == 'null') ? null : t;
   }
 
-  static double? _parseRating(Object? v) {
-    if (v == null) return null;
-    final d = double.tryParse(v.toString().trim().replaceAll(',', '.'));
-    if (d == null || d <= 0) return null;
-    return d;
-  }
+  static double? _parseRating(Object? v) =>
+      CatalogFilterService.parseImdbRating(v);
 
   static String? _extractYear(String title, Object? explicitYear) {
     if (explicitYear != null) {

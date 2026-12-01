@@ -245,11 +245,13 @@ class MediaItem {
   final String? overview;
   final double? rating;
   final String? year;
+  final List<String> genres;
   final String? containerExtension;
   final String? directStreamUrl;
   final String? directDownloadUrl;
   final String? epgChannelId;
   final int? tmdbId;
+  final String? imdbId;
   final int? sizeBytes;
   final bool isEstimatedSize;
   final String? qualityBadge;
@@ -269,11 +271,13 @@ class MediaItem {
     this.overview,
     this.rating,
     this.year,
+    this.genres = const [],
     this.containerExtension,
     this.directStreamUrl,
     this.directDownloadUrl,
     this.epgChannelId,
     this.tmdbId,
+    this.imdbId,
     this.sizeBytes,
     this.isEstimatedSize = false,
     this.qualityBadge,
@@ -282,6 +286,14 @@ class MediaItem {
     this.qualityVariants,
     this.remoteSubtitles,
   });
+
+  /// Açık `imdbId` veya Stremio kimliğinden (`tt1234567`) çıkarılan IMDb kimliği.
+  String? get resolvedImdbId {
+    final direct = imdbId?.trim();
+    if (direct != null && direct.isNotEmpty) return direct;
+    final m = RegExp(r'\b(tt\d{5,10})\b').firstMatch(id);
+    return m?.group(1);
+  }
 
   bool get isAdultContent {
     final c = categoryName.toLowerCase();
@@ -304,10 +316,12 @@ class MediaItem {
     String? overview,
     double? rating,
     String? year,
+    List<String>? genres,
     String? containerExtension,
     String? directStreamUrl,
     String? directDownloadUrl,
     int? tmdbId,
+    String? imdbId,
     int? sizeBytes,
     bool? isEstimatedSize,
     String? qualityBadge,
@@ -327,11 +341,13 @@ class MediaItem {
       overview: overview ?? this.overview,
       rating: rating ?? this.rating,
       year: year ?? this.year,
+      genres: genres ?? this.genres,
       containerExtension: containerExtension ?? this.containerExtension,
       directStreamUrl: directStreamUrl ?? this.directStreamUrl,
       directDownloadUrl: directDownloadUrl ?? this.directDownloadUrl,
       epgChannelId: epgChannelId,
       tmdbId: tmdbId ?? this.tmdbId,
+      imdbId: imdbId ?? this.imdbId,
       sizeBytes: sizeBytes ?? this.sizeBytes,
       isEstimatedSize: isEstimatedSize ?? this.isEstimatedSize,
       qualityBadge: qualityBadge ?? this.qualityBadge,
@@ -353,11 +369,13 @@ class MediaItem {
         'overview': overview,
         'rating': rating,
         'year': year,
+        if (genres.isNotEmpty) 'genres': genres,
         'containerExtension': containerExtension,
         'directStreamUrl': directStreamUrl,
         'directDownloadUrl': directDownloadUrl,
         'epgChannelId': epgChannelId,
         'tmdbId': tmdbId,
+        if (imdbId != null && imdbId!.isNotEmpty) 'imdbId': imdbId,
         if (httpHeaders != null && httpHeaders!.isNotEmpty)
           'httpHeaders': httpHeaders,
         if (qualityVariants != null && qualityVariants!.isNotEmpty)
@@ -383,11 +401,13 @@ class MediaItem {
       overview: _asNullableString(json['overview']),
       rating: _asDouble(json['rating']),
       year: _asNullableString(json['year']),
+      genres: _asStringList(json['genres']),
       containerExtension: _asNullableString(json['containerExtension']),
       directStreamUrl: _asNullableString(json['directStreamUrl']),
       directDownloadUrl: _asNullableString(json['directDownloadUrl']),
       epgChannelId: _asNullableString(json['epgChannelId']),
       tmdbId: _asInt(json['tmdbId']),
+      imdbId: _asNullableString(json['imdbId']),
       httpHeaders: _asStringMap(json['httpHeaders']),
       qualityVariants: _asQualityVariantList(json['qualityVariants']),
       remoteSubtitles: _asRemoteSubtitleList(json['remoteSubtitles']),
@@ -463,6 +483,50 @@ class EpisodeItem {
       httpHeaders: httpHeaders ?? this.httpHeaders,
       qualityVariants: qualityVariants ?? this.qualityVariants,
       remoteSubtitles: remoteSubtitles ?? this.remoteSubtitles,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'seasonNumber': seasonNumber,
+        'episodeNumber': episodeNumber,
+        'title': title,
+        if (overview != null) 'overview': overview,
+        if (stillUrl != null) 'stillUrl': stillUrl,
+        'containerExtension': containerExtension,
+        if (durationSeconds != null) 'durationSeconds': durationSeconds,
+        if (directUrl != null) 'directUrl': directUrl,
+        if (sizeBytes != null) 'sizeBytes': sizeBytes,
+        if (isEstimatedSize) 'isEstimatedSize': true,
+        if (qualityBadge != null) 'qualityBadge': qualityBadge,
+        if (codecDetail != null) 'codecDetail': codecDetail,
+        if (httpHeaders != null && httpHeaders!.isNotEmpty)
+          'httpHeaders': httpHeaders,
+        if (qualityVariants != null && qualityVariants!.isNotEmpty)
+          'qualityVariants': qualityVariants!.map((q) => q.toJson()).toList(),
+        if (remoteSubtitles != null && remoteSubtitles!.isNotEmpty)
+          'remoteSubtitles': remoteSubtitles!.map((s) => s.toJson()).toList(),
+      };
+
+  factory EpisodeItem.fromJson(Map<String, dynamic> json) {
+    return EpisodeItem(
+      id: _asString(json['id']),
+      seasonNumber: _asInt(json['seasonNumber']) ?? 1,
+      episodeNumber: _asInt(json['episodeNumber']) ?? 1,
+      title: _asString(json['title'], fallback: 'Bölüm'),
+      overview: _asNullableString(json['overview']),
+      stillUrl: _asNullableString(json['stillUrl']),
+      containerExtension:
+          _asString(json['containerExtension'], fallback: 'mp4'),
+      durationSeconds: _asInt(json['durationSeconds']),
+      directUrl: _asNullableString(json['directUrl']),
+      sizeBytes: _asInt(json['sizeBytes']),
+      isEstimatedSize: json['isEstimatedSize'] == true,
+      qualityBadge: _asNullableString(json['qualityBadge']),
+      codecDetail: _asNullableString(json['codecDetail']),
+      httpHeaders: _asStringMap(json['httpHeaders']),
+      qualityVariants: _asQualityVariantList(json['qualityVariants']),
+      remoteSubtitles: _asRemoteSubtitleList(json['remoteSubtitles']),
     );
   }
 }
@@ -1331,6 +1395,28 @@ List<SubtitleSearchResult>? _asRemoteSubtitleList(Object? v) {
     }
   }
   return out.isEmpty ? null : out;
+}
+
+List<String> _asStringList(Object? v) {
+  if (v == null) return const [];
+  if (v is List) {
+    final out = <String>[];
+    for (final item in v) {
+      final s = item?.toString().trim() ?? '';
+      if (s.isNotEmpty) out.add(s);
+    }
+    return out;
+  }
+  if (v is String) {
+    final trimmed = v.trim();
+    if (trimmed.isEmpty) return const [];
+    return trimmed
+        .split(RegExp(r'[,/|;]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+  }
+  return const [];
 }
 
 String _asString(Object? v, {String fallback = ''}) {

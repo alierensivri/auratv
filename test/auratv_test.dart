@@ -1,22 +1,29 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:auratv/main.dart';
 import 'package:auratv/src/models/media_models.dart';
+import 'package:auratv/src/services/catalog_filter_service.dart';
 import 'package:auratv/src/services/download_manager.dart';
 import 'package:auratv/src/services/hls_offline_downloader.dart';
+import 'package:auratv/src/services/lan_remote_control_service.dart';
 import 'package:auratv/src/services/lan_stream_relay_service.dart';
 import 'package:auratv/src/services/playback_watchdog.dart';
 import 'package:auratv/src/services/stremio_addon_client.dart';
 import 'package:auratv/src/services/sync_and_profile_service.dart';
 import 'package:auratv/src/services/torrserver_client.dart';
+import 'package:auratv/src/services/trakt_sync_service.dart';
 import 'package:auratv/src/services/vod_bridge_matcher.dart';
+import 'package:auratv/src/services/voice_search_service.dart';
 import 'package:auratv/src/services/webdav_client.dart';
 import 'package:auratv/src/services/xtream_client.dart';
 import 'package:auratv/src/state/app_controller.dart';
 import 'package:auratv/src/storage/secure_vault.dart';
 import 'package:auratv/src/ui/player/next_episode_overlay.dart';
+import 'package:auratv/src/ui/widgets/aura_search_field.dart';
+import 'package:auratv/src/ui/widgets/catalog_filter_bar.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -1685,5 +1692,780 @@ seg1.m4s
       await hlsServer.close(force: true);
       HttpOverrides.global = prevHttpOverrides;
     }
+  });
+
+  test(
+      'LanRemoteControlService PIN/token doğrulaması, yetkisiz 401 ve yerel 127.0.0.1 /remote/play + /remote/command akışını yürütür',
+      () async {
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+
+    final receiverVault = SecureVault(supportDirectory: tempDir);
+    final senderDir =
+        await Directory('${tempDir.path}${Platform.pathSeparator}sender')
+            .create(recursive: true);
+    final senderVault = SecureVault(supportDirectory: senderDir);
+
+    final receiver = LanRemoteControlService(
+      vault: receiverVault,
+      deviceName: 'Salon Google TV',
+      platformLabel: 'android',
+    );
+    final sender = LanRemoteControlService(
+      vault: senderVault,
+      deviceName: 'Ali Telefon',
+      platformLabel: 'android',
+    );
+
+    LanRemotePlayRequest? receivedPlay;
+    final receivedCommands = <LanRemoteCommand>[];
+    var simulatedPlaying = true;
+    var simulatedPosition = 120;
+    var simulatedVolume = 85.0;
+
+    receiver.onIncomingPlayRequest = (req) async {
+      receivedPlay = req;
+      receiver.registerActivePlayer(
+        LanRemoteActivePlayerBridge(
+          getStatus: () => LanRemotePlaybackStatus(
+            hasActivePlayer: true,
+            playing: simulatedPlaying,
+            itemId: req.item.id,
+            title: req.item.title,
+            kind: req.item.kind.name,
+            positionSeconds: simulatedPosition,
+            durationSeconds: 3600,
+            volume: simulatedVolume,
+          ),
+          onReplacePlayback: (next) async {
+            receivedPlay = next;
+          },
+          onCommand: (cmd) async {
+            receivedCommands.add(cmd);
+            if (cmd.command == 'togglePlay') {
+              simulatedPlaying = !simulatedPlaying;
+            } else if (cmd.command == 'seekDelta') {
+              simulatedPosition += cmd.deltaSeconds ?? 0;
+            } else if (cmd.command == 'setVolume') {
+              simulatedVolume = cmd.volume ?? simulatedVolume;
+            }
+          },
+        ),
+      );
+    };
+
+    try {
+      await receiver.initialize(
+        startReceiverImmediately: false,
+        startDiscoveryImmediately: false,
+      );
+      await sender.initialize(
+        startReceiverImmediately: false,
+        startDiscoveryImmediately: false,
+      );
+      final boundPort = await receiver.startReceiver(
+        port: 0,
+        bindAddress: InternetAddress.loopbackIPv4,
+      );
+      expect(boundPort, isNotNull);
+      expect(receiver.receiverPin.length, 6);
+
+      final peer = sender.addManualPeer('127.0.0.1:$boundPort')!;
+
+      // 1) PIN veya token olmadan yapılan istek 401 Unauthorized dönmeli
+      await expectLater(
+        () => sender.fetchPeerInfo(peer),
+        throwsA(
+          isA<LanRemoteException>().having((e) => e.statusCode, 'status', 401),
+        ),
+      );
+
+      // 2) Yanlış PIN ile yapılan istek de 401 dönmeli
+      final wrongPin = receiver.receiverPin == '000000' ? '111111' : '000000';
+      await expectLater(
+        () => sender.fetchPeerInfo(peer, pin: wrongPin),
+        throwsA(
+          isA<LanRemoteException>().having((e) => e.statusCode, 'status', 401),
+        ),
+      );
+
+      // 3) Doğru 6 haneli PIN ile /remote/info çağrısı eşleşme token'ı üretip kaydetmeli
+      final info = await sender.fetchPeerInfo(peer, pin: receiver.receiverPin);
+      expect(info.deviceName, 'Salon Google TV');
+      expect(info.issuedToken, isNotNull);
+      expect(sender.hasSavedTokenForPeer(peer), isTrue);
+
+      // 4) Eşleşme sonrası PIN vermeden yalnızca Bearer token ile /remote/play gönder
+      const castItem = MediaItem(
+        id: 'vod_42',
+        title: 'Dune: Part Two',
+        kind: MediaKind.movie,
+        categoryId: 'movies',
+        directStreamUrl: 'https://cdn.example.com/dune2.m3u8',
+        httpHeaders: {'Referer': 'https://cdn.example.com/'},
+      );
+      await sender.sendPlay(
+        peer,
+        const LanRemotePlayRequest(
+          item: castItem,
+          streamUrl: 'https://cdn.example.com/dune2.m3u8',
+          startPositionSeconds: 120,
+          httpHeaders: {'Referer': 'https://cdn.example.com/'},
+        ),
+      );
+      expect(receivedPlay, isNotNull);
+      expect(receivedPlay!.item.title, 'Dune: Part Two');
+      expect(receivedPlay!.startPositionSeconds, 120);
+      expect(receivedPlay!.httpHeaders?['Referer'], 'https://cdn.example.com/');
+
+      // 5) Mini kumanda komutları (/remote/command) Bearer token ile çalışmalı
+      final afterSeek = await sender.sendCommand(
+        peer,
+        'seekDelta',
+        deltaSeconds: 85,
+      );
+      expect(afterSeek.positionSeconds, 205);
+
+      final afterToggle = await sender.sendCommand(peer, 'togglePlay');
+      expect(afterToggle.playing, isFalse);
+
+      final afterVol = await sender.sendCommand(
+        peer,
+        'setVolume',
+        volume: 40.0,
+      );
+      expect(afterVol.volume, 40.0);
+      expect(receivedCommands.map((c) => c.command).toList(), [
+        'seekDelta',
+        'togglePlay',
+        'setVolume',
+      ]);
+    } finally {
+      await receiver.stopReceiver();
+      receiver.dispose();
+      sender.dispose();
+      HttpOverrides.global = prevHttpOverrides;
+    }
+  });
+
+  test(
+      'TraktSyncService Device Code akışı, token yenileme, Up Next eşitleme ve VodBridgeMatcher eşleştirmesini doğrular',
+      () async {
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+
+    var pollCount = 0;
+    var refreshCalled = false;
+    var scrobbleCount = 0;
+
+    final mockTrakt = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    mockTrakt.listen((req) async {
+      final path = req.uri.path;
+      req.response.headers.contentType = ContentType.json;
+
+      if (path == '/oauth/device/code' && req.method == 'POST') {
+        req.response.statusCode = 200;
+        req.response.write(
+          jsonEncode({
+            'device_code': 'dev_code_999',
+            'user_code': 'AURA-2026',
+            'verification_url': 'https://trakt.tv/activate',
+            'expires_in': 600,
+            'interval': 1,
+          }),
+        );
+      } else if (path == '/oauth/device/token' && req.method == 'POST') {
+        pollCount++;
+        if (pollCount == 1) {
+          req.response.statusCode = 400; // pending
+        } else if (pollCount == 2) {
+          req.response.statusCode = 429; // slow down
+          req.response.headers.set('Retry-After', '6');
+        } else {
+          req.response.statusCode = 200;
+          req.response.write(
+            jsonEncode({
+              'access_token': 'acc_initial_1',
+              'refresh_token': 'ref_initial_1',
+              'expires_in': 60, // 5 dk içinde dolacak -> refresh tetiklenmeli
+              'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            }),
+          );
+        }
+      } else if (path == '/oauth/token' && req.method == 'POST') {
+        final body = await utf8.decoder.bind(req).join();
+        final map = jsonDecode(body) as Map<String, dynamic>;
+        if (map['grant_type'] == 'refresh_token' &&
+            map['refresh_token'] == 'ref_initial_1') {
+          refreshCalled = true;
+          req.response.statusCode = 200;
+          req.response.write(
+            jsonEncode({
+              'access_token': 'acc_refreshed_2',
+              'refresh_token': 'ref_refreshed_2',
+              'expires_in': 7776000,
+              'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            }),
+          );
+        } else {
+          req.response.statusCode = 400;
+        }
+      } else if (path == '/sync/watched/shows' && req.method == 'GET') {
+        final auth = req.headers.value(HttpHeaders.authorizationHeader);
+        if (auth != 'Bearer acc_refreshed_2') {
+          req.response.statusCode = 401;
+        } else {
+          req.response.statusCode = 200;
+          req.response.write(
+            jsonEncode([
+              {
+                'last_watched_at': '2026-11-30T20:00:00.000Z',
+                'show': {
+                  'title': 'Severance',
+                  'year': 2022,
+                  'ids': {
+                    'trakt': 170560,
+                    'slug': 'severance',
+                    'imdb': 'tt11280740',
+                    'tmdb': 95396,
+                  },
+                },
+              },
+              {
+                'last_watched_at': '2026-11-29T18:00:00.000Z',
+                'show': {
+                  'title': 'İstanbul İşgali',
+                  'year': 2024,
+                  'ids': {
+                    'trakt': 999001,
+                    'slug': 'istanbul-isgali',
+                  },
+                },
+              },
+            ]),
+          );
+        }
+      } else if (path == '/shows/severance/progress/watched') {
+        req.response.statusCode = 200;
+        req.response.write(
+          jsonEncode({
+            'aired': 19,
+            'completed': 12,
+            'next_episode': {
+              'season': 2,
+              'number': 4,
+              'title': 'Woe\'s Hollow',
+            },
+          }),
+        );
+      } else if (path == '/shows/istanbul-isgali/progress/watched') {
+        req.response.statusCode = 200;
+        req.response.write(
+          jsonEncode({
+            'aired': 8,
+            'completed': 3,
+            'next_episode': {
+              'season': 1,
+              'number': 4,
+              'title': 'Dördüncü Gece',
+            },
+          }),
+        );
+      } else if (path.startsWith('/scrobble/')) {
+        scrobbleCount++;
+        req.response.statusCode = 201;
+        req.response.write(jsonEncode({'ok': true}));
+      } else {
+        req.response.statusCode = 404;
+      }
+      await req.response.close();
+    });
+
+    try {
+      final vault = SecureVault(supportDirectory: tempDir);
+      final trakt = TraktSyncService(
+        vault: vault,
+        baseUrl: 'http://127.0.0.1:${mockTrakt.port}',
+        requestDelay: Duration.zero,
+      );
+      await trakt.initialize();
+      await trakt.saveCredentials(
+        clientId: 'user_client_id_abc',
+        clientSecret: 'user_client_secret_xyz',
+      );
+
+      final session = await trakt.requestDeviceCode();
+      expect(session.userCode, 'AURA-2026');
+
+      final p1 = await trakt.pollDeviceTokenOnce(session);
+      expect(p1.outcome, TraktPollOutcome.pending);
+
+      final p2 = await trakt.pollDeviceTokenOnce(session);
+      expect(p2.outcome, TraktPollOutcome.slowDown);
+      expect(p2.retryAfterSeconds, 6);
+
+      final p3 = await trakt.pollDeviceTokenOnce(session);
+      expect(p3.outcome, TraktPollOutcome.authorized);
+      expect(trakt.isConnected, isTrue);
+
+      // Access token süresi yakında dolduğu için syncUpNext otomatik refresh yapmalı
+      final upNext = await trakt.syncUpNext();
+      expect(refreshCalled, isTrue);
+      expect(upNext.length, 2);
+      expect(upNext.first.showTitle, 'Severance');
+      expect(upNext.first.episodeCode, 'S02E04');
+
+      // Scrobble çağrısı çalışmalı
+      final scrobbled = await trakt.scrobble(
+        action: 'stop',
+        item: const MediaItem(
+          id: 'series_1',
+          title: 'Severance',
+          kind: MediaKind.series,
+          categoryId: 'cat',
+          tmdbId: 95396,
+        ),
+        episode: const EpisodeItem(
+          id: 'ep_2_4',
+          title: 'Woe\'s Hollow',
+          seasonNumber: 2,
+          episodeNumber: 4,
+        ),
+        progressPercent: 88.5,
+      );
+      expect(scrobbled, isTrue);
+      expect(scrobbleCount, 1);
+
+      // UpNext -> VodBridgeMatcher katalog eşleştirme doğrulaması (ID + Türkçe başlık)
+      const catalog = [
+        MediaItem(
+          id: 'iptv_sev',
+          title: 'APPLE: Severance (2022) 4K',
+          kind: MediaKind.series,
+          categoryId: 'series_1',
+          tmdbId: 95396,
+        ),
+        MediaItem(
+          id: 'iptv_ist',
+          title: 'TR: ISTANBUL ISGALI (2024) 1080p',
+          kind: MediaKind.series,
+          categoryId: 'series_2',
+          year: '2024',
+        ),
+      ];
+      final m1 = TraktSyncService.matchUpNextToCatalog(upNext[0], catalog);
+      expect(m1?.id, 'iptv_sev');
+
+      final m2 = TraktSyncService.matchUpNextToCatalog(upNext[1], catalog);
+      expect(m2?.id, 'iptv_ist');
+
+      trakt.dispose();
+    } finally {
+      await mockTrakt.close(force: true);
+      HttpOverrides.global = prevHttpOverrides;
+    }
+  });
+
+  test(
+      'VoiceSearchService mock MethodChannel başarı, iptal (null) ve PlatformException durumlarını güvenle yönetir',
+      () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel(VoiceSearchService.channelName);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    final voiceAndroid = const VoiceSearchService(
+      channel: channel,
+      overrideIsAndroid: true,
+      overrideIsWindows: false,
+    );
+
+    try {
+      // 1) Başarılı ses tanıma
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'startVoiceSearch');
+        final args = Map<String, dynamic>.from(call.arguments as Map);
+        expect(args['language'], 'tr-TR');
+        return 'Kurtlar Vadisi';
+      });
+      final ok = await voiceAndroid.startVoiceSearch();
+      expect(ok.status, VoiceSearchStatus.recognized);
+      expect(ok.hasText, isTrue);
+      expect(ok.text, 'Kurtlar Vadisi');
+
+      // 2) Kullanıcı iptali (null dönüşü)
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+      final cancelled = await voiceAndroid.startVoiceSearch();
+      expect(cancelled.status, VoiceSearchStatus.cancelled);
+      expect(cancelled.hasText, isFalse);
+
+      // 3) PlatformException (cihazda konuşma tanıma servisi yok)
+      messenger.setMockMethodCallHandler(channel, (_) async {
+        throw PlatformException(
+          code: 'SPEECH_UNAVAILABLE',
+          message: 'Bu cihazda yerleşik ses tanıma servisi bulunamadı.',
+        );
+      });
+      final err = await voiceAndroid.startVoiceSearch();
+      expect(err.status, VoiceSearchStatus.unavailable);
+      expect(err.message, contains('ses tanıma'));
+
+      // 4) Windows Win + H tetikleme ve yedek ipucu testi
+      final voiceWinOk = VoiceSearchService(
+        overrideIsAndroid: false,
+        overrideIsWindows: true,
+        windowsDictationTrigger: () async => true,
+      );
+      final winOk = await voiceWinOk.startVoiceSearch();
+      expect(winOk.status, VoiceSearchStatus.windowsDictationTriggered);
+
+      final voiceWinFallback = VoiceSearchService(
+        overrideIsAndroid: false,
+        overrideIsWindows: true,
+        windowsDictationTrigger: () async => false,
+      );
+      final winFb = await voiceWinFallback.startVoiceSearch();
+      expect(winFb.status, VoiceSearchStatus.unavailable);
+      expect(winFb.message, contains('Win + H'));
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+    }
+  });
+
+  testWidgets(
+      'AuraSearchField Windows Win+H diktesinde noktalamayı temizler, 650ms sonra otomatik arar ve Android sesli aramada anında tetikler',
+      (tester) async {
+    // 1) Dikte noktalama temizleyici birim doğrulaması
+    expect(
+      VoiceSearchService.sanitizeDictatedQuery('  Kurtlar Vadisi.  '),
+      'Kurtlar Vadisi',
+    );
+    expect(
+      VoiceSearchService.sanitizeDictatedQuery('Mr. Robot?! '),
+      'Mr. Robot',
+    );
+    expect(
+      VoiceSearchService.sanitizeDictatedQuery('Dune,   Part   Two...'),
+      'Dune, Part Two',
+    );
+
+    // 2) Windows Win+H dikte -> 650ms debounce ile otomatik submit + nokta temizliği
+    final winCtrl = TextEditingController();
+    final submitted = <String>[];
+    final changed = <String>[];
+
+    final winVoice = VoiceSearchService(
+      overrideIsAndroid: false,
+      overrideIsWindows: true,
+      windowsDictationTrigger: () async => true,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Padding(
+            padding: const EdgeInsets.all(16),
+            child: AuraSearchField(
+              controller: winCtrl,
+              hintText: 'Ara...',
+              voiceService: winVoice,
+              onChanged: changed.add,
+              onSubmitted: submitted.add,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    // Mikrofon butonuna bas -> Windows dikte oturumu aktif olur
+    await tester.tap(find.byIcon(Icons.mic_rounded));
+    await tester.pump();
+
+    // Windows Win+H Enter basmadan sonuna nokta ekleyerek metni yazar
+    await tester.enterText(find.byType(TextField), '  Kurtlar Vadisi. ');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(submitted, isEmpty);
+
+    // 650ms eşiği geçince nokta temizlenip onSubmitted otomatik tetiklenmeli
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(winCtrl.text, 'Kurtlar Vadisi');
+    expect(submitted, ['Kurtlar Vadisi']);
+    expect(changed.last, 'Kurtlar Vadisi');
+
+    winCtrl.dispose();
+
+    // 3) Android MethodChannel sesli arama -> anında temizlenmiş onChanged + onSubmitted
+    const channel = MethodChannel(VoiceSearchService.channelName);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => 'Breaking Bad?!');
+
+    try {
+      final androidCtrl = TextEditingController();
+      final androidChanged = <String>[];
+      final androidSubmitted = <String>[];
+      const androidVoice = VoiceSearchService(
+        channel: channel,
+        overrideIsAndroid: true,
+        overrideIsWindows: false,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(16),
+              child: AuraSearchField(
+                controller: androidCtrl,
+                hintText: 'Ara...',
+                voiceService: androidVoice,
+                onChanged: androidChanged.add,
+                onSubmitted: androidSubmitted.add,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byIcon(Icons.mic_rounded));
+      await tester.pump();
+
+      expect(androidCtrl.text, 'Breaking Bad');
+      expect(androidChanged, ['Breaking Bad']);
+      expect(androidSubmitted, ['Breaking Bad']);
+      androidCtrl.dispose();
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+    }
+  });
+
+  test(
+      'CatalogFilterService puan ayrıştırma ve IMDb yüksekten/düşükten sıralamada puansızları her zaman en sonda tutar',
+      () {
+    expect(CatalogFilterService.parseImdbRating('8,4'), 8.4);
+    expect(CatalogFilterService.parseImdbRating('7.5/10'), 7.5);
+    expect(CatalogFilterService.parseImdbRating('IMDb 9.1'), 9.1);
+    expect(CatalogFilterService.parseImdbRating('N/A'), isNull);
+    expect(CatalogFilterService.parseImdbRating('0'), isNull);
+    expect(CatalogFilterService.parseImdbRating(''), isNull);
+    expect(CatalogFilterService.parseImdbRating(null), isNull);
+    expect(CatalogFilterService.parseImdbRating(11.2), isNull);
+    expect(CatalogFilterService.parseImdbRating(-3), isNull);
+    // 5'lik Xtream puanı 10'luk IMDb ölçeğine çevrilmeli
+    expect(CatalogFilterService.parseXtreamRating(null, '4.3'), 8.6);
+    expect(CatalogFilterService.parseXtreamRating('7.8', '4.3'), 7.8);
+
+    final original = [
+      const MediaItem(
+        id: 'u1',
+        title: 'Zeynep Belgeseli',
+        kind: MediaKind.movie,
+        categoryId: '1',
+      ),
+      const MediaItem(
+        id: 'm1',
+        title: 'Orta Film',
+        kind: MediaKind.movie,
+        categoryId: '1',
+        rating: 7.4,
+      ),
+      const MediaItem(
+        id: 'u2',
+        title: 'Alfa Puansız',
+        kind: MediaKind.movie,
+        categoryId: '1',
+        rating: 0,
+      ),
+      const MediaItem(
+        id: 'm2',
+        title: 'Zirve Film',
+        kind: MediaKind.movie,
+        categoryId: '1',
+        rating: 9.2,
+      ),
+      const MediaItem(
+        id: 'm3',
+        title: 'Düşük Puanlı Film',
+        kind: MediaKind.movie,
+        categoryId: '1',
+        rating: 5.1,
+      ),
+    ];
+
+    final desc = CatalogFilterService.filterAndSort(
+      items: original,
+      sortOption: CatalogSortOption.ratingDesc,
+    );
+    expect(desc.map((e) => e.id).toList(), ['m2', 'm1', 'm3', 'u2', 'u1']);
+
+    final asc = CatalogFilterService.filterAndSort(
+      items: original,
+      sortOption: CatalogSortOption.ratingAsc,
+    );
+    // Düşükten yükseğe sıralarken de puansızlar (u2, u1) en sonda kalmalı!
+    expect(asc.map((e) => e.id).toList(), ['m3', 'm1', 'm2', 'u2', 'u1']);
+
+    // Orijinal liste mutate edilmemiş olmalı
+    expect(original.map((e) => e.id).toList(), ['u1', 'm1', 'u2', 'm2', 'm3']);
+  });
+
+  test(
+      'CatalogFilterService İngilizce/Türkçe tür ve kategori yedek normalizasyonu ile yıl sıralamasını doğru uygular',
+      () {
+    expect(
+      CatalogFilterService.parseGenresFromRaw('Science Fiction, Action'),
+      ['Bilim Kurgu', 'Aksiyon'],
+    );
+    expect(
+      CatalogFilterService.parseGenresFromRaw('Sci-Fi & Fantasy / Drama'),
+      ['Bilim Kurgu', 'Fantastik', 'Dram'],
+    );
+    expect(
+      CatalogFilterService.extractFallbackGenresFromCategory(
+        'NETFLIX: ANİMASYON',
+      ),
+      ['Animasyon'],
+    );
+    expect(
+      CatalogFilterService.extractFallbackGenresFromCategory(
+        'TR: KORKU / GERİLİM FİLMLERİ',
+      ),
+      ['Korku', 'Gerilim'],
+    );
+
+    // Geriye dönük uyumluluk: genres alanı olmayan eski JSON önbelleği hatasız açılmalı
+    final legacyItem = MediaItem.fromJson({
+      'id': 'legacy_1',
+      'title': 'Eski Film (2019)',
+      'kind': 'movie',
+      'categoryId': '10',
+      'categoryName': 'TR: AKSİYON',
+    });
+    expect(legacyItem.genres, isEmpty);
+    expect(CatalogFilterService.resolveGenresForItem(legacyItem), ['Aksiyon']);
+    expect(CatalogFilterService.parseReleaseYear(legacyItem), 2019);
+
+    final pool = [
+      const MediaItem(
+        id: 's1',
+        title: 'Dune: Part Two',
+        kind: MediaKind.movie,
+        categoryId: '1',
+        year: '2024',
+        genres: ['Science Fiction', 'Action'],
+      ),
+      const MediaItem(
+        id: 's2',
+        title: 'Kayıp Yılsız Film',
+        kind: MediaKind.movie,
+        categoryId: '1',
+        categoryName: 'NETFLIX: ANİMASYON',
+      ),
+      const MediaItem(
+        id: 's3',
+        title: 'Breaking Bad',
+        kind: MediaKind.series,
+        categoryId: '2',
+        year: '2008–2013',
+        genres: ['Crime', 'Drama'],
+      ),
+    ];
+
+    final buckets = CatalogFilterService.extractAvailableGenres(pool);
+    final names = buckets.map((b) => b.name).toSet();
+    expect(names, containsAll(['Bilim Kurgu', 'Aksiyon', 'Animasyon', 'Suç', 'Dram']));
+    // Boş sonuç veren ölü tür olmamalı
+    expect(names, isNot(contains('Western')));
+
+    final byYearDesc = CatalogFilterService.filterAndSort(
+      items: pool,
+      sortOption: CatalogSortOption.yearDesc,
+    );
+    expect(byYearDesc.map((e) => e.id).toList(), ['s1', 's3', 's2']);
+
+    final byYearAsc = CatalogFilterService.filterAndSort(
+      items: pool,
+      sortOption: CatalogSortOption.yearAsc,
+    );
+    // Yılsız s2 her iki yönde de en sonda kalmalı
+    expect(byYearAsc.map((e) => e.id).toList(), ['s3', 's1', 's2']);
+
+    final animOnly = CatalogFilterService.filterAndSort(
+      items: pool,
+      selectedGenres: {'Animasyon'},
+    );
+    expect(animOnly.map((e) => e.id).toList(), ['s2']);
+  });
+
+  testWidgets(
+      'CatalogFilterBar tür seçimi, IMDb yüksekten düşüğe sıralama ve Temizle düğmesini doğru çalıştırır',
+      (tester) async {
+    var selectedGenres = <String>{};
+    var sortOption = CatalogSortOption.defaultOrder;
+    var clearedCount = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              return Padding(
+                padding: const EdgeInsets.all(16),
+                child: CatalogFilterBar(
+                  availableGenres: const [
+                    GenreBucket(name: 'Aksiyon', count: 12),
+                    GenreBucket(name: 'Bilim Kurgu', count: 5),
+                  ],
+                  selectedGenres: selectedGenres,
+                  sortOption: sortOption,
+                  resultCount: selectedGenres.contains('Aksiyon') ? 12 : 17,
+                  totalCount: 17,
+                  onToggleGenre: (g) => setState(() {
+                    final next = Set<String>.from(selectedGenres);
+                    if (!next.remove(g)) next.add(g);
+                    selectedGenres = next;
+                  }),
+                  onClearGenres: () => setState(() => selectedGenres = {}),
+                  onSortChanged: (opt) => setState(() => sortOption = opt),
+                  onClearAll: () => setState(() {
+                    clearedCount++;
+                    selectedGenres = {};
+                    sortOption = CatalogSortOption.defaultOrder;
+                  }),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+
+    // Başlangıçta Temizle düğmesi görünmemeli
+    expect(find.text('Temizle'), findsNothing);
+    expect(find.text('Sırala: Varsayılan'), findsOneWidget);
+
+    // Tür çipine tıkla
+    await tester.tap(find.text('Aksiyon (12)'));
+    await tester.pumpAndSettle();
+    expect(selectedGenres, {'Aksiyon'});
+    expect(find.text('12 / 17 içerik'), findsOneWidget);
+    expect(find.text('Temizle'), findsOneWidget);
+
+    // Sırala menüsünü açıp IMDb Puanı: Yüksekten Düşüğe seç
+    await tester.tap(find.text('Sırala: Varsayılan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('IMDb Puanı: Yüksekten Düşüğe'));
+    await tester.pumpAndSettle();
+    expect(sortOption, CatalogSortOption.ratingDesc);
+    expect(find.text('Sırala: IMDb ↓'), findsOneWidget);
+
+    // Temizle düğmesine tıkla -> her şey sıfırlanmalı
+    await tester.tap(find.text('Temizle'));
+    await tester.pumpAndSettle();
+    expect(clearedCount, 1);
+    expect(selectedGenres, isEmpty);
+    expect(sortOption, CatalogSortOption.defaultOrder);
+    expect(find.text('Sırala: Varsayılan'), findsOneWidget);
+    expect(find.text('Temizle'), findsNothing);
   });
 }

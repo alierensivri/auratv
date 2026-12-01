@@ -1,13 +1,21 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_models.dart';
+import '../../services/catalog_filter_service.dart';
+import '../../services/lan_remote_control_service.dart';
 import '../../services/lan_stream_relay_service.dart';
+import '../../services/voice_search_service.dart';
 import '../../state/app_controller.dart';
 import '../player/aura_player_screen.dart';
 import '../theme/aura_theme.dart';
+import '../widgets/aura_search_field.dart';
+import '../widgets/catalog_filter_bar.dart';
 import 'detail_sheet.dart';
 import 'stremio_addons_sheet.dart';
 import 'sync_and_settings_views.dart';
+import 'up_next_shelf.dart';
 import 'webdav_browser_view.dart';
 
 class HomeShell extends StatefulWidget {
@@ -29,11 +37,94 @@ class _HomeShellState extends State<HomeShell> {
   String? _selectedPlatformId;
   String _platformKindFilter = 'ALL'; // ALL, SERIES, MOVIE
   String _catalogFilter = '';
+  int _catalogFilterClearGen = 0;
+  Set<String> _movieSelectedGenres = const {};
+  CatalogSortOption _movieSort = CatalogSortOption.defaultOrder;
+  Set<String> _seriesSelectedGenres = const {};
+  CatalogSortOption _seriesSort = CatalogSortOption.defaultOrder;
+  final Map<String, ({List<MediaItem> source, List<GenreBucket> buckets})>
+      _genreBucketsCache = {};
   final _searchCtrl = TextEditingController();
   String _searchQuery = '';
+  int _searchRequestSeq = 0;
+
+  List<GenreBucket> _availableGenresFor(String key, List<MediaItem> source) {
+    final cached = _genreBucketsCache[key];
+    if (cached != null && identical(cached.source, source)) {
+      return cached.buckets;
+    }
+    final buckets = CatalogFilterService.extractAvailableGenres(source);
+    _genreBucketsCache[key] = (source: source, buckets: buckets);
+    return buckets;
+  }
+
+  static Set<String> _toggleGenreInSet(Set<String> current, String genre) {
+    final next = Set<String>.from(current);
+    if (!next.remove(genre)) {
+      next.add(genre);
+    }
+    return next;
+  }
+
+  void _dispatchGeneralSearch(String rawQuery) {
+    final cleaned = VoiceSearchService.sanitizeDictatedQuery(rawQuery);
+    final seq = ++_searchRequestSeq;
+    setState(() => _searchQuery = cleaned);
+    if (cleaned.isEmpty) return;
+    if (widget.controller.stremioAddons.any((a) => a.enabled)) {
+      unawaited(
+        widget.controller.searchStremioCatalogs(cleaned).then((_) {
+          if (!mounted || seq != _searchRequestSeq) return;
+        }).catchError((_) {}),
+      );
+    }
+  }
+
+  void _dispatchGlobalShowcaseSearch(String rawQuery) {
+    final cleaned = VoiceSearchService.sanitizeDictatedQuery(rawQuery);
+    final seq = ++_searchRequestSeq;
+    setState(() => _catalogFilter = cleaned);
+    unawaited(
+      widget.controller.loadGlobalPlatformShowcase(query: cleaned).then((_) {
+        if (!mounted || seq != _searchRequestSeq) return;
+      }).catchError((_) {}),
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.lanRemote.onIncomingPlayRequest =
+        _handleIncomingLanRemotePlay;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (MediaQuery.sizeOf(context).width >= 900) {
+        unawaited(widget.controller.ensureTvDefaultLanRemoteReceiver());
+      }
+    });
+  }
+
+  Future<void> _handleIncomingLanRemotePlay(LanRemotePlayRequest req) async {
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => AuraPlayerScreen(
+          controller: widget.controller,
+          item: req.item,
+          streamUrl: req.streamUrl,
+          episode: req.episode,
+          startPositionSeconds: req.startPositionSeconds,
+        ),
+      ),
+    );
+  }
 
   @override
   void dispose() {
+    if (widget.controller.lanRemote.onIncomingPlayRequest ==
+        _handleIncomingLanRemotePlay) {
+      widget.controller.lanRemote.onIncomingPlayRequest = null;
+    }
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -378,6 +469,7 @@ class _HomeShellState extends State<HomeShell> {
           0 => _buildDiscoverTab(),
           1 => _buildLiveTvFoldersTab(),
           2 => _buildCatalogTab(
+              tabKey: 'movies',
               title: 'Filmler (VOD)',
               allLabel: 'TÜM FİLMLER',
               categories: widget.controller.languageFilteredMovieCategories,
@@ -385,12 +477,27 @@ class _HomeShellState extends State<HomeShell> {
               countForCat: widget.controller.movieCountForCategory,
               itemsForCat: widget.controller.moviesInCategory,
               selectedCat: _selectedMovieCat,
+              selectedGenres: _movieSelectedGenres,
+              sortOption: _movieSort,
               onSelectCat: (c) => setState(() {
                 _selectedMovieCat = c;
                 _catalogFilter = '';
               }),
+              onToggleGenre: (g) => setState(
+                () => _movieSelectedGenres =
+                    _toggleGenreInSet(_movieSelectedGenres, g),
+              ),
+              onClearGenres: () => setState(() => _movieSelectedGenres = const {}),
+              onSortChanged: (opt) => setState(() => _movieSort = opt),
+              onClearAllFilters: () => setState(() {
+                _movieSelectedGenres = const {};
+                _movieSort = CatalogSortOption.defaultOrder;
+                _catalogFilter = '';
+                _catalogFilterClearGen++;
+              }),
             ),
           3 => _buildCatalogTab(
+              tabKey: 'series',
               title: 'Diziler',
               allLabel: 'TÜM DİZİLER',
               categories: widget.controller.languageFilteredSeriesCategories,
@@ -398,9 +505,24 @@ class _HomeShellState extends State<HomeShell> {
               countForCat: widget.controller.seriesCountForCategory,
               itemsForCat: widget.controller.seriesInCategory,
               selectedCat: _selectedSeriesCat,
+              selectedGenres: _seriesSelectedGenres,
+              sortOption: _seriesSort,
               onSelectCat: (c) => setState(() {
                 _selectedSeriesCat = c;
                 _catalogFilter = '';
+              }),
+              onToggleGenre: (g) => setState(
+                () => _seriesSelectedGenres =
+                    _toggleGenreInSet(_seriesSelectedGenres, g),
+              ),
+              onClearGenres: () =>
+                  setState(() => _seriesSelectedGenres = const {}),
+              onSortChanged: (opt) => setState(() => _seriesSort = opt),
+              onClearAllFilters: () => setState(() {
+                _seriesSelectedGenres = const {};
+                _seriesSort = CatalogSortOption.defaultOrder;
+                _catalogFilter = '';
+                _catalogFilterClearGen++;
               }),
             ),
           4 => _buildPlatformsAndSourcesTab(),
@@ -632,6 +754,31 @@ class _HomeShellState extends State<HomeShell> {
           ],
         ),
         SizedBox(height: isCompact ? 16 : 22),
+        UpNextShelf(
+          controller: ctrl,
+          onOpenMatchedSeries: (matchedSeries, upNext) {
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => MediaDetailScreen(
+                  controller: ctrl,
+                  initialItem: matchedSeries,
+                  initialSeason: upNext.nextSeason,
+                  highlightEpisodeNumber: upNext.nextEpisode,
+                ),
+              ),
+            );
+          },
+          onSearchUnmatched: (upNext) {
+            setState(() {
+              _tabIndex = 6;
+              _searchCtrl.text = upNext.showTitle;
+              _searchQuery = upNext.showTitle;
+            });
+            if (ctrl.stremioAddons.any((a) => a.enabled)) {
+              unawaited(ctrl.searchStremioCatalogs(upNext.showTitle));
+            }
+          },
+        ),
 
         _buildActiveLanRelayBanner(),
 
@@ -837,7 +984,8 @@ class _HomeShellState extends State<HomeShell> {
         : folders.where((f) => f.id == _selectedLiveCat).firstOrNull;
     final showingAllInLang = _selectedLiveCat == '__ALL__';
     final insideFolder = activeFolder != null || showingAllInLang;
-    final q = _catalogFilter.trim().toLowerCase();
+    final q = VoiceSearchService.sanitizeDictatedQuery(_catalogFilter)
+        .toLowerCase();
 
     final headerWidget = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -921,18 +1069,22 @@ class _HomeShellState extends State<HomeShell> {
               label: Text(isCompact ? 'Ortak Yayın' : 'Ortak Yayına Katıl'),
             ),
             SizedBox(
-              width: isCompact ? double.infinity : 230,
-              height: 40,
-              child: TextField(
+              width: isCompact ? double.infinity : 270,
+              child: AuraSearchField(
                 key: ValueKey('live_filter_${_selectedLiveCat ?? 'root'}'),
-                decoration: InputDecoration(
-                  prefixIcon: const Icon(Icons.filter_list_rounded, size: 18),
-                  hintText: insideFolder
-                      ? 'Klasörde kanal ara...'
-                      : 'Tüm kanallarda hızlı ara...',
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                dense: true,
+                hintText: insideFolder
+                    ? 'Klasörde kanal ara...'
+                    : 'Tüm kanallarda hızlı ara...',
+                voicePrompt: 'Canlı kanal adı söyleyin...',
+                onChanged: (v) => setState(
+                  () => _catalogFilter =
+                      VoiceSearchService.sanitizeDictatedQuery(v),
                 ),
-                onChanged: (v) => setState(() => _catalogFilter = v),
+                onSubmitted: (v) => setState(
+                  () => _catalogFilter =
+                      VoiceSearchService.sanitizeDictatedQuery(v),
+                ),
               ),
             ),
           ],
@@ -1086,6 +1238,7 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Widget _buildCatalogTab({
+    required String tabKey,
     required String title,
     required String allLabel,
     required List<MediaCategory> categories,
@@ -1093,7 +1246,13 @@ class _HomeShellState extends State<HomeShell> {
     required int Function(String catId) countForCat,
     required List<MediaItem> Function(String catId) itemsForCat,
     required String? selectedCat,
+    required Set<String> selectedGenres,
+    required CatalogSortOption sortOption,
     required ValueChanged<String?> onSelectCat,
+    required ValueChanged<String> onToggleGenre,
+    required VoidCallback onClearGenres,
+    required ValueChanged<CatalogSortOption> onSortChanged,
+    required VoidCallback onClearAllFilters,
   }) {
     final ctrl = widget.controller;
     final isCompact = MediaQuery.sizeOf(context).width < 600;
@@ -1145,94 +1304,141 @@ class _HomeShellState extends State<HomeShell> {
     final showingAll = selectedCat == '__ALL__';
     final insideFolder = activeFolder != null || showingAll;
     final availableLangs = ctrl.availableLiveLanguages;
-    final q = _catalogFilter.trim().toLowerCase();
+    final q = VoiceSearchService.sanitizeDictatedQuery(_catalogFilter)
+        .toLowerCase();
 
-    final headerWidget = Wrap(
-      spacing: 10,
-      runSpacing: 8,
-      crossAxisAlignment: WrapCrossAlignment.center,
+    final basePool =
+        activeFolder != null ? itemsForCat(activeFolder.id) : items;
+    final availableGenres = _availableGenresFor(
+      '${tabKey}_${activeFolder?.id ?? 'all'}_${ctrl.liveLanguageFilter}',
+      basePool,
+    );
+    final hasActiveCatalogControls = q.isNotEmpty ||
+        selectedGenres.isNotEmpty ||
+        sortOption != CatalogSortOption.defaultOrder;
+    final showFoldersGrid =
+        !insideFolder && !hasActiveCatalogControls && categories.isNotEmpty;
+    final filteredItems = showFoldersGrid
+        ? const <MediaItem>[]
+        : CatalogFilterService.filterAndSort(
+            items: basePool,
+            searchQuery: _catalogFilter,
+            selectedGenres: selectedGenres,
+            sortOption: sortOption,
+          );
+
+    final headerWidget = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        if (insideFolder)
-          FilledButton.tonalIcon(
-            onPressed: () => onSelectCat(null),
-            icon: const Icon(Icons.arrow_back_rounded, size: 18),
-            label: const Text('Klasörler'),
-          ),
-        Text(
-          activeFolder != null
-              ? '${activeFolder.cleanFolderName} (${countForCat(activeFolder.id)})'
-              : (showingAll
-                  ? '$title (${items.length})'
-                  : '$title Klasörleri (${categories.length})'),
-          style: TextStyle(
-            fontSize: isCompact ? 18.5 : 24,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-        Container(
-          height: 40,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            color: AuraColors.bgElevated,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: AuraColors.accent.withValues(alpha: 0.45),
-            ),
-          ),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              value: availableLangs.contains(ctrl.liveLanguageFilter)
-                  ? ctrl.liveLanguageFilter
-                  : 'ALL',
-              dropdownColor: AuraColors.bgElevated,
-              icon: const Icon(
-                Icons.language_rounded,
-                size: 18,
-                color: AuraColors.accentCyan,
+        Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (insideFolder)
+              FilledButton.tonalIcon(
+                onPressed: () => onSelectCat(null),
+                icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                label: const Text('Klasörler'),
               ),
-              items: availableLangs.map((code) {
-                return DropdownMenuItem<String>(
-                  value: code,
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: Text(
-                      'Dil: ${MediaCategory.languageLabel(code)}',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+            Text(
+              activeFolder != null
+                  ? '${activeFolder.cleanFolderName} (${countForCat(activeFolder.id)})'
+                  : (showingAll
+                      ? '$title (${items.length})'
+                      : '$title Klasörleri (${categories.length})'),
+              style: TextStyle(
+                fontSize: isCompact ? 18.5 : 24,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            Container(
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: AuraColors.bgElevated,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: AuraColors.accent.withValues(alpha: 0.45),
+                ),
+              ),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<String>(
+                  value: availableLangs.contains(ctrl.liveLanguageFilter)
+                      ? ctrl.liveLanguageFilter
+                      : 'ALL',
+                  dropdownColor: AuraColors.bgElevated,
+                  icon: const Icon(
+                    Icons.language_rounded,
+                    size: 18,
+                    color: AuraColors.accentCyan,
                   ),
-                );
-              }).toList(),
-              onChanged: (newCode) {
-                if (newCode == null) return;
-                onSelectCat(null);
-                ctrl.setLiveLanguageFilter(newCode);
-              },
+                  items: availableLangs.map((code) {
+                    return DropdownMenuItem<String>(
+                      value: code,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: Text(
+                          'Dil: ${MediaCategory.languageLabel(code)}',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                  onChanged: (newCode) {
+                    if (newCode == null) return;
+                    onSelectCat(null);
+                    onClearGenres();
+                    ctrl.setLiveLanguageFilter(newCode);
+                  },
+                ),
+              ),
             ),
-          ),
+            SizedBox(
+              width: isCompact ? double.infinity : 280,
+              child: AuraSearchField(
+                key: ValueKey(
+                  'filter_${tabKey}_${selectedCat ?? 'root'}_$_catalogFilterClearGen',
+                ),
+                dense: true,
+                hintText: insideFolder
+                    ? 'Bu klasörde ara...'
+                    : '$title içinde hızlı ara...',
+                onChanged: (v) => setState(
+                  () => _catalogFilter =
+                      VoiceSearchService.sanitizeDictatedQuery(v),
+                ),
+                onSubmitted: (v) => setState(
+                  () => _catalogFilter =
+                      VoiceSearchService.sanitizeDictatedQuery(v),
+                ),
+              ),
+            ),
+          ],
         ),
-        SizedBox(
-          width: isCompact ? double.infinity : 240,
-          height: 40,
-          child: TextField(
-            key: ValueKey('filter_${title}_${selectedCat ?? 'root'}'),
-            decoration: InputDecoration(
-              prefixIcon: const Icon(Icons.filter_list_rounded, size: 18),
-              hintText: insideFolder
-                  ? 'Bu klasörde ara...'
-                  : '$title içinde hızlı ara...',
-              contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-            ),
-            onChanged: (v) => setState(() => _catalogFilter = v),
-          ),
+        const SizedBox(height: 8),
+        CatalogFilterBar(
+          availableGenres: availableGenres,
+          selectedGenres: selectedGenres,
+          sortOption: sortOption,
+          resultCount: showFoldersGrid ? basePool.length : filteredItems.length,
+          totalCount: basePool.length,
+          hasActiveSearch: q.isNotEmpty,
+          isCompact: isCompact,
+          onToggleGenre: onToggleGenre,
+          onClearGenres: onClearGenres,
+          onSortChanged: onSortChanged,
+          onClearAll: onClearAllFilters,
         ),
       ],
     );
 
     final Widget bodySliver;
-    if (!insideFolder && q.isEmpty && categories.isNotEmpty) {
+    if (showFoldersGrid) {
       bodySliver = SliverGrid(
         gridDelegate: _folderGridDelegate(isCompact),
         delegate: SliverChildBuilderDelegate(
@@ -1264,15 +1470,7 @@ class _HomeShellState extends State<HomeShell> {
         ),
       );
     } else {
-      final baseList =
-          activeFolder != null ? itemsForCat(activeFolder.id) : items;
-      final filtered = q.isEmpty
-          ? baseList
-          : baseList
-              .where((i) =>
-                  i.title.toLowerCase().contains(q) ||
-                  i.categoryName.toLowerCase().contains(q))
-              .toList();
+      final filtered = filteredItems;
 
       if (filtered.isEmpty) {
         bodySliver = const SliverFillRemaining(
@@ -1557,17 +1755,16 @@ class _HomeShellState extends State<HomeShell> {
     final isCompact = MediaQuery.sizeOf(context).width < 600;
     final results = widget.controller.searchAll(_searchQuery);
 
-    final searchField = TextField(
+    final searchField = AuraSearchField(
       controller: _searchCtrl,
-      autofocus: !isCompact,
-      decoration: InputDecoration(
-        prefixIcon: const Icon(Icons.search_rounded),
-        hintText: isCompact
-            ? 'Film, dizi veya kanal ara...'
-            : 'Film, dizi, canlı kanal veya açık arşivde ara...',
-        isDense: isCompact,
+      dense: isCompact,
+      hintText: isCompact
+          ? 'Film, dizi veya kanal ara...'
+          : 'Film, dizi, canlı kanal veya açık arşivde ara...',
+      onChanged: (v) => setState(
+        () => _searchQuery = VoiceSearchService.sanitizeDictatedQuery(v),
       ),
-      onChanged: (v) => setState(() => _searchQuery = v),
+      onSubmitted: _dispatchGeneralSearch,
     );
 
     final archiveBtn = Wrap(
@@ -1614,16 +1811,30 @@ class _HomeShellState extends State<HomeShell> {
           );
 
     final Widget bodySliver = results.isEmpty
-        ? const SliverFillRemaining(
+        ? SliverFillRemaining(
             hasScrollBody: false,
             child: Center(
               child: Padding(
-                padding: EdgeInsets.all(16),
-                child: Text(
-                  'Aramak istediğiniz içeriğin adını yazın.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: AuraColors.textSecondary),
-                ),
+                padding: const EdgeInsets.all(16),
+                child: widget.controller.isSearchingStremio
+                    ? const Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircularProgressIndicator(),
+                          SizedBox(height: 12),
+                          Text(
+                            'Aranıyor...',
+                            style: TextStyle(color: AuraColors.textSecondary),
+                          ),
+                        ],
+                      )
+                    : Text(
+                        _searchQuery.trim().isEmpty
+                            ? 'Aramak istediğiniz içeriğin adını yazın.'
+                            : '"$_searchQuery" için sonuç bulunamadı.',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: AuraColors.textSecondary),
+                      ),
               ),
             ),
           )
@@ -1660,7 +1871,8 @@ class _HomeShellState extends State<HomeShell> {
             ? null
             : buckets.where((b) => b.id == _selectedPlatformId).firstOrNull;
     final insideView = activeBucket != null || viewingGlobalShowcase;
-    final q = _catalogFilter.trim().toLowerCase();
+    final q = VoiceSearchService.sanitizeDictatedQuery(_catalogFilter)
+        .toLowerCase();
 
     final headerWidget = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1753,44 +1965,51 @@ class _HomeShellState extends State<HomeShell> {
               ),
             if (insideView && !isCompact)
               SizedBox(
-                width: 240,
-                height: 42,
-                child: TextField(
+                width: 280,
+                child: AuraSearchField(
                   key: ValueKey('plt_search_${_selectedPlatformId ?? ''}'),
-                  decoration: InputDecoration(
-                    prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                    hintText: viewingGlobalShowcase
-                        ? 'Küresel katalogda ara...'
-                        : 'Bu platformda ara...',
-                    contentPadding:
-                        const EdgeInsets.symmetric(horizontal: 12),
-                  ),
+                  dense: true,
+                  hintText: viewingGlobalShowcase
+                      ? 'Küresel katalogda ara...'
+                      : 'Bu platformda ara...',
                   onSubmitted: viewingGlobalShowcase
-                      ? (v) => ctrl.loadGlobalPlatformShowcase(query: v)
+                      ? _dispatchGlobalShowcaseSearch
+                      : (v) => setState(
+                            () => _catalogFilter =
+                                VoiceSearchService.sanitizeDictatedQuery(v),
+                          ),
+                  onChanged: (v) => setState(
+                    () => _catalogFilter =
+                        VoiceSearchService.sanitizeDictatedQuery(v),
+                  ),
+                  onCleared: viewingGlobalShowcase
+                      ? () => _dispatchGlobalShowcaseSearch('')
                       : null,
-                  onChanged: (v) => setState(() => _catalogFilter = v),
                 ),
               ),
           ],
         ),
         if (insideView && isCompact) ...[
           const SizedBox(height: 8),
-          SizedBox(
-            height: 40,
-            child: TextField(
-              key: ValueKey('plt_search_m_${_selectedPlatformId ?? ''}'),
-              decoration: InputDecoration(
-                prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                hintText: viewingGlobalShowcase
-                    ? 'Küresel katalogda ara...'
-                    : 'Bu platformda ara...',
-                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-              ),
-              onSubmitted: viewingGlobalShowcase
-                  ? (v) => ctrl.loadGlobalPlatformShowcase(query: v)
-                  : null,
-              onChanged: (v) => setState(() => _catalogFilter = v),
+          AuraSearchField(
+            key: ValueKey('plt_search_m_${_selectedPlatformId ?? ''}'),
+            dense: true,
+            hintText: viewingGlobalShowcase
+                ? 'Küresel katalogda ara...'
+                : 'Bu platformda ara...',
+            onSubmitted: viewingGlobalShowcase
+                ? _dispatchGlobalShowcaseSearch
+                : (v) => setState(
+                      () => _catalogFilter =
+                          VoiceSearchService.sanitizeDictatedQuery(v),
+                    ),
+            onChanged: (v) => setState(
+              () => _catalogFilter =
+                  VoiceSearchService.sanitizeDictatedQuery(v),
             ),
+            onCleared: viewingGlobalShowcase
+                ? () => _dispatchGlobalShowcaseSearch('')
+                : null,
           ),
         ],
         if (activeBucket != null) ...[
@@ -1960,7 +2179,8 @@ class _HomeShellState extends State<HomeShell> {
         child: Center(child: CircularProgressIndicator()),
       );
     }
-    final q = _catalogFilter.trim().toLowerCase();
+    final q = VoiceSearchService.sanitizeDictatedQuery(_catalogFilter)
+        .toLowerCase();
     final items = q.isEmpty
         ? ctrl.globalPlatformItems
         : ctrl.globalPlatformItems
