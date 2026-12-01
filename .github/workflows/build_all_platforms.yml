@@ -66,11 +66,131 @@ jobs:
           flutter-version: '3.50.1'
           channel: 'stable'
 
-      - name: Install dependencies & build APK
+      - name: Install dependencies & detect media_kit JAR config
+        id: media_kit_meta
+        shell: bash
         run: |
+          set -euo pipefail
           flutter config --no-analytics
           flutter pub get
-          flutter build apk --release
+          PUB_ROOT="${PUB_CACHE:-$HOME/.pub-cache}"
+          GRADLE_FILE="$(find "$PUB_ROOT/hosted/pub.dev" -maxdepth 3 -path '*/media_kit_libs_android_video-*/android/build.gradle' | sort | tail -n 1 || true)"
+          if [ -n "$GRADLE_FILE" ] && [ -f "$GRADLE_FILE" ]; then
+            echo "Detected media_kit build.gradle: $GRADLE_FILE"
+            GRADLE_HASH="$(sha256sum "$GRADLE_FILE" | awk '{print $1}' | cut -c1-16)"
+            JAR_SUBDIR="$(python3 -c 'import re, sys; t = open(sys.argv[1], encoding="utf-8").read(); m = re.search(r"file\(.\$buildDir/([^/]+)/[^/]+\.jar.\)", t); print(m.group(1) if m else "")' "$GRADLE_FILE")"
+            CACHE_PATH="build/media_kit_libs_android_video${JAR_SUBDIR:+/$JAR_SUBDIR}"
+            echo "gradle_file=$GRADLE_FILE" >> "$GITHUB_OUTPUT"
+            echo "cache_key=media-kit-android-jars-$GRADLE_HASH" >> "$GITHUB_OUTPUT"
+            echo "cache_path=$CACHE_PATH" >> "$GITHUB_OUTPUT"
+          else
+            echo "media_kit_libs_android_video build.gradle not found; skipping pre-fetch."
+            echo "gradle_file=" >> "$GITHUB_OUTPUT"
+            echo "cache_key=" >> "$GITHUB_OUTPUT"
+            echo "cache_path=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache media_kit Android libmpv JARs
+        if: steps.media_kit_meta.outputs.gradle_file != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.media_kit_meta.outputs.cache_path }}
+          key: ${{ steps.media_kit_meta.outputs.cache_key }}
+
+      - name: Pre-fetch missing media_kit libmpv JARs (HTTP 618 resilient)
+        if: steps.media_kit_meta.outputs.gradle_file != ''
+        shell: bash
+        env:
+          MEDIA_KIT_GRADLE: ${{ steps.media_kit_meta.outputs.gradle_file }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, re, subprocess, sys, time
+
+          gradle_path = os.environ["MEDIA_KIT_GRADLE"]
+          text = open(gradle_path, encoding="utf-8").read()
+          pattern = re.compile(
+              r'"url"\s*:\s*"([^"]+)"[^]]*?"md5"\s*:\s*"([0-9a-fA-F]+)"[^]]*?"destination"\s*:\s*file\("\$buildDir/([^"]+)"\)'
+          )
+          entries = pattern.findall(text)
+          if not entries:
+              print("No media_kit JAR entries matched in build.gradle; letting Gradle proceed.")
+              sys.exit(0)
+
+          base_build_dir = os.path.join(os.getcwd(), "build", "media_kit_libs_android_video")
+
+          def md5_file(path):
+              h = hashlib.md5()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          for url, expected_md5, rel_dest in entries:
+              dest = os.path.join(base_build_dir, rel_dest)
+              expected_md5 = expected_md5.lower()
+              if os.path.isfile(dest) and md5_file(dest) == expected_md5:
+                  print(f"[CACHE HIT] {rel_dest} (MD5 verified)")
+                  continue
+
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              tmp = dest + ".tmp"
+              success = False
+              for outer in range(1, 4):
+                  print(f"[DOWNLOAD attempt {outer}/3] {url} -> {rel_dest}")
+                  cmd = [
+                      "curl",
+                      "--fail",
+                      "--location",
+                      "--retry", "10",
+                      "--retry-delay", "5",
+                      "--retry-all-errors",
+                      "--connect-timeout", "30",
+                      "--max-time", "300",
+                      "-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+                      "-o", tmp,
+                      url,
+                  ]
+                  res = subprocess.run(cmd)
+                  if res.returncode == 0 and os.path.isfile(tmp):
+                      got = md5_file(tmp)
+                      if got == expected_md5:
+                          os.replace(tmp, dest)
+                          print(f"[OK] {rel_dest} (MD5 {got})")
+                          success = True
+                          break
+                      print(f"[MD5 MISMATCH] {rel_dest}: expected {expected_md5}, got {got}")
+                      try:
+                          os.remove(tmp)
+                      except OSError:
+                          pass
+                  if outer < 3:
+                      time.sleep(10)
+              if not success:
+                  print(f"[ERROR] Failed to download verified JAR: {url}", file=sys.stderr)
+                  sys.exit(1)
+          PY
+
+      - name: Build Android & Google TV Universal APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_OK=0
+          for attempt in 1 2 3; do
+            echo "=== flutter build apk --release (Attempt $attempt/3) ==="
+            if flutter build apk --release; then
+              BUILD_OK=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "APK build failed on attempt $attempt; waiting 15s before retry..."
+              sleep 15
+            fi
+          done
+          if [ "$BUILD_OK" -ne 1 ]; then
+            echo "flutter build apk --release failed after 3 attempts."
+            exit 1
+          fi
           cp build/app/outputs/flutter-apk/app-release.apk AuraTV-Phone-and-GoogleTV.apk
           sha256sum AuraTV-Phone-and-GoogleTV.apk | tee SHA256-APK.txt
 
