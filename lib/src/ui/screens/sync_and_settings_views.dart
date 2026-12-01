@@ -940,6 +940,8 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
         const SizedBox(height: 18),
         WebDavSettingsSection(controller: widget.controller),
         const SizedBox(height: 18),
+        DownloadStorageQuotaCard(controller: widget.controller),
+        const SizedBox(height: 18),
 
         // İsteğe Bağlı TMDB & OpenSubtitles Anahtarları
         Card(
@@ -995,6 +997,197 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Ayarlar ve İndirilenler ekranlarında paylaşılan D-Pad/dokunmatik/fare uyumlu
+/// disk kotası, kullanılan alan çubuğu ve "İzle & Sil" yönetim kartı.
+class DownloadStorageQuotaCard extends StatelessWidget {
+  final AppController controller;
+  final bool compact;
+
+  const DownloadStorageQuotaCard({
+    super.key,
+    required this.controller,
+    this.compact = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: controller.downloads,
+      builder: (context, _) {
+        final dlMgr = controller.downloads;
+        final policy = dlMgr.policy;
+        final used = dlMgr.usedBytes;
+        final maxBytes = policy.maxQuotaBytes;
+        final usedLabel = used > 0
+            ? DownloadQualityOption.formatByteSize(used)
+            : '0 MB';
+        final limitLabel =
+            DownloadStoragePolicy.formatQuotaLabel(policy.maxQuotaMb);
+        final ratio = (maxBytes != null && maxBytes > 0)
+            ? (used / maxBytes).clamp(0.0, 1.0)
+            : 0.0;
+
+        Future<void> runCleanNow() async {
+          final removed = await controller.cleanupWatchedDownloadsNow();
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  removed > 0
+                      ? '$removed izlenmiş indirme diskten temizlendi.'
+                      : 'Temizlenecek izlenmiş indirme bulunamadı.',
+                ),
+              ),
+            );
+          }
+        }
+
+        return Card(
+          margin: compact ? const EdgeInsets.only(top: 10) : EdgeInsets.zero,
+          child: Padding(
+            padding: EdgeInsets.all(compact ? 12 : 18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.sd_storage_rounded,
+                          color: AuraColors.accentCyan,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: Text(
+                            compact
+                                ? 'Depolama Kotası: $usedLabel / $limitLabel'
+                                : 'Depolama Kotası ve İzle & Sil',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: compact ? 14 : 17.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (!compact)
+                      Chip(label: Text('$usedLabel / $limitLabel')),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: LinearProgressIndicator(
+                    value: maxBytes != null ? ratio : 0.0,
+                    minHeight: 7,
+                    backgroundColor: Colors.white12,
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      ratio >= 0.88 ? AuraColors.warning : AuraColors.accentCyan,
+                    ),
+                  ),
+                ),
+                if (!compact) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Maksimum Çevrimdışı İndirme Kotası',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: DownloadStoragePolicy.presetQuotasMb.map((mb) {
+                      return ChoiceChip(
+                        label: Text(DownloadStoragePolicy.formatQuotaLabel(mb)),
+                        selected: policy.maxQuotaMb == mb,
+                        onSelected: (_) => dlMgr.updatePolicy(
+                          policy.copyWith(maxQuotaMb: mb),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 6),
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    value: policy.autoDeleteWatched,
+                    onChanged: (v) => dlMgr.updatePolicy(
+                      policy.copyWith(autoDeleteWatched: v),
+                    ),
+                    title: const Text(
+                      'İzlenince Otomatik Sil (İzle & Sil)',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text(
+                      'Video %${(policy.watchedDeleteThreshold * 100).round()} izlendiğinde işaretlenir; oynatıcı kapandıktan sonra dosya kilidi olmadan güvenle silinir.',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AuraColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    value: policy.autoEvictOldestWhenFull,
+                    onChanged: (v) => dlMgr.updatePolicy(
+                      policy.copyWith(autoEvictOldestWhenFull: v),
+                    ),
+                    title: const Text(
+                      'Dolunca En Eski İzleneni Temizle',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: const Text(
+                      'Yeni indirme kotayı aşacaksa en eski izlenmiş görev (HLS klasörü ve yan altyazılarıyla) otomatik silinerek yer açılır.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: AuraColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: runCleanNow,
+                      icon: const Icon(Icons.cleaning_services_rounded,
+                          size: 17),
+                      label: const Text('İzlenen İndirmeleri Şimdi Temizle'),
+                    ),
+                    if (compact)
+                      ...DownloadStoragePolicy.presetQuotasMb.map((mb) {
+                        return ChoiceChip(
+                          visualDensity: VisualDensity.compact,
+                          label:
+                              Text(DownloadStoragePolicy.formatQuotaLabel(mb)),
+                          selected: policy.maxQuotaMb == mb,
+                          onSelected: (_) => dlMgr.updatePolicy(
+                            policy.copyWith(maxQuotaMb: mb),
+                          ),
+                        );
+                      }),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

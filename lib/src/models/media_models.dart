@@ -568,26 +568,64 @@ class DownloadTaskItem {
   final String sourceUrl;
   final String localFilePath;
   final String? localSubtitlePath;
+  final List<String> localSubtitlePaths;
   final DownloadStatus status;
   final int receivedBytes;
   final int totalBytes;
   final String? errorMessage;
   final DateTime createdAt;
+  final DateTime? completedAt;
+  final DateTime? lastPlayedAt;
+  final bool pendingAutoDelete;
 
-  const DownloadTaskItem({
+  DownloadTaskItem({
     required this.id,
     required this.title,
     this.subtitle,
     this.posterUrl,
     required this.sourceUrl,
     required this.localFilePath,
-    this.localSubtitlePath,
+    String? localSubtitlePath,
+    List<String>? localSubtitlePaths,
     required this.status,
     this.receivedBytes = 0,
     this.totalBytes = 0,
     this.errorMessage,
     required this.createdAt,
-  });
+    this.completedAt,
+    this.lastPlayedAt,
+    this.pendingAutoDelete = false,
+  })  : localSubtitlePaths = _normalizeSubtitlePaths(
+          localSubtitlePaths,
+          localSubtitlePath,
+        ),
+        localSubtitlePath = _normalizeSubtitlePaths(
+          localSubtitlePaths,
+          localSubtitlePath,
+        ).firstOrNull;
+
+  static List<String> _normalizeSubtitlePaths(
+    List<String>? list,
+    String? single,
+  ) {
+    final out = <String>[];
+    final seen = <String>{};
+    if (list != null) {
+      for (final p in list) {
+        final clean = p.trim();
+        if (clean.isNotEmpty && seen.add(clean)) {
+          out.add(clean);
+        }
+      }
+    }
+    final cleanSingle = single?.trim();
+    if (cleanSingle != null && cleanSingle.isNotEmpty && seen.add(cleanSingle)) {
+      out.insert(0, cleanSingle);
+    }
+    return List<String>.unmodifiable(out);
+  }
+
+  bool get isHlsPackage => localFilePath.toLowerCase().endsWith('.m3u8');
 
   double get progress {
     if (status == DownloadStatus.completed) return 1.0;
@@ -596,25 +634,37 @@ class DownloadTaskItem {
   }
 
   DownloadTaskItem copyWith({
+    String? localFilePath,
     DownloadStatus? status,
     int? receivedBytes,
     int? totalBytes,
     String? errorMessage,
     String? localSubtitlePath,
+    List<String>? localSubtitlePaths,
+    DateTime? completedAt,
+    DateTime? lastPlayedAt,
+    bool? pendingAutoDelete,
   }) {
+    final nextPaths = localSubtitlePaths ??
+        (localSubtitlePath != null
+            ? _normalizeSubtitlePaths(this.localSubtitlePaths, localSubtitlePath)
+            : this.localSubtitlePaths);
     return DownloadTaskItem(
       id: id,
       title: title,
       subtitle: subtitle,
       posterUrl: posterUrl,
       sourceUrl: sourceUrl,
-      localFilePath: localFilePath,
-      localSubtitlePath: localSubtitlePath ?? this.localSubtitlePath,
+      localFilePath: localFilePath ?? this.localFilePath,
+      localSubtitlePaths: nextPaths,
       status: status ?? this.status,
       receivedBytes: receivedBytes ?? this.receivedBytes,
       totalBytes: totalBytes ?? this.totalBytes,
       errorMessage: errorMessage,
       createdAt: createdAt,
+      completedAt: completedAt ?? this.completedAt,
+      lastPlayedAt: lastPlayedAt ?? this.lastPlayedAt,
+      pendingAutoDelete: pendingAutoDelete ?? this.pendingAutoDelete,
     );
   }
 
@@ -627,11 +677,18 @@ class DownloadTaskItem {
         'localFilePath': localFilePath,
         if (localSubtitlePath != null && localSubtitlePath!.isNotEmpty)
           'localSubtitlePath': localSubtitlePath,
+        if (localSubtitlePaths.isNotEmpty)
+          'localSubtitlePaths': localSubtitlePaths,
         'status': status.name,
         'receivedBytes': receivedBytes,
         'totalBytes': totalBytes,
         'errorMessage': errorMessage,
         'createdAt': createdAt.toUtc().toIso8601String(),
+        if (completedAt != null)
+          'completedAt': completedAt!.toUtc().toIso8601String(),
+        if (lastPlayedAt != null)
+          'lastPlayedAt': lastPlayedAt!.toUtc().toIso8601String(),
+        if (pendingAutoDelete) 'pendingAutoDelete': true,
       };
 
   factory DownloadTaskItem.fromJson(Map<String, dynamic> json) {
@@ -640,6 +697,17 @@ class DownloadTaskItem {
       (s) => s.name == stName,
       orElse: () => DownloadStatus.failed,
     );
+    final rawSubPaths = json['localSubtitlePaths'];
+    final parsedPaths = rawSubPaths is List
+        ? rawSubPaths
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : null;
+    final legacySingleSub = _asNullableString(json['localSubtitlePath']);
+    final completedRaw = _asNullableString(json['completedAt']);
+    final playedRaw = _asNullableString(json['lastPlayedAt']);
+
     return DownloadTaskItem(
       id: _asString(json['id']),
       title: _asString(json['title']),
@@ -647,13 +715,90 @@ class DownloadTaskItem {
       posterUrl: _asNullableString(json['posterUrl']),
       sourceUrl: _asString(json['sourceUrl']),
       localFilePath: _asString(json['localFilePath']),
-      localSubtitlePath: _asNullableString(json['localSubtitlePath']),
+      localSubtitlePath: legacySingleSub,
+      localSubtitlePaths: parsedPaths,
       status: st == DownloadStatus.downloading ? DownloadStatus.paused : st,
       receivedBytes: _asInt(json['receivedBytes']) ?? 0,
       totalBytes: _asInt(json['totalBytes']) ?? 0,
       errorMessage: _asNullableString(json['errorMessage']),
       createdAt: DateTime.tryParse(_asString(json['createdAt']))?.toUtc() ??
           DateTime.now().toUtc(),
+      completedAt:
+          completedRaw != null ? DateTime.tryParse(completedRaw)?.toUtc() : null,
+      lastPlayedAt:
+          playedRaw != null ? DateTime.tryParse(playedRaw)?.toUtc() : null,
+      pendingAutoDelete: json['pendingAutoDelete'] == true,
+    );
+  }
+}
+
+/// Çevrimdışı indirmeler için disk kotası ve "İzle & Sil" depolama politikası
+/// (`SecureVault` üzerinden `download_policy_v1.json` dosyasında saklanır).
+class DownloadStoragePolicy {
+  static const String kPolicyFile = 'download_policy_v1.json';
+  static const List<int> presetQuotasMb = [2048, 4096, 8192, 16384, 0];
+
+  /// MB cinsinden maksimum disk kotası (`0` = Sınırsız). Varsayılan: `4096` (4 GB).
+  final int maxQuotaMb;
+  final bool autoDeleteWatched;
+  final double watchedDeleteThreshold;
+  final bool autoEvictOldestWhenFull;
+
+  const DownloadStoragePolicy({
+    this.maxQuotaMb = 4096,
+    this.autoDeleteWatched = true,
+    this.watchedDeleteThreshold = 0.90,
+    this.autoEvictOldestWhenFull = true,
+  });
+
+  bool get isUnlimited => maxQuotaMb <= 0;
+
+  int? get maxQuotaBytes =>
+      maxQuotaMb <= 0 ? null : maxQuotaMb * 1024 * 1024;
+
+  static String formatQuotaLabel(int quotaMb) {
+    if (quotaMb <= 0) return 'Sınırsız';
+    final gb = quotaMb / 1024.0;
+    return gb == gb.roundToDouble()
+        ? '${gb.round()} GB'
+        : '${gb.toStringAsFixed(1)} GB';
+  }
+
+  DownloadStoragePolicy copyWith({
+    int? maxQuotaMb,
+    bool? autoDeleteWatched,
+    double? watchedDeleteThreshold,
+    bool? autoEvictOldestWhenFull,
+  }) {
+    return DownloadStoragePolicy(
+      maxQuotaMb: (maxQuotaMb ?? this.maxQuotaMb) < 0
+          ? 0
+          : (maxQuotaMb ?? this.maxQuotaMb),
+      autoDeleteWatched: autoDeleteWatched ?? this.autoDeleteWatched,
+      watchedDeleteThreshold:
+          (watchedDeleteThreshold ?? this.watchedDeleteThreshold)
+              .clamp(0.50, 0.99),
+      autoEvictOldestWhenFull:
+          autoEvictOldestWhenFull ?? this.autoEvictOldestWhenFull,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'maxQuotaMb': maxQuotaMb,
+        'autoDeleteWatched': autoDeleteWatched,
+        'watchedDeleteThreshold': watchedDeleteThreshold,
+        'autoEvictOldestWhenFull': autoEvictOldestWhenFull,
+      };
+
+  factory DownloadStoragePolicy.fromJson(Map<String, dynamic> json) {
+    final quota = _asInt(json['maxQuotaMb']) ?? 4096;
+    final thresh =
+        (_asDouble(json['watchedDeleteThreshold']) ?? 0.90).clamp(0.50, 0.99);
+    return DownloadStoragePolicy(
+      maxQuotaMb: quota < 0 ? 0 : quota,
+      autoDeleteWatched: json['autoDeleteWatched'] != false,
+      watchedDeleteThreshold: thresh,
+      autoEvictOldestWhenFull: json['autoEvictOldestWhenFull'] != false,
     );
   }
 }

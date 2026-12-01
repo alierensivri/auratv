@@ -1115,6 +1115,13 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
     final addedCount =
         await widget.controller.downloads.enqueueBatchSequential(batch);
     if (!mounted) return;
+    final quotaErr = widget.controller.downloads.lastQuotaError;
+    if (addedCount == 0 && quotaErr != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(quotaErr)),
+      );
+      return;
+    }
     setState(() {
       _episodeSelectMode = false;
       _selectedEpisodeIds.clear();
@@ -1122,7 +1129,9 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          '$addedCount bölüm sıraya eklendi; 1. bölümden başlayarak sırayla tek tek indiriliyor.',
+          quotaErr != null
+              ? '$addedCount bölüm sıraya eklendi; kalanlar kota sınırına takıldı.'
+              : '$addedCount bölüm sıraya eklendi; 1. bölümden başlayarak sırayla tek tek indiriliyor.',
         ),
       ),
     );
@@ -1137,17 +1146,34 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
     required String fallbackExtension,
     EpisodeItem? episode,
   }) async {
-    final futureOptions = widget.controller.xtreamClient.probeDownloadQualities(
-      creds: widget.controller.credentials,
-      item: _item,
-      episode: episode,
-      siblingMovies: widget.controller.movies,
-    );
+    final preloadedVariants =
+        episode?.qualityVariants ?? _item.qualityVariants ?? const [];
+    final futureOptions = preloadedVariants.isNotEmpty
+        ? Future<List<DownloadQualityOption>>.value(preloadedVariants)
+        : widget.controller.xtreamClient.probeDownloadQualities(
+            creds: widget.controller.credentials,
+            item: _item,
+            episode: episode,
+            siblingMovies: widget.controller.movies,
+          );
+    final availableSubs = <SubtitleSearchResult>[
+      ...(episode?.remoteSubtitles ?? _item.remoteSubtitles ?? const []),
+    ];
 
-    final chosen = await showDialog<DownloadQualityOption>(
+    final chosen = await showDialog<
+        ({
+          DownloadQualityOption option,
+          List<SubtitleSearchResult> selectedSubtitles,
+        })>(
       context: context,
       builder: (ctx) {
         int selectedIndex = 0;
+        final selectedSubIds = <String>{
+          if (availableSubs.isNotEmpty) availableSubs.first.id,
+        };
+        var searchingOpenSubs = false;
+        String? openSubMsg;
+
         return FutureBuilder<List<DownloadQualityOption>>(
           future: futureOptions,
           builder: (ctx, snap) {
@@ -1199,7 +1225,7 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                     ],
                   ),
                   content: SizedBox(
-                    width: 450,
+                    width: 460,
                     child: loading
                         ? const Padding(
                             padding: EdgeInsets.symmetric(vertical: 28),
@@ -1220,18 +1246,18 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                             ),
                           )
                         : ConstrainedBox(
-                            constraints: const BoxConstraints(maxHeight: 340),
+                            constraints: const BoxConstraints(maxHeight: 400),
                             child: SingleChildScrollView(
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   if (!hasMultipleQualities)
-                                    Padding(
-                                      padding: const EdgeInsets.only(bottom: 12),
+                                    const Padding(
+                                      padding: EdgeInsets.only(bottom: 12),
                                       child: Text(
                                         'Bu içerik sunucuda tek orijinal kalitede bulunmaktadır. Cihazınızda kaplayacağı alan:',
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                           fontSize: 13,
                                           color: AuraColors.textSecondary,
                                         ),
@@ -1337,6 +1363,125 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                                         ),
                                       ),
                                     ),
+                                  const Divider(height: 18),
+                                  Row(
+                                    children: [
+                                      const Expanded(
+                                        child: Text(
+                                          'Yan Altyazı Paketleme (Çevrimdışı)',
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                      ),
+                                      TextButton.icon(
+                                        onPressed: searchingOpenSubs
+                                            ? null
+                                            : () async {
+                                                setDlgState(() {
+                                                  searchingOpenSubs = true;
+                                                  openSubMsg = null;
+                                                });
+                                                try {
+                                                  final found = await widget
+                                                      .controller
+                                                      .metadataService
+                                                      .searchOpenSubtitles(
+                                                    query: _item.title,
+                                                    tmdbId: _item.tmdbId,
+                                                    seasonNumber:
+                                                        episode?.seasonNumber,
+                                                    episodeNumber:
+                                                        episode?.episodeNumber,
+                                                  );
+                                                  setDlgState(() {
+                                                    searchingOpenSubs = false;
+                                                    for (final s
+                                                        in found.take(5)) {
+                                                      if (!availableSubs.any(
+                                                          (x) =>
+                                                              x.id == s.id)) {
+                                                        availableSubs.add(s);
+                                                      }
+                                                    }
+                                                    if (found.isEmpty) {
+                                                      openSubMsg =
+                                                          'Eşleşen OpenSubtitles kaydı bulunamadı.';
+                                                    } else if (selectedSubIds
+                                                        .isEmpty) {
+                                                      selectedSubIds
+                                                          .add(found.first.id);
+                                                    }
+                                                  });
+                                                } catch (e) {
+                                                  setDlgState(() {
+                                                    searchingOpenSubs = false;
+                                                    openSubMsg = '$e';
+                                                  });
+                                                }
+                                              },
+                                        icon: searchingOpenSubs
+                                            ? const SizedBox(
+                                                width: 14,
+                                                height: 14,
+                                                child:
+                                                    CircularProgressIndicator(
+                                                  strokeWidth: 2,
+                                                ),
+                                              )
+                                            : const Icon(
+                                                Icons.subtitles_rounded,
+                                                size: 16,
+                                              ),
+                                        label: const Text('OpenSubtitles Ara'),
+                                      ),
+                                    ],
+                                  ),
+                                  if (openSubMsg != null)
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 6),
+                                      child: Text(
+                                        openSubMsg!,
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          color: AuraColors.warning,
+                                        ),
+                                      ),
+                                    ),
+                                  if (availableSubs.isNotEmpty)
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 6,
+                                      children: availableSubs.take(8).map((s) {
+                                        final picked =
+                                            selectedSubIds.contains(s.id);
+                                        return FilterChip(
+                                          label: Text(
+                                            '${s.language} • ${s.releaseName}',
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          selected: picked,
+                                          onSelected: (v) {
+                                            setDlgState(() {
+                                              if (v) {
+                                                selectedSubIds.add(s.id);
+                                              } else {
+                                                selectedSubIds.remove(s.id);
+                                              }
+                                            });
+                                          },
+                                        );
+                                      }).toList(),
+                                    )
+                                  else
+                                    const Text(
+                                      'İsteğe bağlı: OpenSubtitles aramasıyla veya harici altyazı varsa videoyla birlikte indirebilirsiniz.',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: AuraColors.textSecondary,
+                                      ),
+                                    ),
                                 ],
                               ),
                             ),
@@ -1350,7 +1495,12 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                     FilledButton.icon(
                       onPressed: loading
                           ? null
-                          : () => Navigator.of(ctx).pop(activeOpt),
+                          : () => Navigator.of(ctx).pop((
+                                option: activeOpt,
+                                selectedSubtitles: availableSubs
+                                    .where((s) => selectedSubIds.contains(s.id))
+                                    .toList(),
+                              )),
                       icon: const Icon(Icons.download_rounded, size: 18),
                       label: Text(
                         loading
@@ -1368,20 +1518,37 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
     );
 
     if (chosen == null || !mounted) return;
-    await widget.controller.downloads.enqueueDownload(
+    final headers = episode?.httpHeaders ?? _item.httpHeaders;
+    final added = await widget.controller.downloads.enqueueDownload(
       id: downloadId,
       title: title,
-      subtitle: '${subtitle ?? ''} • ${chosen.label}'.trim(),
+      subtitle: '${subtitle ?? ''} • ${chosen.option.label}'.trim(),
       posterUrl: posterUrl,
-      sourceUrl: chosen.url,
-      extension: chosen.extension,
-      expectedBytes: chosen.sizeBytes,
+      sourceUrl: chosen.option.url,
+      extension: chosen.option.extension,
+      expectedBytes: chosen.option.sizeBytes,
+      httpHeaders: headers,
     );
     if (!mounted) return;
+    if (added == 0 && widget.controller.downloads.lastQuotaError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(widget.controller.downloads.lastQuotaError!)),
+      );
+      return;
+    }
+    if (added > 0 && chosen.selectedSubtitles.isNotEmpty) {
+      widget.controller.downloadSubtitlesAlongsideVideo(
+        downloadId: downloadId,
+        subtitles: chosen.selectedSubtitles,
+        httpHeaders: headers,
+      );
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          '${chosen.label} (${chosen.formattedSize}) indirme kuyruğuna eklendi.',
+          chosen.selectedSubtitles.isNotEmpty
+              ? '${chosen.option.label} (${chosen.option.formattedSize}) + ${chosen.selectedSubtitles.length} yan altyazı kuyruğa eklendi.'
+              : '${chosen.option.label} (${chosen.option.formattedSize}) indirme kuyruğuna eklendi.',
         ),
       ),
     );

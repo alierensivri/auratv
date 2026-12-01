@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:auratv/main.dart';
 import 'package:auratv/src/models/media_models.dart';
 import 'package:auratv/src/services/download_manager.dart';
+import 'package:auratv/src/services/hls_offline_downloader.dart';
 import 'package:auratv/src/services/lan_stream_relay_service.dart';
 import 'package:auratv/src/services/playback_watchdog.dart';
 import 'package:auratv/src/services/stremio_addon_client.dart';
@@ -1375,6 +1376,313 @@ https://example.com/trt1.m3u8
       expect(seenAuth, startsWith('Basic '));
     } finally {
       await mockTorr.close(force: true);
+      HttpOverrides.global = prevHttpOverrides;
+    }
+  });
+
+  test(
+      'DownloadTaskItem eski localSubtitlePath alanını localSubtitlePaths listesine taşır ve DownloadStoragePolicy saklanır',
+      () async {
+    // Eski downloads_v1.json şeması (yalnızca tekil localSubtitlePath var)
+    final migrated = DownloadTaskItem.fromJson({
+      'id': 'movie_77',
+      'title': 'Eski İndirme',
+      'sourceUrl': 'https://example.com/77.mp4',
+      'localFilePath': '/dl/77.mp4',
+      'localSubtitlePath': '/dl/77.tr.srt',
+      'status': 'completed',
+      'receivedBytes': 1024,
+      'totalBytes': 1024,
+      'createdAt': '2026-11-29T10:00:00Z',
+    });
+    expect(migrated.localSubtitlePaths, ['/dl/77.tr.srt']);
+    expect(migrated.localSubtitlePath, '/dl/77.tr.srt');
+    expect(migrated.pendingAutoDelete, isFalse);
+
+    // Çoklu altyazı eklendiğinde birincil localSubtitlePath ilk öğeyle tutarlı kalmalı
+    final updated = migrated.copyWith(
+      localSubtitlePaths: ['/dl/77.tr.srt', '/dl/77.en.vtt'],
+      completedAt: DateTime.utc(2026, 12, 1, 12, 0),
+      lastPlayedAt: DateTime.utc(2026, 12, 1, 13, 0),
+      pendingAutoDelete: true,
+    );
+    final roundTrip = DownloadTaskItem.fromJson(updated.toJson());
+    expect(roundTrip.localSubtitlePaths, ['/dl/77.tr.srt', '/dl/77.en.vtt']);
+    expect(roundTrip.localSubtitlePath, '/dl/77.tr.srt');
+    expect(roundTrip.completedAt, DateTime.utc(2026, 12, 1, 12, 0));
+    expect(roundTrip.lastPlayedAt, DateTime.utc(2026, 12, 1, 13, 0));
+    expect(roundTrip.pendingAutoDelete, isTrue);
+
+    // DownloadStoragePolicy SecureVault kalıcılığı (player_prefs_v1.json'dan bağımsız)
+    final vault = SecureVault(supportDirectory: tempDir);
+    final dlMgr = DownloadManager(vault: vault);
+    await dlMgr.initialize();
+    expect(dlMgr.policy.maxQuotaMb, 4096);
+    expect(dlMgr.policy.autoDeleteWatched, isTrue);
+
+    await dlMgr.updatePolicy(
+      const DownloadStoragePolicy(
+        maxQuotaMb: 2048,
+        autoDeleteWatched: false,
+        watchedDeleteThreshold: 0.85,
+        autoEvictOldestWhenFull: false,
+      ),
+    );
+    final dlMgr2 = DownloadManager(vault: vault);
+    await dlMgr2.initialize();
+    expect(dlMgr2.policy.maxQuotaMb, 2048);
+    expect(dlMgr2.policy.autoDeleteWatched, isFalse);
+    expect(dlMgr2.policy.watchedDeleteThreshold, 0.85);
+    expect(dlMgr2.policy.autoEvictOldestWhenFull, isFalse);
+    dlMgr.dispose();
+    dlMgr2.dispose();
+  });
+
+  test(
+      'Kota aşımında en eski izlenmiş görev (HLS klasörü + yan altyazılarıyla) otomatik silinir, yer yetmezse indirme reddedilir',
+      () async {
+    final vault = SecureVault(supportDirectory: tempDir);
+    final dlDir = await vault.getDownloadsDirectory();
+
+    // 1) Eski izlenmiş HLS görevi (~700 KB) + yan altyazısı
+    final oldHlsDir =
+        Directory('${dlDir.path}${Platform.pathSeparator}old_hls_task');
+    await oldHlsDir.create(recursive: true);
+    final oldM3u8 =
+        File('${oldHlsDir.path}${Platform.pathSeparator}local.m3u8');
+    await oldM3u8.writeAsString('#EXTM3U\nseg_00000.ts\n#EXT-X-ENDLIST\n');
+    final oldSeg =
+        File('${oldHlsDir.path}${Platform.pathSeparator}seg_00000.ts');
+    await oldSeg.writeAsBytes(List<int>.filled(700 * 1024, 0x11));
+    final oldSub =
+        File('${oldHlsDir.path}${Platform.pathSeparator}old.tr.srt');
+    await oldSub.writeAsString('1\n00:00:01,000 --> 00:00:02,000\nEski\n');
+
+    // 2) İzlenmemiş MP4 görevi (~600 KB) -> asla otomatik silinmemeli!
+    final unwatchedFile =
+        File('${dlDir.path}${Platform.pathSeparator}unwatched.mp4');
+    await unwatchedFile.writeAsBytes(List<int>.filled(600 * 1024, 0x22));
+
+    await vault.writeJsonMap('downloads_v1.json', {
+      'items': [
+        DownloadTaskItem(
+          id: 'old_watched_hls',
+          title: 'Eski İzlenen HLS',
+          sourceUrl: 'https://example.com/old.m3u8',
+          localFilePath: oldM3u8.path,
+          localSubtitlePaths: [oldSub.path],
+          status: DownloadStatus.completed,
+          receivedBytes: 700 * 1024,
+          totalBytes: 700 * 1024,
+          createdAt: DateTime.utc(2026, 11, 20),
+          completedAt: DateTime.utc(2026, 11, 20),
+          lastPlayedAt: DateTime.utc(2026, 11, 21),
+        ).toJson(),
+        DownloadTaskItem(
+          id: 'unwatched_mp4',
+          title: 'İzlenmemiş Film',
+          sourceUrl: 'https://example.com/unwatched.mp4',
+          localFilePath: unwatchedFile.path,
+          status: DownloadStatus.completed,
+          receivedBytes: 600 * 1024,
+          totalBytes: 600 * 1024,
+          createdAt: DateTime.utc(2026, 11, 25),
+          completedAt: DateTime.utc(2026, 11, 25),
+        ).toJson(),
+      ],
+    });
+
+    final dlMgr = DownloadManager(
+      vault: vault,
+      watchRatioLookup: (t) => t.id == 'old_watched_hls' ? 0.95 : 0.10,
+    );
+    await dlMgr.initialize();
+    // Kota: 1 MB (1024 KB). Mevcut kullanım ~1300 KB -> 300 KB yeni görev eski izleneni silerek sığmalı!
+    await dlMgr.updatePolicy(
+      const DownloadStoragePolicy(
+        maxQuotaMb: 1,
+        autoEvictOldestWhenFull: true,
+        watchedDeleteThreshold: 0.90,
+      ),
+    );
+
+    final checkFit = await dlMgr.ensureQuotaForIncomingBytes(300 * 1024);
+    expect(checkFit.allowed, isTrue);
+    expect(checkFit.evictedCount, 1);
+    expect(await oldHlsDir.exists(), isFalse);
+    expect(await oldSub.exists(), isFalse);
+    expect(await unwatchedFile.exists(), isTrue);
+    expect(dlMgr.taskFor('old_watched_hls'), isNull);
+
+    // Şimdi yalnızca 600 KB izlenmemiş dosya kaldı; 800 KB yeni görev kotayı aşar ve reddedilmelidir!
+    final addedRejected = await dlMgr.enqueueDownload(
+      id: 'too_big',
+      title: 'Çok Büyük Film',
+      sourceUrl: 'https://example.com/big.mp4',
+      expectedBytes: 800 * 1024,
+    );
+    expect(addedRejected, 0);
+    expect(dlMgr.lastQuotaError, contains('kotası dolu'));
+    expect(dlMgr.taskFor('too_big'), isNull);
+    dlMgr.dispose();
+  });
+
+  test(
+      'İzle & Sil oynatma sırasında dosyayı silmez, pendingAutoDelete işaretler ve kapanış temizliğinde güvenle siler',
+      () async {
+    final vault = SecureVault(supportDirectory: tempDir);
+    final dlDir = await vault.getDownloadsDirectory();
+    final vidFile = File('${dlDir.path}${Platform.pathSeparator}watched_ep.mp4');
+    await vidFile.writeAsBytes(List<int>.filled(4096, 0x33));
+    final subFile =
+        File('${dlDir.path}${Platform.pathSeparator}watched_ep.tr.srt');
+    await subFile.writeAsString('1\n00:00:01,000 --> 00:00:02,000\nTest\n');
+
+    await vault.writeJsonMap('downloads_v1.json', {
+      'items': [
+        DownloadTaskItem(
+          id: 'ep_1_1',
+          title: 'Dizi S1B1',
+          sourceUrl: 'https://example.com/ep1.mp4',
+          localFilePath: vidFile.path,
+          localSubtitlePaths: [subFile.path],
+          status: DownloadStatus.completed,
+          receivedBytes: 4096,
+          totalBytes: 4096,
+          createdAt: DateTime.utc(2026, 12, 1),
+          completedAt: DateTime.utc(2026, 12, 1),
+        ).toJson(),
+      ],
+    });
+
+    final dlMgr = DownloadManager(vault: vault);
+    await dlMgr.initialize();
+
+    // Oynatma sırasında %92 izlendi -> dosya kilitli olabileceğinden silinmez, yalnızca işaretlenir!
+    await dlMgr.markTaskPlayedProgress('ep_1_1', 0.92);
+    expect(dlMgr.taskFor('ep_1_1')?.pendingAutoDelete, isTrue);
+    expect(dlMgr.taskFor('ep_1_1')?.lastPlayedAt, isNotNull);
+    expect(await vidFile.exists(), isTrue);
+    expect(await subFile.exists(), isTrue);
+
+    // Oynatıcı kapandıktan (player.dispose()) sonra temizlik çalışır
+    final cleaned = await dlMgr.cleanupPendingWatchedDownloads();
+    expect(cleaned, 1);
+    expect(await vidFile.exists(), isFalse);
+    expect(await subFile.exists(), isFalse);
+    expect(dlMgr.taskFor('ep_1_1'), isNull);
+    dlMgr.dispose();
+  });
+
+  test(
+      'HlsOfflineDownloader playlisti göreli yerel segmentler + EXT-X-MAP + local.m3u8 olarak yeniden yazar ve mevcut segmenti atlayarak devam eder',
+      () async {
+    // 1) Saf playlist yeniden yazma doğrulaması
+    const mediaPlaylist = '''#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:6
+#EXT-X-MAP:URI="init/header.mp4"
+#EXT-X-KEY:METHOD=AES-128,URI="keys/enc.key"
+#EXTINF:6.0,
+chunks/part0.m4s
+#EXTINF:5.5,
+https://cdn.example.com/vod/chunks/part1.m4s
+#EXT-X-ENDLIST
+''';
+    final parsed = HlsOfflineDownloader.parseAndRewriteMediaPlaylist(
+      mediaPlaylist,
+      Uri.parse('https://cdn.example.com/vod/index.m3u8'),
+    );
+    expect(parsed.auxiliaryFiles.length, 2);
+    expect(parsed.auxiliaryFiles[0].localFileName, 'init_0.mp4');
+    expect(
+      parsed.auxiliaryFiles[0].remoteUrl,
+      'https://cdn.example.com/vod/init/header.mp4',
+    );
+    expect(parsed.auxiliaryFiles[1].localFileName, 'key_0.key');
+    expect(parsed.segments.length, 2);
+    expect(parsed.segments[0].localFileName, 'seg_00000.m4s');
+    expect(parsed.segments[1].localFileName, 'seg_00001.m4s');
+    expect(parsed.totalDurationSeconds, closeTo(11.5, 0.01));
+    expect(parsed.rewrittenPlaylist, contains('#EXT-X-MAP:URI="init_0.mp4"'));
+    expect(
+      parsed.rewrittenPlaylist,
+      contains('#EXT-X-KEY:METHOD=AES-128,URI="key_0.key"'),
+    );
+    expect(parsed.rewrittenPlaylist, contains('seg_00000.m4s'));
+    expect(parsed.rewrittenPlaylist, contains('seg_00001.m4s'));
+
+    // 2) Loopback HTTP sunucusuyla indirme + mevcut segmenti atlayarak devam etme testi
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    final requestedPaths = <String>[];
+    final hlsServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    hlsServer.listen((req) async {
+      requestedPaths.add(req.uri.path);
+      if (req.uri.path == '/master.m3u8') {
+        req.response.statusCode = HttpStatus.ok;
+        req.response.write('''#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720
+media_720.m3u8
+''');
+      } else if (req.uri.path == '/media_720.m3u8') {
+        req.response.statusCode = HttpStatus.ok;
+        req.response.write('''#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.0,
+seg0.m4s
+#EXTINF:4.0,
+seg1.m4s
+#EXT-X-ENDLIST
+''');
+      } else {
+        req.response.statusCode = HttpStatus.ok;
+        req.response.add(List<int>.filled(512, 0x55));
+      }
+      await req.response.close();
+    });
+
+    try {
+      final targetDir =
+          Directory('${tempDir.path}${Platform.pathSeparator}hls_out');
+      await targetDir.create(recursive: true);
+
+      // İlk segmentin daha önce indirilmiş olduğunu simüle et (duraklat/devam et)
+      final preExistingSeg0 =
+          File('${targetDir.path}${Platform.pathSeparator}seg_00000.m4s');
+      await preExistingSeg0.writeAsBytes(List<int>.filled(512, 0x99));
+
+      final downloader = HlsOfflineDownloader();
+      final result = await downloader.downloadToFolder(
+        playlistUrl: 'http://127.0.0.1:${hlsServer.port}/master.m3u8',
+        targetDir: targetDir,
+      );
+
+      expect(result.totalSegments, 2);
+      expect(result.skippedSegments, 1);
+      expect(File(result.localPlaylistPath).existsSync(), isTrue);
+      expect(
+        File('${targetDir.path}${Platform.pathSeparator}init_0.mp4')
+            .existsSync(),
+        isTrue,
+      );
+      expect(
+        File('${targetDir.path}${Platform.pathSeparator}seg_00001.m4s')
+            .existsSync(),
+        isTrue,
+      );
+      // seg0 zaten diskte olduğu için sunucudan tekrar çekilmemiş olmalı!
+      expect(requestedPaths, isNot(contains('/seg0.m4s')));
+      expect(requestedPaths, contains('/seg1.m4s'));
+      expect(requestedPaths, contains('/init.mp4'));
+      final writtenM3u8 = await File(result.localPlaylistPath).readAsString();
+      expect(writtenM3u8, contains('URI="init_0.mp4"'));
+      expect(writtenM3u8, contains('seg_00000.m4s'));
+      expect(writtenM3u8, contains('seg_00001.m4s'));
+    } finally {
+      await hlsServer.close(force: true);
       HttpOverrides.global = prevHttpOverrides;
     }
   });

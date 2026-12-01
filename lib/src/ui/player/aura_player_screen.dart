@@ -250,7 +250,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   Future<void> _startPlayback(String fallbackStreamUrl) async {
     final offlinePath =
-        widget.controller.downloads.completedLocalPathFor(_downloadKey);
+        widget.controller.downloads.completedLocalPathFor(_downloadKey) ??
+            (_currentItem.id.startsWith('webdav_')
+                ? widget.controller.downloads
+                    .completedLocalPathFor(_currentItem.id)
+                : null);
     if (offlinePath != null) {
       if (mounted) {
         setState(() => _activeSourceLabel = 'Çevrimdışı Yerel Dosya');
@@ -710,15 +714,23 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _watchdog.dispose();
     _channelSearchFocus.dispose();
     _channelSearchCtrl.dispose();
-    _player.dispose();
     final tempSub = widget.initialTempSubtitlePath;
-    if (tempSub != null && tempSub.isNotEmpty) {
-      try {
-        final f = File(tempSub);
-        if (f.existsSync()) f.deleteSync();
-      } catch (_) {}
-    }
+    final ctrl = widget.controller;
+    final playerToDispose = _player;
     super.dispose();
+    // Windows dosya kilidi (PathAccessException) önlemi: libmpv tamamen kapandıktan sonra temizle
+    unawaited(() async {
+      try {
+        await playerToDispose.dispose();
+      } catch (_) {}
+      if (tempSub != null && tempSub.isNotEmpty) {
+        try {
+          final f = File(tempSub);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
+      await ctrl.cleanupPendingWatchedDownloads();
+    }());
   }
 
   @override

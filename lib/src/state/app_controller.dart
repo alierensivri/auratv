@@ -3,12 +3,14 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../models/media_models.dart';
 import '../services/download_manager.dart';
 import '../services/lan_stream_relay_service.dart';
 import '../services/metadata_subtitle_service.dart';
+import '../services/playback_watchdog.dart';
 import '../services/stremio_addon_client.dart';
 import '../services/sync_and_profile_service.dart';
 import '../services/torrserver_client.dart';
@@ -126,9 +128,14 @@ class AppController extends ChangeNotifier {
     required this.torrServerClient,
     required this.webDavClient,
     required this.lanRelay,
-  })  : downloads = DownloadManager(vault: vault),
-        metadataService = MetadataSubtitleService(vault: vault),
-        syncService = SyncAndProfileService(vault: vault) {
+  })  : metadataService = MetadataSubtitleService(vault: vault),
+        syncService = SyncAndProfileService(vault: vault),
+        downloads = DownloadManager(
+          vault: vault,
+          remoteSizeProber: (url, headers) =>
+              xtreamClient.probeExactRemoteSizeBytes(url),
+        ) {
+    downloads.watchRatioLookup = _watchRatioForDownloadTask;
     downloads.addListener(notifyListeners);
     lanRelay.addListener(notifyListeners);
     _rebuildIndexes();
@@ -1525,7 +1532,127 @@ class AppController extends ChangeNotifier {
         updatedAt: DateTime.now().toUtc(),
       ),
     );
+
+    if (durationSeconds > 0) {
+      final ratio = (positionSeconds / durationSeconds).clamp(0.0, 1.0);
+      final dlKey = episode != null
+          ? 'ep_${item.id}_${episode.id}'
+          : '${item.kind.name}_${item.id}';
+      await downloads.markTaskPlayedProgress(dlKey, ratio);
+      if (item.id.startsWith('webdav_')) {
+        await downloads.markTaskPlayedProgress(item.id, ratio);
+      }
+    }
     notifyListeners();
+  }
+
+  /// Oynatıcı kapandıktan (`await player.dispose()`) sonra bekleyen "İzle & Sil" indirmelerini siler.
+  Future<int> cleanupPendingWatchedDownloads() =>
+      downloads.cleanupPendingWatchedDownloads();
+
+  /// Ayarlar / İndirilenler ekranındaki tek tık temizleme düğmesi.
+  Future<int> cleanupWatchedDownloadsNow() async {
+    for (final t in downloads.tasks) {
+      if (t.status != DownloadStatus.completed) continue;
+      final ratio = _watchRatioForDownloadTask(t);
+      if (ratio >= downloads.policy.watchedDeleteThreshold) {
+        await downloads.markTaskPlayedProgress(t.id, ratio);
+      }
+    }
+    return downloads.cleanupWatchedDownloadsNow();
+  }
+
+  double _watchRatioForDownloadTask(DownloadTaskItem task) {
+    final direct = syncService.progressFor(task.id);
+    if (direct != null) return direct.ratio;
+    for (final p in syncService.allWatchProgress) {
+      final epKey = p.episodeId != null ? 'ep_${p.item.id}_${p.episodeId}' : '';
+      if (p.contentKey == task.id ||
+          '${p.item.kind.name}_${p.item.id}' == task.id ||
+          epKey == task.id ||
+          p.item.id == task.id) {
+        return p.ratio;
+      }
+    }
+    return 0.0;
+  }
+
+  /// Seçilen harici (`remoteSubtitles`) veya OpenSubtitles altyazılarını video klasörüne
+  /// indirip `DownloadTaskItem.localSubtitlePaths` (ve `localSubtitlePath`) kaydına bağlar.
+  Future<List<String>> downloadSubtitlesAlongsideVideo({
+    required String downloadId,
+    required List<SubtitleSearchResult> subtitles,
+    Map<String, String>? httpHeaders,
+  }) async {
+    final task = downloads.taskFor(downloadId);
+    if (task == null || subtitles.isEmpty) return const [];
+
+    final videoFile = File(task.localFilePath);
+    final targetDir = videoFile.parent;
+    if (!await targetDir.exists()) {
+      await targetDir.create(recursive: true);
+    }
+
+    final baseFileName = videoFile.uri.pathSegments.isNotEmpty
+        ? videoFile.uri.pathSegments.last
+        : 'video';
+    final dotIdx = baseFileName.lastIndexOf('.');
+    final baseStem =
+        dotIdx > 0 ? baseFileName.substring(0, dotIdx) : baseFileName;
+
+    final dio = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 15),
+        receiveTimeout: const Duration(seconds: 30),
+      ),
+    );
+    final mergedHeaders =
+        PlaybackWatchdog.mergeHttpHeaders(itemHeaders: httpHeaders);
+
+    final savedPaths = <String>[];
+    for (var i = 0; i < subtitles.length; i++) {
+      final sub = subtitles[i];
+      try {
+        final langTag = sub.language.trim().toLowerCase().replaceAll(
+              RegExp(r'[^a-z0-9_-]'),
+              '',
+            );
+        final safeLang = langTag.isEmpty ? 'sub$i' : langTag;
+        final uri = sub.resolvedUri;
+        if (uri != null &&
+            (uri.toLowerCase().startsWith('http://') ||
+                uri.toLowerCase().startsWith('https://'))) {
+          final lowerUri = uri.toLowerCase().split('?').first;
+          final ext = lowerUri.endsWith('.vtt')
+              ? 'vtt'
+              : (lowerUri.endsWith('.ass')
+                  ? 'ass'
+                  : (lowerUri.endsWith('.ssa') ? 'ssa' : 'srt'));
+          final outPath =
+              '${targetDir.path}${Platform.pathSeparator}$baseStem.$safeLang.$ext';
+          await dio.download(
+            uri,
+            outPath,
+            options: Options(headers: mergedHeaders),
+          );
+          if (await File(outPath).exists()) {
+            savedPaths.add(outPath);
+          }
+        } else if (sub.fileId.isNotEmpty) {
+          final downloadedPath =
+              await metadataService.downloadOpenSubtitleFile(sub);
+          final outPath =
+              '${targetDir.path}${Platform.pathSeparator}$baseStem.$safeLang.srt';
+          await File(downloadedPath).copy(outPath);
+          savedPaths.add(outPath);
+        }
+      } catch (_) {}
+    }
+
+    if (savedPaths.isNotEmpty) {
+      await downloads.attachLocalSubtitles(downloadId, savedPaths);
+    }
+    return savedPaths;
   }
 
   Future<void> saveCloudSync(CloudSyncConfig? config) async {

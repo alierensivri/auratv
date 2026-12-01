@@ -190,6 +190,11 @@ class SyncAndProfileService {
     return list;
   }
 
+  List<WatchProgress> get allWatchProgress {
+    final map = _progressByProfile[_activeProfileId] ?? const {};
+    return map.values.toList(growable: false);
+  }
+
   WatchProgress? progressFor(String contentKey) {
     return _progressByProfile[_activeProfileId]?[contentKey];
   }

@@ -614,7 +614,7 @@ class _WebDavBrowserScreenState extends State<WebDavBrowserScreen> {
     final streamUrl = WebDavClient.resolveEntryUrl(acc, video);
     final parsed = WebDavClient.parseReleaseFileName(video.name);
 
-    await widget.controller.downloads.enqueueDownload(
+    final added = await widget.controller.downloads.enqueueDownload(
       id: 'webdav_${acc.id}_${video.href.hashCode}',
       title: parsed.title,
       subtitle: '${acc.name} (WebDAV)',
@@ -625,10 +625,13 @@ class _WebDavBrowserScreenState extends State<WebDavBrowserScreen> {
       httpHeaders: authHeaders.isEmpty ? null : authHeaders,
     );
     if (mounted) {
+      final quotaErr = widget.controller.downloads.lastQuotaError;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            '"${parsed.title}" geçici çevrimdışı indirme kuyruğuna eklendi.',
+            (added == 0 && quotaErr != null)
+                ? quotaErr
+                : '"${parsed.title}" geçici çevrimdışı indirme kuyruğuna eklendi.',
           ),
         ),
       );

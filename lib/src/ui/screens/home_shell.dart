@@ -1378,6 +1378,10 @@ class _HomeShellState extends State<HomeShell> {
             color: AuraColors.textSecondary,
           ),
         ),
+        DownloadStorageQuotaCard(
+          controller: widget.controller,
+          compact: true,
+        ),
       ],
     );
 
