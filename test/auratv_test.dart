@@ -2468,4 +2468,116 @@ seg1.m4s
     expect(find.text('Sırala: Varsayılan'), findsOneWidget);
     expect(find.text('Temizle'), findsNothing);
   });
+
+  testWidgets(
+      'AuraSearchField Google TV D-Pad modunda klavye tuzağı oluşturmadan sağdaki mikrofona, yukarı/aşağıya geçer ve OK ile yazma modunu açar',
+      (tester) async {
+    final topFocus = FocusNode(debugLabel: 'TopBtn');
+    final bottomFocus = FocusNode(debugLabel: 'BottomBtn');
+    final textFocus = FocusNode(debugLabel: 'InnerText');
+    final searchCtrl = TextEditingController();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        shortcuts: <ShortcutActivator, Intent>{
+          ...WidgetsApp.defaultShortcuts,
+          const SingleActivator(LogicalKeyboardKey.select):
+              const ActivateIntent(),
+        },
+        home: Scaffold(
+          body: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                FilledButton(
+                  focusNode: topFocus,
+                  autofocus: true,
+                  onPressed: () {},
+                  child: const Text('Üst Buton'),
+                ),
+                const SizedBox(height: 16),
+                AuraSearchField(
+                  controller: searchCtrl,
+                  focusNode: textFocus,
+                  hintText: 'TV Arama...',
+                  tvTwoStageFocus: true,
+                ),
+                const SizedBox(height: 16),
+                FilledButton(
+                  focusNode: bottomFocus,
+                  onPressed: () {},
+                  child: const Text('Alt Buton'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(topFocus.hasFocus, isTrue);
+    expect(textFocus.hasFocus, isFalse);
+
+    // 1) Aşağı ok: dış arama kapsayıcısına geçer, iç TextField klavyeyi açmaz!
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(topFocus.hasFocus, isFalse);
+    expect(textFocus.hasFocus, isFalse);
+    expect(bottomFocus.hasFocus, isFalse);
+
+    // 2) Sağ ok: klavyeye takılmadan doğrudan kardeş Mikrofon butonuna geçer
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    final micContext = tester.element(find.byIcon(Icons.mic_rounded));
+    final micFocusNode = Focus.of(micContext);
+    expect(micFocusNode.hasFocus, isTrue);
+    expect(textFocus.hasFocus, isFalse);
+
+    // 3) Sol ok -> tekrar dış arama kapsayıcısı, ardından Aşağı ok -> Alt Buton
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pumpAndSettle();
+    expect(textFocus.hasFocus, isFalse);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(bottomFocus.hasFocus, isTrue);
+
+    // 4) Yukarı ok -> dış arama kapsayıcısı, OK (select) -> iç TextField yazma modu açılır
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
+    expect(bottomFocus.hasFocus, isFalse);
+    expect(textFocus.hasFocus, isFalse);
+
+    final beforeSelect = FocusManager.instance.primaryFocus?.debugLabel;
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(
+      textFocus.hasFocus,
+      isTrue,
+      reason:
+          'beforeSelect=$beforeSelect afterSelect=${FocusManager.instance.primaryFocus?.debugLabel}',
+    );
+
+    // 5) Yazma modunda Escape/Back -> yazma modundan çıkıp dış kapsayıcıya döner
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(textFocus.hasFocus, isFalse);
+
+    // 6) Tekrar OK ile yazma moduna girip Aşağı ok ile Alt Buton'a çıkılabilmeli
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(textFocus.hasFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(textFocus.hasFocus, isFalse);
+    expect(bottomFocus.hasFocus, isTrue);
+
+    topFocus.dispose();
+    bottomFocus.dispose();
+    textFocus.dispose();
+    searchCtrl.dispose();
+  });
 }

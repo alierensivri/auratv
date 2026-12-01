@@ -6,6 +6,7 @@ import '../../models/media_models.dart';
 import '../../services/lan_remote_control_service.dart';
 import '../../state/app_controller.dart';
 import '../theme/aura_theme.dart';
+import '../widgets/aura_search_field.dart';
 
 /// Ayarlar ekranı içine gömülen "LAN Uzaktan Yayın Gönderme ve Alıcı" kartı.
 class LanRemoteSettingsCard extends StatelessWidget {
@@ -305,26 +306,30 @@ Future<void> showLanPeerPickerForRemote({
                   Row(
                     children: [
                       Expanded(
-                        child: TextField(
-                          controller: manualCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Manuel IP:Port',
-                            hintText: '192.168.1.35:49225',
-                            isDense: true,
+                        child: DpadTextFieldEscape(
+                          child: TextField(
+                            controller: manualCtrl,
+                            decoration: const InputDecoration(
+                              labelText: 'Manuel IP:Port',
+                              hintText: '192.168.1.35:49225',
+                              isDense: true,
+                            ),
                           ),
                         ),
                       ),
                       const SizedBox(width: 8),
                       SizedBox(
                         width: 112,
-                        child: TextField(
-                          controller: pinCtrl,
-                          keyboardType: TextInputType.number,
-                          maxLength: 6,
-                          decoration: const InputDecoration(
-                            labelText: '6 Haneli PIN',
-                            counterText: '',
-                            isDense: true,
+                        child: DpadTextFieldEscape(
+                          child: TextField(
+                            controller: pinCtrl,
+                            keyboardType: TextInputType.number,
+                            maxLength: 6,
+                            decoration: const InputDecoration(
+                              labelText: '6 Haneli PIN',
+                              counterText: '',
+                              isDense: true,
+                            ),
                           ),
                         ),
                       ),
@@ -567,27 +572,31 @@ Future<void> showCastToDeviceDialog({
                   Row(
                     children: [
                       Expanded(
-                        child: TextField(
-                          controller: manualCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'veya Manuel IP:Port',
-                            hintText: '192.168.1.35:49225',
-                            isDense: true,
+                        child: DpadTextFieldEscape(
+                          child: TextField(
+                            controller: manualCtrl,
+                            decoration: const InputDecoration(
+                              labelText: 'veya Manuel IP:Port',
+                              hintText: '192.168.1.35:49225',
+                              isDense: true,
+                            ),
+                            onChanged: (_) => setModalState(() {}),
                           ),
-                          onChanged: (_) => setModalState(() {}),
                         ),
                       ),
                       const SizedBox(width: 8),
                       SizedBox(
                         width: 118,
-                        child: TextField(
-                          controller: pinCtrl,
-                          keyboardType: TextInputType.number,
-                          maxLength: 6,
-                          decoration: InputDecoration(
-                            labelText: needsPin ? '6 Haneli PIN' : 'PIN (Kayıtlı)',
-                            counterText: '',
-                            isDense: true,
+                        child: DpadTextFieldEscape(
+                          child: TextField(
+                            controller: pinCtrl,
+                            keyboardType: TextInputType.number,
+                            maxLength: 6,
+                            decoration: InputDecoration(
+                              labelText: needsPin ? '6 Haneli PIN' : 'PIN (Kayıtlı)',
+                              counterText: '',
+                              isDense: true,
+                            ),
                           ),
                         ),
                       ),
@@ -885,14 +894,16 @@ class _LanMiniRemoteSheetBodyState extends State<_LanMiniRemoteSheetBody> {
               Row(
                 children: [
                   Expanded(
-                    child: TextField(
-                      controller: _pinCtrl,
-                      keyboardType: TextInputType.number,
-                      maxLength: 6,
-                      decoration: const InputDecoration(
-                        labelText: 'Hedef Cihaz 6 Haneli PIN',
-                        counterText: '',
-                        isDense: true,
+                    child: DpadTextFieldEscape(
+                      child: TextField(
+                        controller: _pinCtrl,
+                        keyboardType: TextInputType.number,
+                        maxLength: 6,
+                        decoration: const InputDecoration(
+                          labelText: 'Hedef Cihaz 6 Haneli PIN',
+                          counterText: '',
+                          isDense: true,
+                        ),
                       ),
                     ),
                   ),

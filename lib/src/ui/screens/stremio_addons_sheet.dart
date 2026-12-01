@@ -4,6 +4,7 @@ import '../../models/media_models.dart';
 import '../../services/stremio_addon_client.dart';
 import '../../state/app_controller.dart';
 import '../theme/aura_theme.dart';
+import '../widgets/aura_search_field.dart';
 
 /// Ayarlar ekranı içine gömülen kompakt "Stremio Eklentileri" yönetim kartı.
 class StremioAddonsSettingsCard extends StatelessWidget {
@@ -419,14 +420,16 @@ class _StremioAddonsSheetBodyState extends State<_StremioAddonsSheetBody> {
                         ),
                       ),
                       const SizedBox(height: 12),
-                      TextField(
-                        controller: _urlCtrl,
-                        decoration: InputDecoration(
-                          labelText: 'Stremio manifest.json URL',
-                          hintText: 'https://ornek-eklenti.com/manifest.json',
-                          errorText: _error,
+                      DpadTextFieldEscape(
+                        child: TextField(
+                          controller: _urlCtrl,
+                          decoration: InputDecoration(
+                            labelText: 'Stremio manifest.json URL',
+                            hintText: 'https://ornek-eklenti.com/manifest.json',
+                            errorText: _error,
+                          ),
+                          onSubmitted: (_) => _busy ? null : _addAddon(),
                         ),
-                        onSubmitted: (_) => _busy ? null : _addAddon(),
                       ),
                       const SizedBox(height: 10),
                       Wrap(
@@ -532,31 +535,37 @@ class _StremioAddonsSheetBodyState extends State<_StremioAddonsSheetBody> {
                                 await _saveTorrServer();
                               },
                             ),
-                            TextField(
-                              controller: _torrUrlCtrl,
-                              decoration: const InputDecoration(
-                                labelText: 'TorrServer Sunucu URL',
-                                hintText: TorrServerConfig.defaultBaseUrl,
+                            DpadTextFieldEscape(
+                              child: TextField(
+                                controller: _torrUrlCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'TorrServer Sunucu URL',
+                                  hintText: TorrServerConfig.defaultBaseUrl,
+                                ),
                               ),
                             ),
                             const SizedBox(height: 10),
                             Row(
                               children: [
                                 Expanded(
-                                  child: TextField(
-                                    controller: _torrUserCtrl,
-                                    decoration: const InputDecoration(
-                                      labelText: 'Kullanıcı Adı (Opsiyonel)',
+                                  child: DpadTextFieldEscape(
+                                    child: TextField(
+                                      controller: _torrUserCtrl,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Kullanıcı Adı (Opsiyonel)',
+                                      ),
                                     ),
                                   ),
                                 ),
                                 const SizedBox(width: 10),
                                 Expanded(
-                                  child: TextField(
-                                    controller: _torrPassCtrl,
-                                    obscureText: true,
-                                    decoration: const InputDecoration(
-                                      labelText: 'Şifre (Opsiyonel)',
+                                  child: DpadTextFieldEscape(
+                                    child: TextField(
+                                      controller: _torrPassCtrl,
+                                      obscureText: true,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Şifre (Opsiyonel)',
+                                      ),
                                     ),
                                   ),
                                 ),

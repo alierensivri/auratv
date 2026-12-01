@@ -750,7 +750,17 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
 
-    if (_channelSearchFocus.hasFocus && key != LogicalKeyboardKey.escape) {
+    final primaryWidget = FocusManager.instance.primaryFocus?.context?.widget;
+    final editingText = primaryWidget is EditableText ||
+        _channelSearchFocus.hasFocus ||
+        MediaQuery.viewInsetsOf(context).bottom > 0;
+    if (editingText) {
+      if (MediaQuery.viewInsetsOf(context).bottom == 0 &&
+          _channelSearchFocus.hasFocus &&
+          key == LogicalKeyboardKey.escape) {
+        _channelSearchFocus.unfocus();
+        return KeyEventResult.handled;
+      }
       return KeyEventResult.ignored;
     }
 
