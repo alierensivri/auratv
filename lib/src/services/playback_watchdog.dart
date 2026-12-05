@@ -10,6 +10,32 @@ import 'package:media_kit_video/media_kit_video.dart';
 import '../models/media_models.dart';
 import '../storage/secure_vault.dart';
 
+/// Canlı TV akış formatı tercihi (`SecureVault` üzerinden kalıcı; varsayılan `.ts`).
+enum LiveStreamFormat {
+  ts(
+    label: 'MPEG-TS (.ts)',
+    shortLabel: '.ts',
+    description:
+        'Varsayılan kesintisiz canlı yayın formatı; hata verirse otomatik .m3u8 (HLS) yedeği denenir',
+  ),
+  m3u8(
+    label: 'HLS (.m3u8)',
+    shortLabel: '.m3u8',
+    description:
+        'Parçalı HLS akış formatı; hata verirse otomatik .ts (MPEG-TS) yedeği denenir',
+  );
+
+  final String label;
+  final String shortLabel;
+  final String description;
+
+  const LiveStreamFormat({
+    required this.label,
+    required this.shortLabel,
+    required this.description,
+  });
+}
+
 /// Canlı yayın bellek tamponu profilleri (`SecureVault` üzerinden kalıcı).
 enum LiveBufferProfile {
   lowLatency(
@@ -89,10 +115,11 @@ enum VideoDecoderMode {
   });
 }
 
-/// Oynatıcı tampon, altyazı görünümü, gece modu, çözücü ve ekran oranı tercihleri.
+/// Oynatıcı tampon, canlı akış formatı, altyazı görünümü, gece modu, çözücü ve ekran oranı tercihleri.
 class PlayerComfortPrefs {
   static const _kPrefsFile = 'player_prefs_v1.json';
 
+  final LiveStreamFormat liveStreamFormat;
   final LiveBufferProfile liveBufferProfile;
   final double subtitleFontSize;
   final int subtitlePos;
@@ -102,6 +129,7 @@ class PlayerComfortPrefs {
   final VideoDecoderMode decoderMode;
 
   const PlayerComfortPrefs({
+    this.liveStreamFormat = LiveStreamFormat.ts,
     this.liveBufferProfile = LiveBufferProfile.lowLatency,
     this.subtitleFontSize = 38.0,
     this.subtitlePos = 95,
@@ -112,6 +140,7 @@ class PlayerComfortPrefs {
   });
 
   PlayerComfortPrefs copyWith({
+    LiveStreamFormat? liveStreamFormat,
     LiveBufferProfile? liveBufferProfile,
     double? subtitleFontSize,
     int? subtitlePos,
@@ -121,6 +150,7 @@ class PlayerComfortPrefs {
     VideoDecoderMode? decoderMode,
   }) {
     return PlayerComfortPrefs(
+      liveStreamFormat: liveStreamFormat ?? this.liveStreamFormat,
       liveBufferProfile: liveBufferProfile ?? this.liveBufferProfile,
       subtitleFontSize:
           (subtitleFontSize ?? this.subtitleFontSize).clamp(24.0, 64.0),
@@ -134,6 +164,7 @@ class PlayerComfortPrefs {
   }
 
   Map<String, dynamic> toJson() => {
+        'liveStreamFormat': liveStreamFormat.name,
         'liveBufferProfile': liveBufferProfile.name,
         'subtitleFontSize': subtitleFontSize,
         'subtitlePos': subtitlePos,
@@ -144,6 +175,11 @@ class PlayerComfortPrefs {
       };
 
   factory PlayerComfortPrefs.fromJson(Map<String, dynamic> json) {
+    final fmtName = json['liveStreamFormat']?.toString() ?? '';
+    final fmt = LiveStreamFormat.values.firstWhere(
+      (f) => f.name == fmtName,
+      orElse: () => LiveStreamFormat.ts,
+    );
     final bufName = json['liveBufferProfile']?.toString() ?? '';
     final buf = LiveBufferProfile.values.firstWhere(
       (p) => p.name == bufName,
@@ -168,6 +204,7 @@ class PlayerComfortPrefs {
         ? rawPos.toInt().clamp(70, 100)
         : (int.tryParse('${rawPos ?? ''}')?.clamp(70, 100) ?? 95);
     return PlayerComfortPrefs(
+      liveStreamFormat: fmt,
       liveBufferProfile: buf,
       subtitleFontSize: fontSize,
       subtitlePos: pos,
@@ -879,6 +916,107 @@ class PlaybackWatchdog extends ChangeNotifier {
       }
     }
     return (applied: applied, rejected: rejected);
+  }
+
+  /// Verilen canlı yayın URL'sinden mevcut akış formatını (`.ts` / `.m3u8`) algılar.
+  static LiveStreamFormat? inferLiveStreamFormat(String rawUrl) {
+    final trimmed = sanitizeStreamUrl(rawUrl);
+    if (trimmed.isEmpty) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return null;
+    for (final e in uri.queryParameters.entries) {
+      final k = e.key.toLowerCase();
+      final v = e.value.toLowerCase();
+      if (k == 'output' || k == 'extension' || k == 'type') {
+        if (v == 'm3u8' || v == 'hls') return LiveStreamFormat.m3u8;
+        if (v == 'ts' || v == 'mpegts') return LiveStreamFormat.ts;
+      }
+    }
+    final lowerPath = uri.path.toLowerCase();
+    if (lowerPath.endsWith('.m3u8')) return LiveStreamFormat.m3u8;
+    if (lowerPath.endsWith('.ts')) return LiveStreamFormat.ts;
+    return null;
+  }
+
+  /// Canlı TV (Xtream ve M3U) URL'sini hedef formata (`.ts` veya `.m3u8`) dönüştürür.
+  /// Yerel LAN rölesi (`127.0.0.1`), yerel dosyalar, VOD uzantıları ve statik CDN çoklu-kalite
+  /// HLS manifest adları (`master.m3u8`, `index.m3u8`, `playlist.m3u8`, `chunklist*.m3u8`) korunur.
+  static String applyPreferredLiveFormatUrl(
+    String rawUrl,
+    LiveStreamFormat preferred,
+  ) {
+    final trimmed = sanitizeStreamUrl(rawUrl);
+    if (trimmed.isEmpty) return '';
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return trimmed;
+    }
+    if (uri.host == '127.0.0.1' || uri.host == 'localhost') {
+      return trimmed;
+    }
+
+    var changedQuery = false;
+    Map<String, String>? updatedQuery;
+    if (uri.queryParameters.isNotEmpty) {
+      updatedQuery = <String, String>{};
+      for (final e in uri.queryParameters.entries) {
+        final k = e.key.toLowerCase();
+        final v = e.value.toLowerCase();
+        if ((k == 'output' || k == 'extension') &&
+            (v == 'm3u8' || v == 'hls' || v == 'ts' || v == 'mpegts')) {
+          final targetVal = preferred == LiveStreamFormat.ts ? 'ts' : 'm3u8';
+          updatedQuery[e.key] = targetVal;
+          if (e.value != targetVal) changedQuery = true;
+        } else {
+          updatedQuery[e.key] = e.value;
+        }
+      }
+    }
+
+    final path = uri.path;
+    if (path.isEmpty || path == '/') {
+      return changedQuery
+          ? uri.replace(queryParameters: updatedQuery).toString()
+          : trimmed;
+    }
+
+    final segs = uri.pathSegments;
+    final lastSeg = segs.isNotEmpty ? segs.last.toLowerCase() : '';
+    final lowerPath = path.toLowerCase();
+
+    // Statik açık CDN HLS manifestleri (/master.m3u8, /index.m3u8, /playlist.m3u8, /chunklist*.m3u8)
+    // IPTV .ts uç noktası olmadığı için zorla .ts yapılmaz.
+    final isStaticHlsManifest = lastSeg == 'master.m3u8' ||
+        lastSeg == 'index.m3u8' ||
+        lastSeg == 'playlist.m3u8' ||
+        (lastSeg.startsWith('chunklist') && lastSeg.endsWith('.m3u8'));
+    if (preferred == LiveStreamFormat.ts && isStaticHlsManifest) {
+      return trimmed;
+    }
+
+    String newPath = path;
+    if (preferred == LiveStreamFormat.ts) {
+      if (lowerPath.endsWith('.m3u8')) {
+        newPath = '${path.substring(0, path.length - 5)}.ts';
+      } else if (!lastSeg.contains('.') &&
+          segs.length >= 4 &&
+          segs.first.toLowerCase() == 'live') {
+        newPath = '$path.ts';
+      }
+    } else {
+      if (lowerPath.endsWith('.ts')) {
+        newPath = '${path.substring(0, path.length - 3)}.m3u8';
+      } else if (lastSeg.isNotEmpty && !lastSeg.contains('.')) {
+        newPath = '$path.m3u8';
+      }
+    }
+
+    if (newPath == path && !changedQuery) {
+      return trimmed;
+    }
+    return changedQuery
+        ? uri.replace(path: newPath, queryParameters: updatedQuery).toString()
+        : uri.replace(path: newPath).toString();
   }
 
   /// Canlı TV URL'si için tek seferlik `.ts` ↔ `.m3u8` (veya uzantısız -> `.m3u8`)

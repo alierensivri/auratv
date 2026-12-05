@@ -220,11 +220,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         creds.isM3uOnly) {
       return null;
     }
+    final currentFmt =
+        PlaybackWatchdog.inferLiveStreamFormat(_activeStreamUrl) ??
+            _comfortPrefs.liveStreamFormat;
+    final fallbackFmt = currentFmt == LiveStreamFormat.ts
+        ? LiveStreamFormat.m3u8
+        : LiveStreamFormat.ts;
     return widget.controller.xtreamClient.buildLiveTsFallbackUrl(
       creds,
       _currentItem.id,
       allowedOutputFormats:
           widget.controller.accountStatus?.allowedOutputFormats ?? const [],
+      targetFormat: fallbackFmt,
     );
   }
 
@@ -357,6 +364,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   Future<void> _applyAndSaveComfortPrefs(PlayerComfortPrefs next) async {
     final decoderChanged = next.decoderMode != _comfortPrefs.decoderMode;
+    final liveFormatChanged =
+        next.liveStreamFormat != _comfortPrefs.liveStreamFormat;
     if (mounted) {
       setState(() {
         _comfortPrefs = next;
@@ -374,11 +383,36 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await next.applySubtitleAppearance(_player);
     await next.applyNightModeAudio(_player);
     await next.save(widget.controller.vault);
+    if (liveFormatChanged &&
+        _currentItem.kind == MediaKind.live &&
+        _joinedRelay == null) {
+      final baseTarget = _currentItem.directStreamUrl ?? widget.streamUrl;
+      await _startPlayback(baseTarget);
+      return;
+    }
     if (decoderChanged && _activeStreamUrl.isNotEmpty) {
       final isLocal = !_activeStreamUrl.startsWith('http://') &&
           !_activeStreamUrl.startsWith('https://');
       await _openSource(_activeStreamUrl, isLocal: isLocal, resetWatchdog: true);
     }
+  }
+
+  Future<void> _selectManualLiveFormat(
+    LiveStreamFormat nextFormat, {
+    String? explicitUrl,
+  }) async {
+    final updated = _comfortPrefs.copyWith(liveStreamFormat: nextFormat);
+    if (mounted) {
+      setState(() => _comfortPrefs = updated);
+    }
+    await updated.save(widget.controller.vault);
+    if (!mounted) return;
+    _showBannerMessage(
+      'Canlı yayın akış formatı kaydedildi: ${nextFormat.label}',
+    );
+    final baseTarget =
+        explicitUrl ?? _currentItem.directStreamUrl ?? widget.streamUrl;
+    await _startPlayback(baseTarget);
   }
 
   double _currentProgressPercent() {
@@ -610,20 +644,34 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       return;
     }
 
-    if (_canHostLanRelayFor(fallbackStreamUrl)) {
+    final isLive = _currentItem.kind == MediaKind.live;
+    final targetStreamUrl = (isLive && _joinedRelay == null)
+        ? PlaybackWatchdog.applyPreferredLiveFormatUrl(
+            fallbackStreamUrl,
+            _comfortPrefs.liveStreamFormat,
+          )
+        : fallbackStreamUrl;
+
+    if (isLive &&
+        !_canHostLanRelayFor(targetStreamUrl) &&
+        widget.controller.lanRelay.isHostingRelay) {
+      widget.controller.lanRelay.stopHostingRelay();
+    }
+
+    if (_canHostLanRelayFor(targetStreamUrl)) {
       try {
         final localRelayUrl =
             await widget.controller.lanRelay.startOrSwitchHosting(
           item: _currentItem,
-          upstreamUrl: fallbackStreamUrl,
+          upstreamUrl: targetStreamUrl,
           onRemoteSwitchRequested: _handleRemoteSwitchRequest,
         );
         final shareEp = widget.controller.lanRelay.hostShareEndpoint;
         if (mounted) {
           setState(() {
             _activeSourceLabel = shareEp != null
-                ? 'Canlı Akış • Ev İçi Ortak Yayın Açık ($shareEp)'
-                : 'Canlı Akış • Ev İçi Ortak Yayın Açık';
+                ? 'Canlı Akış (${_comfortPrefs.liveStreamFormat.shortLabel}) • Ev İçi Ortak Yayın Açık ($shareEp)'
+                : 'Canlı Akış (${_comfortPrefs.liveStreamFormat.shortLabel}) • Ev İçi Ortak Yayın Açık';
           });
         }
         await _openSource(localRelayUrl, isLocal: false);
@@ -634,12 +682,17 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     }
 
     if (mounted) {
+      final resolvedFmt = isLive
+          ? (PlaybackWatchdog.inferLiveStreamFormat(targetStreamUrl) ??
+              _comfortPrefs.liveStreamFormat)
+          : null;
       setState(() {
-        _activeSourceLabel =
-            _currentItem.kind == MediaKind.live ? 'Canlı Akış' : 'Ağ Akışı';
+        _activeSourceLabel = isLive
+            ? 'Canlı Akış • ${resolvedFmt!.label}'
+            : 'Ağ Akışı';
       });
     }
-    await _openSource(fallbackStreamUrl, isLocal: false);
+    await _openSource(targetStreamUrl, isLocal: false);
   }
 
   void _handleRemoteSwitchRequest(String targetChannelId) {
@@ -1299,10 +1352,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                     if (alternateFormatUrl != null && alternateLabel != null)
                       FilledButton.tonalIcon(
                         onPressed: () {
-                          _openSource(
-                            alternateFormatUrl,
-                            isLocal: false,
-                            resetWatchdog: true,
+                          final chosenFormat =
+                              PlaybackWatchdog.inferLiveStreamFormat(
+                                    alternateFormatUrl,
+                                  ) ??
+                                  (alternateFormatUrl
+                                          .toLowerCase()
+                                          .contains('.m3u8')
+                                      ? LiveStreamFormat.m3u8
+                                      : LiveStreamFormat.ts);
+                          _selectManualLiveFormat(
+                            chosenFormat,
+                            explicitUrl: alternateFormatUrl,
                           );
                         },
                         icon: const Icon(Icons.swap_horiz_rounded, size: 18),
@@ -1682,6 +1743,24 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                           ),
                           label: const Text('Kanal Listesi'),
                         ),
+                        if (_joinedRelay == null)
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              final nextFmt =
+                                  _comfortPrefs.liveStreamFormat ==
+                                          LiveStreamFormat.ts
+                                      ? LiveStreamFormat.m3u8
+                                      : LiveStreamFormat.ts;
+                              _selectManualLiveFormat(nextFmt);
+                            },
+                            icon: const Icon(
+                              Icons.swap_horiz_rounded,
+                              size: 18,
+                            ),
+                            label: Text(
+                              'Format: ${_comfortPrefs.liveStreamFormat.shortLabel}',
+                            ),
+                          ),
                       ] else ...[
                         IconButton(
                           iconSize: 32,

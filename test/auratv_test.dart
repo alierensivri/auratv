@@ -3057,4 +3057,72 @@ seg1.m4s
       HttpOverrides.global = prevHttpOverrides;
     }
   });
+
+  test(
+      'Canlı TV varsayılan akış formatı .ts olur, hata halinde .m3u8 yedeğine düşer ve manuel format tercihi kalıcı kaydedilir',
+      () async {
+    // 1) M3U canlı kanalları varsayılan olarak doğrudan .ts formatına çevrilir; VOD ve statik CDN master.m3u8 korunur
+    const sampleM3u = '''
+#EXTM3U
+#EXTINF:-1 group-title="TR: ULUSAL",KANAL 1 HD
+http://panel.example.com:8080/live/ali/sifre/101.m3u8
+#EXTINF:-1 group-title="TR: SPOR",SPOR 1 FHD
+http://panel.example.com:8080/play/live.php?mac=00:11&stream=202&extension=m3u8
+#EXTINF:-1 group-title="Açık Yayın",TRT 1 CDN
+https://cdn.example.com/hls/master.m3u8
+#EXTINF:-1 group-title="Filmler",Örnek Film
+http://panel.example.com:8080/movie/ali/sifre/999.mkv
+''';
+    final parsed = XtreamAndCatalogClient.parseM3uContent(sampleM3u);
+    expect(parsed.length, 4);
+    expect(
+      parsed[0].directStreamUrl,
+      'http://panel.example.com:8080/live/ali/sifre/101.ts',
+    );
+    expect(
+      parsed[1].directStreamUrl,
+      'http://panel.example.com:8080/play/live.php?mac=00%3A11&stream=202&extension=ts',
+    );
+    expect(
+      parsed[2].directStreamUrl,
+      'https://cdn.example.com/hls/master.m3u8',
+    );
+    expect(
+      parsed[3].directStreamUrl,
+      'http://panel.example.com:8080/movie/ali/sifre/999.mkv',
+    );
+
+    // 2) Önbellekte kalmış eski .m3u8 veya uzantısız /live/ URL'leri de tercih edilen formata göre dönüştürülür
+    expect(
+      PlaybackWatchdog.applyPreferredLiveFormatUrl(
+        'http://panel.example.com:8080/live/u/p/555',
+        LiveStreamFormat.ts,
+      ),
+      'http://panel.example.com:8080/live/u/p/555.ts',
+    );
+    expect(
+      PlaybackWatchdog.applyPreferredLiveFormatUrl(
+        'http://panel.example.com:8080/live/u/p/555.ts',
+        LiveStreamFormat.m3u8,
+      ),
+      'http://panel.example.com:8080/live/u/p/555.m3u8',
+    );
+
+    // 3) PlayerComfortPrefs varsayılanı .ts olmalı ve manuel .m3u8 / .ts seçimi SecureVault ile kalıcı saklanmalı
+    final vault = SecureVault(supportDirectory: tempDir);
+    final defaultPrefs = await PlayerComfortPrefs.load(vault);
+    expect(defaultPrefs.liveStreamFormat, LiveStreamFormat.ts);
+
+    await defaultPrefs
+        .copyWith(liveStreamFormat: LiveStreamFormat.m3u8)
+        .save(vault);
+    final reloadedM3u8 = await PlayerComfortPrefs.load(vault);
+    expect(reloadedM3u8.liveStreamFormat, LiveStreamFormat.m3u8);
+
+    await reloadedM3u8
+        .copyWith(liveStreamFormat: LiveStreamFormat.ts)
+        .save(vault);
+    final reloadedTs = await PlayerComfortPrefs.load(vault);
+    expect(reloadedTs.liveStreamFormat, LiveStreamFormat.ts);
+  });
 }

@@ -145,6 +145,13 @@ class XtreamAndCatalogClient {
       final streamId = '${m['stream_id'] ?? ''}';
       final catId = '${m['category_id'] ?? ''}';
       final directSource = _cleanUrl(m['direct_source']);
+      final defaultTsUrl = '$base/live/$u/$p/$streamId.ts';
+      final resolvedLiveUrl = directSource != null
+          ? PlaybackWatchdog.applyPreferredLiveFormatUrl(
+              directSource,
+              LiveStreamFormat.ts,
+            )
+          : defaultTsUrl;
       return MediaItem(
         id: streamId,
         title: '${m['name'] ?? 'Kanal'}'.trim(),
@@ -153,7 +160,7 @@ class XtreamAndCatalogClient {
         categoryName: categoryNames[catId] ?? '',
         posterUrl: _cleanUrl(m['stream_icon']),
         epgChannelId: m['epg_channel_id']?.toString(),
-        directStreamUrl: directSource ?? '$base/live/$u/$p/$streamId.ts',
+        directStreamUrl: resolvedLiveUrl,
       );
     }).where((i) => i.id.isNotEmpty).toList();
   }
@@ -162,10 +169,14 @@ class XtreamAndCatalogClient {
     XtreamCredentials creds,
     String streamId, {
     List<String> allowedOutputFormats = const [],
+    LiveStreamFormat targetFormat = LiveStreamFormat.m3u8,
   }) {
     final base = creds.normalizedServerUrl;
     final u = Uri.encodeComponent(creds.username.trim());
     final p = Uri.encodeComponent(creds.password);
+    if (targetFormat == LiveStreamFormat.ts) {
+      return '$base/live/$u/$p/$streamId.ts';
+    }
     final supportsHls = allowedOutputFormats.isEmpty ||
         allowedOutputFormats.any(
           (f) => f.toLowerCase() == 'm3u8' || f.toLowerCase() == 'hls',
@@ -569,16 +580,52 @@ class XtreamAndCatalogClient {
     if (m3uUrlOrContent.trimLeft().startsWith('#EXTM3U')) {
       body = m3uUrlOrContent;
     } else {
-      final res = await _dio.get<String>(
-        m3uUrlOrContent.trim(),
-        options: Options(responseType: ResponseType.plain),
-      );
-      body = res.data ?? '';
+      final rawUrl = m3uUrlOrContent.trim();
+      final preferredTsPlaylistUrl = _preferTsInM3uDownloadUrl(rawUrl);
+      String? fetched;
+      if (preferredTsPlaylistUrl != rawUrl) {
+        try {
+          final res = await _dio.get<String>(
+            preferredTsPlaylistUrl,
+            options: Options(responseType: ResponseType.plain),
+          );
+          fetched = res.data;
+        } catch (_) {
+          fetched = null;
+        }
+      }
+      if (fetched != null && fetched.trim().isNotEmpty) {
+        body = fetched;
+      } else {
+        final res = await _dio.get<String>(
+          rawUrl,
+          options: Options(responseType: ResponseType.plain),
+        );
+        body = res.data ?? '';
+      }
     }
     if (body.length > 120000) {
       return Isolate.run(() => parseM3uContent(body));
     }
     return parseM3uContent(body);
+  }
+
+  static String _preferTsInM3uDownloadUrl(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null || uri.queryParameters.isEmpty) return rawUrl;
+    var changed = false;
+    final nextQuery = <String, String>{};
+    for (final e in uri.queryParameters.entries) {
+      final k = e.key.toLowerCase();
+      final v = e.value.toLowerCase();
+      if (k == 'output' && (v == 'm3u8' || v == 'hls')) {
+        nextQuery[e.key] = 'ts';
+        changed = true;
+      } else {
+        nextQuery[e.key] = e.value;
+      }
+    }
+    return changed ? uri.replace(queryParameters: nextQuery).toString() : rawUrl;
   }
 
   /// Harici bir internet kaynağından (M3U/M3U8 veya JSON/Stremio kataloğu) içerikleri çeker.
@@ -912,6 +959,12 @@ class XtreamAndCatalogClient {
         final kind = isSeries
             ? MediaKind.series
             : (isVod ? MediaKind.movie : MediaKind.live);
+        final resolvedStreamUrl = kind == MediaKind.live
+            ? PlaybackWatchdog.applyPreferredLiveFormatUrl(
+                cleanUrl,
+                LiveStreamFormat.ts,
+              )
+            : cleanUrl;
         final itemHeaders = pendingHeaders.isEmpty
             ? null
             : Map<String, String>.from(pendingHeaders);
@@ -924,7 +977,7 @@ class XtreamAndCatalogClient {
             categoryName: pendingGroup,
             posterUrl: _cleanUrl(pendingLogo),
             epgChannelId: pendingTvgId,
-            directStreamUrl: cleanUrl,
+            directStreamUrl: resolvedStreamUrl,
             directDownloadUrl: (isVod || isSeries) ? cleanUrl : null,
             httpHeaders: itemHeaders,
           ),

@@ -340,8 +340,40 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                   ),
                   const SizedBox(height: 10),
 
-                  // 1. Canlı Yayın Tampon Profili
+                  // 1. Canlı Yayın Akış Formatı & Tampon Profili
                   if (widget.isLive) ...[
+                    const Text(
+                      'Canlı Yayın Akış Formatı',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: LiveStreamFormat.values.map((fmt) {
+                        return ChoiceChip(
+                          label: Text(fmt.label),
+                          tooltip: fmt.description,
+                          selected: _prefs.liveStreamFormat == fmt,
+                          onSelected: (_) => _updatePrefs(
+                            _prefs.copyWith(liveStreamFormat: fmt),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4, bottom: 14),
+                      child: Text(
+                        _prefs.liveStreamFormat.description,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AuraColors.textSecondary,
+                        ),
+                      ),
+                    ),
                     const Text(
                       'Canlı Yayın Tampon Profili',
                       style: TextStyle(
