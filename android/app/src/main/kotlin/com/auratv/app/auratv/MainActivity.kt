@@ -16,9 +16,16 @@ class MainActivity : FlutterActivity() {
     private val voiceChannelName = "com.auratv.app/voice_search"
     private val voiceRequestCode = 49231
     private var pendingVoiceResult: MethodChannel.Result? = null
+    private var exoPlayerBridge: AuraExoPlayerBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        exoPlayerBridge?.disposeAll()
+        exoPlayerBridge = AuraExoPlayerBridge(
+            appContext = applicationContext,
+            textureRegistry = flutterEngine.renderer,
+            messenger = flutterEngine.dartExecutor.binaryMessenger
+        )
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             voiceChannelName
@@ -105,5 +112,11 @@ class MainActivity : FlutterActivity() {
         }
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onDestroy() {
+        exoPlayerBridge?.disposeAll()
+        exoPlayerBridge = null
+        super.onDestroy()
     }
 }

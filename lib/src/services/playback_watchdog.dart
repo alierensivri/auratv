@@ -10,6 +10,32 @@ import 'package:media_kit_video/media_kit_video.dart';
 import '../models/media_models.dart';
 import '../storage/secure_vault.dart';
 
+/// Android ve Google TV oynatıcı motoru tercihi (`SecureVault` üzerinden kalıcı; varsayılan `ExoPlayer`).
+enum AndroidPlayerEngine {
+  exoPlayer(
+    label: 'ExoPlayer (Media3)',
+    badgeLabel: 'EXO',
+    description:
+        'Varsayılan resmi AndroidX Media3 motoru; canlı TV ve Google TV için en yüksek uyum',
+  ),
+  libmpv(
+    label: 'libmpv (Yedek)',
+    badgeLabel: 'MPV',
+    description:
+        'Yedek çoklu-codec libmpv motoru; özel kapsayıcılar ve yazılımsal çözücü için',
+  );
+
+  final String label;
+  final String badgeLabel;
+  final String description;
+
+  const AndroidPlayerEngine({
+    required this.label,
+    required this.badgeLabel,
+    required this.description,
+  });
+}
+
 /// Canlı TV akış formatı tercihi (`SecureVault` üzerinden kalıcı; varsayılan `.ts`).
 enum LiveStreamFormat {
   ts(
@@ -127,6 +153,7 @@ class PlayerComfortPrefs {
   static const String vodProbeSizeBytes = '20000000';
   static const String vodAnalyzeDurationSecs = '8.0';
 
+  final AndroidPlayerEngine androidPlayerEngine;
   final LiveStreamFormat liveStreamFormat;
   final Map<String, LiveStreamFormat> channelFormatMemory;
   final LiveBufferProfile liveBufferProfile;
@@ -138,6 +165,7 @@ class PlayerComfortPrefs {
   final VideoDecoderMode decoderMode;
 
   const PlayerComfortPrefs({
+    this.androidPlayerEngine = AndroidPlayerEngine.exoPlayer,
     this.liveStreamFormat = LiveStreamFormat.ts,
     this.channelFormatMemory = const <String, LiveStreamFormat>{},
     this.liveBufferProfile = LiveBufferProfile.lowLatency,
@@ -150,6 +178,7 @@ class PlayerComfortPrefs {
   });
 
   PlayerComfortPrefs copyWith({
+    AndroidPlayerEngine? androidPlayerEngine,
     LiveStreamFormat? liveStreamFormat,
     Map<String, LiveStreamFormat>? channelFormatMemory,
     LiveBufferProfile? liveBufferProfile,
@@ -161,6 +190,7 @@ class PlayerComfortPrefs {
     VideoDecoderMode? decoderMode,
   }) {
     return PlayerComfortPrefs(
+      androidPlayerEngine: androidPlayerEngine ?? this.androidPlayerEngine,
       liveStreamFormat: liveStreamFormat ?? this.liveStreamFormat,
       channelFormatMemory: channelFormatMemory ?? this.channelFormatMemory,
       liveBufferProfile: liveBufferProfile ?? this.liveBufferProfile,
@@ -214,6 +244,7 @@ class PlayerComfortPrefs {
   }
 
   Map<String, dynamic> toJson() => {
+        'androidPlayerEngine': androidPlayerEngine.name,
         'liveStreamFormat': liveStreamFormat.name,
         if (channelFormatMemory.isNotEmpty)
           'channelFormatMemory': {
@@ -230,6 +261,11 @@ class PlayerComfortPrefs {
       };
 
   factory PlayerComfortPrefs.fromJson(Map<String, dynamic> json) {
+    final engName = json['androidPlayerEngine']?.toString() ?? '';
+    final eng = AndroidPlayerEngine.values.firstWhere(
+      (e) => e.name == engName,
+      orElse: () => AndroidPlayerEngine.exoPlayer,
+    );
     final fmtName = json['liveStreamFormat']?.toString() ?? '';
     final fmt = LiveStreamFormat.values.firstWhere(
       (f) => f.name == fmtName,
@@ -274,6 +310,7 @@ class PlayerComfortPrefs {
         ? rawPos.toInt().clamp(70, 100)
         : (int.tryParse('${rawPos ?? ''}')?.clamp(70, 100) ?? 95);
     return PlayerComfortPrefs(
+      androidPlayerEngine: eng,
       liveStreamFormat: fmt,
       channelFormatMemory: Map.unmodifiable(parsedMemory),
       liveBufferProfile: buf,
@@ -1061,18 +1098,23 @@ class PlaybackWatchdog extends ChangeNotifier {
     return noExt.isEmpty ? '' : 'url|$noExt';
   }
 
-  /// Oynatıcı üst/alt bilgi çubuğu için anlık çözünürlük, çözücü ve format etiketi üretir
-  /// (ör. `1920x1080 • HW • .ts` veya `3840x2160 • HW • .m3u8`).
+  /// Oynatıcı üst/alt bilgi çubuğu için anlık çözünürlük, çözücü/motor ve format etiketi üretir
+  /// (ör. `1920x1080 • EXO • .ts`, `1920x1080 • HW • .ts` veya `3840x2160 • HW • .m3u8`).
   static String formatStreamTechBadge({
     int? width,
     int? height,
     required bool isHardwareDecoded,
     String? formatShortLabel,
+    String? customEngineLabel,
   }) {
+    final enginePart =
+        (customEngineLabel != null && customEngineLabel.trim().isNotEmpty)
+            ? customEngineLabel.trim()
+            : (isHardwareDecoded ? 'HW' : 'SW');
     final parts = <String>[
       if (width != null && width > 0 && height != null && height > 0)
         '${width}x$height',
-      isHardwareDecoded ? 'HW' : 'SW',
+      enginePart,
       if (formatShortLabel != null && formatShortLabel.trim().isNotEmpty)
         formatShortLabel.trim(),
     ];

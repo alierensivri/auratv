@@ -21,7 +21,7 @@ val hasReleaseKeystore = if (keystorePropertiesFile.exists()) {
 
 android {
     namespace = "com.auratv.app.auratv"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = maxOf(flutter.compileSdkVersion, 35)
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -69,4 +69,16 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    val media3Version = "1.9.4"
+    implementation("androidx.annotation:annotation:1.8.0")
+    implementation("androidx.media3:media3-common:$media3Version")
+    implementation("androidx.media3:media3-datasource:$media3Version")
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
+    implementation("androidx.media3:media3-extractor:$media3Version")
+    implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

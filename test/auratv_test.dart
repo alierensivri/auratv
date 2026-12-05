@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:auratv/main.dart';
 import 'package:auratv/src/models/media_models.dart';
+import 'package:auratv/src/services/android_exo_player.dart';
 import 'package:auratv/src/services/catalog_filter_service.dart';
 import 'package:auratv/src/services/download_manager.dart';
 import 'package:auratv/src/services/hls_offline_downloader.dart';
@@ -3207,5 +3208,156 @@ http://panel.example.com:8080/movie/ali/sifre/999.mkv
       ),
       '1920x1080 • SW • .ts',
     );
+  });
+
+  test(
+      'AndroidExoPlayerController MethodChannel/olay köprüsü ve AndroidPlayerEngine tercihi (ExoPlayer varsayılan, libmpv yedek) doğru çalışır',
+      () async {
+    // 1) AndroidPlayerEngine varsayılanı exoPlayer olmalı ve kalıcı saklanmalı
+    final vault = SecureVault(supportDirectory: tempDir);
+    final initialPrefs = await PlayerComfortPrefs.load(vault);
+    expect(initialPrefs.androidPlayerEngine, AndroidPlayerEngine.exoPlayer);
+
+    await initialPrefs
+        .copyWith(androidPlayerEngine: AndroidPlayerEngine.libmpv)
+        .save(vault);
+    final savedMpv = await PlayerComfortPrefs.load(vault);
+    expect(savedMpv.androidPlayerEngine, AndroidPlayerEngine.libmpv);
+
+    // 2) EXO çözünürlük etiketi doğrulaması
+    expect(
+      PlaybackWatchdog.formatStreamTechBadge(
+        width: 1920,
+        height: 1080,
+        isHardwareDecoded: true,
+        formatShortLabel: '.ts',
+        customEngineLabel: 'EXO',
+      ),
+      '1920x1080 • EXO • .ts',
+    );
+    expect(
+      PlaybackWatchdog.formatStreamTechBadge(
+        width: 3840,
+        height: 2160,
+        isHardwareDecoded: true,
+        formatShortLabel: '.m3u8',
+        customEngineLabel: 'EXO',
+      ),
+      '3840x2160 • EXO • .m3u8',
+    );
+
+    // 3) AndroidExoPlayerController kanal çağrıları ve yerel olay akışı
+    const exoMethod = MethodChannel('auratv/exoplayer_test');
+    const exoEvents = EventChannel('auratv/exoplayer_events_test');
+    final recordedCalls = <MethodCall>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(exoMethod, (call) async {
+      recordedCalls.add(call);
+      if (call.method == 'create') {
+        return <String, dynamic>{'textureId': 42};
+      }
+      return null;
+    });
+    messenger.setMockStreamHandler(
+      exoEvents,
+      MockStreamHandler.inline(onListen: (_, _) {}),
+    );
+
+    final exo = AndroidExoPlayerController(
+      methodChannel: exoMethod,
+      eventChannel: exoEvents,
+    );
+    try {
+      final emittedErrors = <String>[];
+      final emittedWidths = <int?>[];
+      final errSub = exo.errorStream.listen(emittedErrors.add);
+      final widthSub = exo.widthStream.listen(emittedWidths.add);
+
+      final texId = await exo.initialize(isLive: true, stableBuffer: false);
+      expect(texId, 42);
+      expect(exo.textureId, 42);
+
+      await exo.open(
+        url: 'http://panel.example.com:8080/live/u/p/101.ts',
+        headers: const {'User-Agent': 'VLC/3.0.20'},
+        isLive: true,
+      );
+      await exo.setVolume(65.0);
+      await exo.seek(const Duration(seconds: 30));
+      await exo.selectAudioTrack('0:1');
+      await exo.selectSubtitleTrack('no');
+
+      exo.handleEventForTest(const <String, dynamic>{
+        'type': 'videoSize',
+        'width': 1920,
+        'height': 1080,
+      });
+      exo.handleEventForTest(const <String, dynamic>{
+        'type': 'tracks',
+        'tracks': {
+          'audio': [
+            {'id': '0:0', 'title': 'Türkçe', 'language': 'tr'},
+          ],
+          'subtitle': [
+            {'id': '1:0', 'title': 'Türkçe Altyazı', 'language': 'tr'},
+          ],
+          'video': [
+            {
+              'id': '2:0',
+              'width': 1920,
+              'height': 1080,
+              'bitrate': 6200000,
+              'fps': 50.0,
+              'codec': 'hevc',
+            },
+          ],
+          'selectedAudioId': '0:0',
+          'selectedSubtitleId': '1:0',
+          'selectedVideoId': 'auto',
+        },
+      });
+      exo.handleEventForTest(const <String, dynamic>{
+        'type': 'cues',
+        'cueText': 'Merhaba AuraTV',
+      });
+      exo.handleEventForTest(const <String, dynamic>{
+        'type': 'error',
+        'code': 2004,
+        'codeName': 'ERROR_CODE_IO_BAD_HTTP_STATUS',
+        'message': 'HTTP error 403 (ERROR_CODE_IO_BAD_HTTP_STATUS)',
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      expect(exo.width, 1920);
+      expect(exo.height, 1080);
+      expect(emittedWidths, [1920]);
+      expect(exo.tracks.audio.single.title, 'Türkçe');
+      expect(
+        exo.tracks.video.single.formattedVideoLabel,
+        '1080p • 6.2 Mbps • 50 fps • HEVC',
+      );
+      expect(exo.activeCueText, 'Merhaba AuraTV');
+      expect(emittedErrors.single, contains('HTTP error 403'));
+      expect(
+        recordedCalls.map((c) => c.method).toList(),
+        containsAll([
+          'create',
+          'open',
+          'setVolume',
+          'seekTo',
+          'setAudioTrack',
+          'setSubtitleTrack',
+        ]),
+      );
+
+      await errSub.cancel();
+      await widthSub.cancel();
+    } finally {
+      await exo.disposeController();
+      messenger.setMockMethodCallHandler(exoMethod, null);
+      messenger.setMockStreamHandler(exoEvents, null);
+    }
+    expect(recordedCalls.last.method, 'dispose');
   });
 }

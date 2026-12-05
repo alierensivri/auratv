@@ -1,18 +1,23 @@
+import 'dart:io' show Platform;
+
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 
 import '../../models/media_models.dart';
+import '../../services/android_exo_player.dart';
 import '../../services/playback_watchdog.dart';
 import '../../state/app_controller.dart';
 import '../theme/aura_theme.dart';
 
 /// Ses izi, altyazı (birincil + çift altyazı + harici URL + gecikme + görünüm),
-/// canlı tampon profili, gece modu (`dynaudnorm`), ekran oranı ve oynatma hızı menüsü.
+/// canlı tampon profili, Android oynatıcı motoru, gece modu (`dynaudnorm`), ekran oranı ve oynatma hızı menüsü.
 Future<void> showPlayerComfortSheet({
   required BuildContext context,
   required AppController controller,
-  required Player player,
+  Player? player,
+  AndroidExoPlayerController? exoPlayer,
   required MediaItem currentItem,
   required EpisodeItem? currentEpisode,
   required bool isLive,
@@ -36,6 +41,7 @@ Future<void> showPlayerComfortSheet({
       return _PlayerComfortSheetBody(
         controller: controller,
         player: player,
+        exoPlayer: exoPlayer,
         currentItem: currentItem,
         currentEpisode: currentEpisode,
         isLive: isLive,
@@ -54,7 +60,8 @@ Future<void> showPlayerComfortSheet({
 
 class _PlayerComfortSheetBody extends StatefulWidget {
   final AppController controller;
-  final Player player;
+  final Player? player;
+  final AndroidExoPlayerController? exoPlayer;
   final MediaItem currentItem;
   final EpisodeItem? currentEpisode;
   final bool isLive;
@@ -70,6 +77,7 @@ class _PlayerComfortSheetBody extends StatefulWidget {
   const _PlayerComfortSheetBody({
     required this.controller,
     required this.player,
+    required this.exoPlayer,
     required this.currentItem,
     required this.currentEpisode,
     required this.isLive,
@@ -121,9 +129,18 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
     );
     final path = file?.path;
     if (path == null || path.isEmpty) return;
-    await widget.player.setSubtitleTrack(
-      SubtitleTrack.uri(Uri.file(path).toString(), title: 'Yerel Altyazı'),
-    );
+    final fileUri = Uri.file(path).toString();
+    if (widget.exoPlayer != null) {
+      await widget.exoPlayer!.selectSubtitleTrack(
+        'ext',
+        externalUri: fileUri,
+        language: 'tr',
+      );
+    } else if (widget.player != null) {
+      await widget.player!.setSubtitleTrack(
+        SubtitleTrack.uri(fileUri, title: 'Yerel Altyazı'),
+      );
+    }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Yerel altyazı dosyası yüklendi.')),
@@ -135,13 +152,21 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
   Future<void> _loadRemoteSubtitle(SubtitleSearchResult sub) async {
     final uri = sub.resolvedUri;
     if (uri == null || uri.isEmpty) return;
-    await widget.player.setSubtitleTrack(
-      SubtitleTrack.uri(
-        uri,
-        title: '${sub.language} • ${sub.releaseName}',
+    if (widget.exoPlayer != null) {
+      await widget.exoPlayer!.selectSubtitleTrack(
+        'ext',
+        externalUri: uri,
         language: sub.language.toLowerCase(),
-      ),
-    );
+      );
+    } else if (widget.player != null) {
+      await widget.player!.setSubtitleTrack(
+        SubtitleTrack.uri(
+          uri,
+          title: '${sub.language} • ${sub.releaseName}',
+          language: sub.language.toLowerCase(),
+        ),
+      );
+    }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -244,13 +269,22 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                                   final path = await widget
                                       .controller.metadataService
                                       .downloadOpenSubtitleFile(sub);
-                                  await widget.player.setSubtitleTrack(
-                                    SubtitleTrack.uri(
-                                      Uri.file(path).toString(),
-                                      title:
-                                          '${sub.language} (${sub.releaseName})',
-                                    ),
-                                  );
+                                  final dlUri = Uri.file(path).toString();
+                                  if (widget.exoPlayer != null) {
+                                    await widget.exoPlayer!.selectSubtitleTrack(
+                                      'ext',
+                                      externalUri: dlUri,
+                                      language: sub.language.toLowerCase(),
+                                    );
+                                  } else if (widget.player != null) {
+                                    await widget.player!.setSubtitleTrack(
+                                      SubtitleTrack.uri(
+                                        dlUri,
+                                        title:
+                                            '${sub.language} (${sub.releaseName})',
+                                      ),
+                                    );
+                                  }
                                   if (mounted) {
                                     ScaffoldMessenger.of(context).showSnackBar(
                                       SnackBar(
@@ -291,14 +325,27 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
 
   @override
   Widget build(BuildContext context) {
-    final audioTracks = widget.player.state.tracks.audio
-        .where((t) => t.id != 'no' && t.id != 'auto')
-        .toList();
-    final subTracks = widget.player.state.tracks.subtitle
-        .where((t) => t.id != 'no' && t.id != 'auto')
-        .toList();
-    final activeAudio = widget.player.state.track.audio;
-    final activeSub = widget.player.state.track.subtitle;
+    final isAndroidPlatform = !kIsWeb && Platform.isAndroid;
+    final exo = widget.exoPlayer;
+    final mpv = widget.player;
+    final mpvAudioTracks = mpv != null
+        ? mpv.state.tracks.audio
+            .where((t) => t.id != 'no' && t.id != 'auto')
+            .toList()
+        : const <AudioTrack>[];
+    final mpvSubTracks = mpv != null
+        ? mpv.state.tracks.subtitle
+            .where((t) => t.id != 'no' && t.id != 'auto')
+            .toList()
+        : const <SubtitleTrack>[];
+    final exoAudioTracks = exo?.tracks.audio ?? const <ExoTrackInfo>[];
+    final exoSubTracks = exo?.tracks.subtitle ?? const <ExoTrackInfo>[];
+    final activeMpvAudioId = mpv?.state.track.audio.id;
+    final activeMpvSubId = mpv?.state.track.subtitle.id ?? 'no';
+    final activeExoAudioId = exo?.tracks.selectedAudioId;
+    final activeExoSubId = exo?.tracks.selectedSubtitleId ?? 'no';
+    final hasAnyAudioTracks =
+        exo != null ? exoAudioTracks.isNotEmpty : mpvAudioTracks.isNotEmpty;
     final remoteSubs =
         _remoteSubtitles.where((s) => s.resolvedUri != null).toList();
 
@@ -339,6 +386,43 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                     ],
                   ),
                   const SizedBox(height: 10),
+
+                  // 0. Android Oynatıcı Motoru (ExoPlayer Media3 / libmpv Yedek)
+                  if (isAndroidPlatform) ...[
+                    const Text(
+                      'Oynatıcı Motoru',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: AndroidPlayerEngine.values.map((engine) {
+                        return ChoiceChip(
+                          label: Text(engine.label),
+                          tooltip: engine.description,
+                          selected: _prefs.androidPlayerEngine == engine,
+                          onSelected: (_) => _updatePrefs(
+                            _prefs.copyWith(androidPlayerEngine: engine),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        _prefs.androidPlayerEngine.description,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AuraColors.textSecondary,
+                        ),
+                      ),
+                    ),
+                    const Divider(height: 24),
+                  ],
 
                   // 1. Canlı Yayın Akış Formatı & Tampon Profili
                   if (widget.isLive) ...[
@@ -489,7 +573,7 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                   ),
 
                   // 3. Ses İzi
-                  if (audioTracks.isNotEmpty) ...[
+                  if (hasAnyAudioTracks) ...[
                     const Divider(height: 22),
                     const Text(
                       'Ses İzi (Dublaj / Orijinal)',
@@ -502,21 +586,37 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
-                      children: audioTracks.map((track) {
-                        final label = _trackLabel(
-                          title: track.title,
-                          language: track.language,
-                          fallback: 'Ses #${track.id}',
-                        );
-                        return ChoiceChip(
-                          label: Text(label),
-                          selected: activeAudio.id == track.id,
-                          onSelected: (_) async {
-                            await widget.player.setAudioTrack(track);
-                            if (mounted) setState(() {});
-                          },
-                        );
-                      }).toList(),
+                      children: exo != null
+                          ? exoAudioTracks.map((track) {
+                              final label = _trackLabel(
+                                title: track.title,
+                                language: track.language,
+                                fallback: 'Ses #${track.id}',
+                              );
+                              return ChoiceChip(
+                                label: Text(label),
+                                selected: activeExoAudioId == track.id,
+                                onSelected: (_) async {
+                                  await exo.selectAudioTrack(track.id);
+                                  if (mounted) setState(() {});
+                                },
+                              );
+                            }).toList()
+                          : mpvAudioTracks.map((track) {
+                              final label = _trackLabel(
+                                title: track.title,
+                                language: track.language,
+                                fallback: 'Ses #${track.id}',
+                              );
+                              return ChoiceChip(
+                                label: Text(label),
+                                selected: activeMpvAudioId == track.id,
+                                onSelected: (_) async {
+                                  await mpv?.setAudioTrack(track);
+                                  if (mounted) setState(() {});
+                                },
+                              );
+                            }).toList(),
                     ),
                   ],
 
@@ -561,28 +661,50 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                     children: [
                       ChoiceChip(
                         label: const Text('Kapalı'),
-                        selected: activeSub.id == 'no',
+                        selected: exo != null
+                            ? activeExoSubId == 'no'
+                            : activeMpvSubId == 'no',
                         onSelected: (_) async {
-                          await widget.player
-                              .setSubtitleTrack(SubtitleTrack.no());
+                          if (exo != null) {
+                            await exo.selectSubtitleTrack('no');
+                          } else {
+                            await mpv?.setSubtitleTrack(SubtitleTrack.no());
+                          }
                           if (mounted) setState(() {});
                         },
                       ),
-                      ...subTracks.map((track) {
-                        final label = _trackLabel(
-                          title: track.title,
-                          language: track.language,
-                          fallback: 'Altyazı #${track.id}',
-                        );
-                        return ChoiceChip(
-                          label: Text(label),
-                          selected: activeSub.id == track.id,
-                          onSelected: (_) async {
-                            await widget.player.setSubtitleTrack(track);
-                            if (mounted) setState(() {});
-                          },
-                        );
-                      }),
+                      if (exo != null)
+                        ...exoSubTracks.map((track) {
+                          final label = _trackLabel(
+                            title: track.title,
+                            language: track.language,
+                            fallback: 'Altyazı #${track.id}',
+                          );
+                          return ChoiceChip(
+                            label: Text(label),
+                            selected: activeExoSubId == track.id,
+                            onSelected: (_) async {
+                              await exo.selectSubtitleTrack(track.id);
+                              if (mounted) setState(() {});
+                            },
+                          );
+                        })
+                      else
+                        ...mpvSubTracks.map((track) {
+                          final label = _trackLabel(
+                            title: track.title,
+                            language: track.language,
+                            fallback: 'Altyazı #${track.id}',
+                          );
+                          return ChoiceChip(
+                            label: Text(label),
+                            selected: activeMpvSubId == track.id,
+                            onSelected: (_) async {
+                              await mpv?.setSubtitleTrack(track);
+                              if (mounted) setState(() {});
+                            },
+                          );
+                        }),
                     ],
                   ),
 
@@ -611,8 +733,8 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                     ),
                   ],
 
-                  // Çift Altyazı (secondary-sid)
-                  if (subTracks.isNotEmpty) ...[
+                  // Çift Altyazı (secondary-sid — yalnızca libmpv)
+                  if (exo == null && mpvSubTracks.isNotEmpty) ...[
                     const SizedBox(height: 12),
                     const Text(
                       'Çift Altyazı (2. Altyazı İzi)',
@@ -636,7 +758,7 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                             await widget.onSecondarySubtitleChanged(null);
                           },
                         ),
-                        ...subTracks.map((track) {
+                        ...mpvSubTracks.map((track) {
                           final label = _trackLabel(
                             title: track.title,
                             language: track.language,

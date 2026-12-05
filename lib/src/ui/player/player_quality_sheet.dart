@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 
 import '../../models/media_models.dart';
+import '../../services/android_exo_player.dart';
 import '../../services/playback_watchdog.dart';
 import '../theme/aura_theme.dart';
 
@@ -9,7 +10,8 @@ import '../theme/aura_theme.dart';
 /// `qualityVariants` geçişini tek menüde birleştiren kalite seçici.
 Future<void> showPlayerQualitySheet({
   required BuildContext context,
-  required Player player,
+  Player? player,
+  AndroidExoPlayerController? exoPlayer,
   required String activeStreamUrl,
   List<DownloadQualityOption>? qualityVariants,
   required Future<void> Function(
@@ -27,6 +29,7 @@ Future<void> showPlayerQualitySheet({
     builder: (ctx) {
       return _PlayerQualitySheetBody(
         player: player,
+        exoPlayer: exoPlayer,
         activeStreamUrl: activeStreamUrl,
         qualityVariants: qualityVariants ?? const [],
         onSelectVariant: onSelectVariant,
@@ -36,7 +39,8 @@ Future<void> showPlayerQualitySheet({
 }
 
 class _PlayerQualitySheetBody extends StatefulWidget {
-  final Player player;
+  final Player? player;
+  final AndroidExoPlayerController? exoPlayer;
   final String activeStreamUrl;
   final List<DownloadQualityOption> qualityVariants;
   final Future<void> Function(
@@ -46,6 +50,7 @@ class _PlayerQualitySheetBody extends StatefulWidget {
 
   const _PlayerQualitySheetBody({
     required this.player,
+    required this.exoPlayer,
     required this.activeStreamUrl,
     required this.qualityVariants,
     required this.onSelectVariant,
@@ -59,11 +64,19 @@ class _PlayerQualitySheetBody extends StatefulWidget {
 class _PlayerQualitySheetBodyState extends State<_PlayerQualitySheetBody> {
   @override
   Widget build(BuildContext context) {
-    final adaptiveTracks =
-        PlaybackWatchdog.selectableVideoTracks(widget.player.state.tracks.video);
-    final activeVideoTrack = widget.player.state.track.video;
+    final exo = widget.exoPlayer;
+    final mpv = widget.player;
+    final mpvAdaptiveTracks = mpv != null
+        ? PlaybackWatchdog.selectableVideoTracks(mpv.state.tracks.video)
+        : const <VideoTrack>[];
+    final exoAdaptiveTracks = exo?.tracks.video ?? const <ExoTrackInfo>[];
+    final activeVideoId = exo != null
+        ? exo.tracks.selectedVideoId
+        : (mpv?.state.track.video.id ?? 'auto');
     final hasVariants = widget.qualityVariants.length > 1;
-    final hasAdaptive = adaptiveTracks.length > 1;
+    final adaptiveCount =
+        exo != null ? exoAdaptiveTracks.length : mpvAdaptiveTracks.length;
+    final hasAdaptive = adaptiveCount > 1;
 
     return SafeArea(
       child: FocusTraversalGroup(
@@ -104,7 +117,7 @@ class _PlayerQualitySheetBodyState extends State<_PlayerQualitySheetBody> {
                   const SizedBox(height: 8),
 
                   // Mod A: HLS / DASH Çoklu Video İzi (Anlık geçiş)
-                  if (adaptiveTracks.isNotEmpty) ...[
+                  if (adaptiveCount > 0) ...[
                     Text(
                       hasAdaptive
                           ? 'Akış Kalitesi (Anlık Geçiş)'
@@ -118,36 +131,58 @@ class _PlayerQualitySheetBodyState extends State<_PlayerQualitySheetBody> {
                     const SizedBox(height: 8),
                     _QualityTile(
                       autofocus: !hasVariants &&
-                          (activeVideoTrack.id == 'auto' || !hasAdaptive),
+                          (activeVideoId == 'auto' || !hasAdaptive),
                       title: 'Otomatik (Auto)',
                       subtitle: 'Bağlantı hızına göre en uygun kalite',
-                      selected: activeVideoTrack.id == 'auto',
+                      selected: activeVideoId == 'auto',
                       onTap: () async {
-                        await widget.player.setVideoTrack(VideoTrack.auto());
+                        if (exo != null) {
+                          await exo.selectVideoTrack('auto');
+                        } else {
+                          await mpv?.setVideoTrack(VideoTrack.auto());
+                        }
                         if (mounted) setState(() {});
                         if (context.mounted) Navigator.of(context).pop();
                       },
                     ),
-                    for (final track in adaptiveTracks)
-                      _QualityTile(
-                        autofocus: !hasVariants &&
-                            activeVideoTrack.id == track.id,
-                        title: PlaybackWatchdog.formatVideoTrackLabel(track),
-                        subtitle: (track.w != null && track.h != null)
-                            ? '${track.w}×${track.h}'
-                            : null,
-                        selected: activeVideoTrack.id == track.id,
-                        onTap: () async {
-                          await widget.player.setVideoTrack(track);
-                          if (mounted) setState(() {});
-                          if (context.mounted) Navigator.of(context).pop();
-                        },
-                      ),
+                    if (exo != null)
+                      for (final track in exoAdaptiveTracks)
+                        _QualityTile(
+                          autofocus:
+                              !hasVariants && activeVideoId == track.id,
+                          title: track.formattedVideoLabel,
+                          subtitle:
+                              (track.width != null && track.height != null)
+                                  ? '${track.width}×${track.height}'
+                                  : null,
+                          selected: activeVideoId == track.id,
+                          onTap: () async {
+                            await exo.selectVideoTrack(track.id);
+                            if (mounted) setState(() {});
+                            if (context.mounted) Navigator.of(context).pop();
+                          },
+                        )
+                    else
+                      for (final track in mpvAdaptiveTracks)
+                        _QualityTile(
+                          autofocus:
+                              !hasVariants && activeVideoId == track.id,
+                          title: PlaybackWatchdog.formatVideoTrackLabel(track),
+                          subtitle: (track.w != null && track.h != null)
+                              ? '${track.w}×${track.h}'
+                              : null,
+                          selected: activeVideoId == track.id,
+                          onTap: () async {
+                            await mpv?.setVideoTrack(track);
+                            if (mounted) setState(() {});
+                            if (context.mounted) Navigator.of(context).pop();
+                          },
+                        ),
                   ],
 
                   // Mod B: Çoklu URL Kalite Varyantları (Kaldığı saniyeyi koruyarak geçiş)
                   if (hasVariants) ...[
-                    if (adaptiveTracks.isNotEmpty) const Divider(height: 24),
+                    if (adaptiveCount > 0) const Divider(height: 24),
                     const Text(
                       'Kaynak Kalite Seçenekleri (Kaldığın Saniye Korunur)',
                       style: TextStyle(
@@ -168,7 +203,9 @@ class _PlayerQualitySheetBodyState extends State<_PlayerQualitySheetBody> {
                         ].join(' • '),
                         selected: opt.url == widget.activeStreamUrl,
                         onTap: () async {
-                          final resumePos = widget.player.state.position;
+                          final resumePos = exo != null
+                              ? exo.position
+                              : (mpv?.state.position ?? Duration.zero);
                           Navigator.of(context).pop();
                           if (opt.url != widget.activeStreamUrl) {
                             await widget.onSelectVariant(opt, resumePos);
@@ -177,7 +214,7 @@ class _PlayerQualitySheetBodyState extends State<_PlayerQualitySheetBody> {
                       ),
                   ],
 
-                  if (adaptiveTracks.isEmpty && !hasVariants)
+                  if (adaptiveCount == 0 && !hasVariants)
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 12),
                       child: Text(

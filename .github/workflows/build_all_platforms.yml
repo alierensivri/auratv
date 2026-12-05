@@ -279,8 +279,8 @@ jobs:
       - name: Update Latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.5
-          name: "AuraTV v1.3.5 (Kanal Bazlı Format Hafızası, Windows HQ Ölçekleme & Kalıcı Android İmzası • PC + Telefon + Google TV)"
+          tag_name: v1.3.6
+          name: "AuraTV v1.3.6 (Android Media3 ExoPlayer Motoru + libmpv Yedeği, Kanal Bazlı Format Hafızası & Windows HQ • PC + Telefon + Google TV)"
           make_latest: true
           files: |
             apk_dist/AuraTV-Phone-and-GoogleTV.apk

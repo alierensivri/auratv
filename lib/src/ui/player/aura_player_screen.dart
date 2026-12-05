@@ -8,6 +8,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../models/media_models.dart';
+import '../../services/android_exo_player.dart';
 import '../../services/lan_remote_control_service.dart';
 import '../../services/lan_stream_relay_service.dart';
 import '../../services/playback_watchdog.dart';
@@ -47,8 +48,9 @@ class AuraPlayerScreen extends StatefulWidget {
 }
 
 class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
-  late final Player _player;
-  late final VideoController _videoController;
+  Player? _mpvPlayer;
+  VideoController? _videoController;
+  AndroidExoPlayerController? _exoController;
   late final PlaybackWatchdog _watchdog;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
 
@@ -59,6 +61,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   StreamSubscription<PlayerLog>? _logSub;
   StreamSubscription<int?>? _videoWidthSub;
   StreamSubscription<int?>? _videoHeightSub;
+  StreamSubscription<Duration>? _exoPosSub;
+  StreamSubscription<bool>? _exoPlayingSub;
+  StreamSubscription<bool>? _exoBufferingSub;
+  StreamSubscription<String>? _exoErrSub;
+  StreamSubscription<int?>? _exoWidthSub;
+  StreamSubscription<int?>? _exoHeightSub;
   Timer? _hideControlsTimer;
   Timer? _progressSaveTimer;
   Timer? _relayFollowTimer;
@@ -96,6 +104,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   bool _hasOpenedAnyMedia = false;
   bool _didAutoSwFallback = false;
   bool _runtimeSwFallback = false;
+  bool _didAutoMpvFallback = false;
+  bool _runtimeMpvFallback = false;
   bool _didSilentLiveFormatSwap = false;
   bool _isSwappingLiveFormat = false;
   String _lastUpstreamLiveUrl = '';
@@ -106,6 +116,85 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   String? _lastErrorDetail;
   String? _lastLogError;
   String? _playbackExhaustedError;
+
+  bool get _isAndroidPlatform => !kIsWeb && Platform.isAndroid;
+
+  bool get _shouldUseExoEngine =>
+      _isAndroidPlatform &&
+      !_runtimeMpvFallback &&
+      _comfortPrefs.androidPlayerEngine == AndroidPlayerEngine.exoPlayer;
+
+  bool get _isExoActive => _exoController != null && _shouldUseExoEngine;
+
+  bool get _activeIsPlaying => _isExoActive
+      ? _exoController!.playing
+      : (_mpvPlayer?.state.playing ?? false);
+
+  Duration get _activePosition => _isExoActive
+      ? _exoController!.position
+      : (_mpvPlayer?.state.position ?? Duration.zero);
+
+  Duration get _activeDuration => _isExoActive
+      ? _exoController!.duration
+      : (_mpvPlayer?.state.duration ?? Duration.zero);
+
+  double get _activeVolume => _isExoActive
+      ? _exoController!.volume
+      : (_mpvPlayer?.state.volume ?? 100.0);
+
+  Stream<bool> get _activePlayingStream => _isExoActive
+      ? _exoController!.playingStream
+      : (_mpvPlayer?.stream.playing ?? const Stream<bool>.empty());
+
+  Stream<Duration> get _activePositionStream => _isExoActive
+      ? _exoController!.positionStream
+      : (_mpvPlayer?.stream.position ?? const Stream<Duration>.empty());
+
+  Stream<double> get _activeVolumeStream => _isExoActive
+      ? _exoController!.volumeStream
+      : (_mpvPlayer?.stream.volume ?? const Stream<double>.empty());
+
+  Future<void> _activePlayOrPause() async {
+    if (_isExoActive) {
+      await _exoController!.playOrPause();
+    } else {
+      await _mpvPlayer?.playOrPause();
+    }
+  }
+
+  Future<void> _activeStop() async {
+    if (_isExoActive) {
+      await _exoController!.stop();
+    } else {
+      await _mpvPlayer?.stop();
+    }
+  }
+
+  Future<void> _activeSeek(Duration target) async {
+    final safeTarget = target.isNegative ? Duration.zero : target;
+    if (_isExoActive) {
+      await _exoController!.seek(safeTarget);
+    } else {
+      await _mpvPlayer?.seek(safeTarget);
+    }
+  }
+
+  Future<void> _activeSetVolume(double vol) async {
+    final clamped = vol.clamp(0.0, 100.0);
+    if (_isExoActive) {
+      await _exoController!.setVolume(clamped);
+    } else {
+      await _mpvPlayer?.setVolume(clamped);
+    }
+  }
+
+  Future<void> _activeSetRate(double speed) async {
+    if (_isExoActive) {
+      await _exoController!.setRate(speed);
+    } else {
+      await _mpvPlayer?.setRate(speed);
+    }
+  }
 
   VideoDecoderMode get _effectiveDecoderMode =>
       (_runtimeSwFallback || _comfortPrefs.decoderMode == VideoDecoderMode.software)
@@ -124,8 +213,10 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   }
 
   String _buildStreamTechBadgeText() {
-    final w = _videoWidth ?? _player.state.width;
-    final h = _videoHeight ?? _player.state.height;
+    final w = _videoWidth ??
+        (_isExoActive ? _exoController?.width : _mpvPlayer?.state.width);
+    final h = _videoHeight ??
+        (_isExoActive ? _exoController?.height : _mpvPlayer?.state.height);
     final bool isHw;
     if (_effectiveDecoderMode == VideoDecoderMode.software) {
       isHw = false;
@@ -157,6 +248,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       height: h,
       isHardwareDecoded: isHw,
       formatShortLabel: fmtShort,
+      customEngineLabel: _isExoActive ? 'EXO' : null,
     );
   }
 
@@ -169,23 +261,6 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _pendingSeekSeconds = widget.startPositionSeconds;
 
     final isLiveInitial = _currentItem.kind == MediaKind.live;
-    final isDesktopWindows = !kIsWeb && Platform.isWindows;
-    _player = Player(
-      configuration: PlayerConfiguration(
-        title: 'AuraTV Player',
-        logLevel: MPVLogLevel.warn,
-        // FHD/UHD (HEVC 50fps) canlı yayınlar ve yüksek bit hızlı VOD için geniş bellek tamponu
-        bufferSize: (isDesktopWindows || !isLiveInitial)
-            ? 32 * 1024 * 1024
-            : 16 * 1024 * 1024,
-      ),
-    );
-    _videoController = VideoController(
-      _player,
-      configuration: const VideoControllerConfiguration(
-        enableHardwareAcceleration: true,
-      ),
-    );
 
     _watchdog = PlaybackWatchdog(
       stallThreshold: const Duration(seconds: 12),
@@ -206,13 +281,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       onExhausted: _handleWatchdogExhausted,
     );
 
-    _playingSub = _player.stream.playing.listen(_handlePlayingChanged);
-    _bufferingSub = _player.stream.buffering.listen(_watchdog.onBufferingChanged);
-    _posSub = _player.stream.position.listen(_handlePositionUpdate);
-    _errSub = _player.stream.error.listen(_handlePlayerError);
-    _logSub = _player.stream.log.listen(_handlePlayerLog);
-    _videoWidthSub = _player.stream.width.listen(_handleVideoWidthChanged);
-    _videoHeightSub = _player.stream.height.listen(_handleVideoHeightChanged);
+    // Windows masaüstünde mevcut media_kit (libmpv) motorunu doğrudan başlat;
+    // Android ve Google TV'de tercih yüklendikten sonra ExoPlayer (veya libmpv) başlatılır.
+    if (!_isAndroidPlatform) {
+      _ensureMpvEngineCreated(isLiveInitial: isLiveInitial);
+    }
 
     _lanRemoteBridge = LanRemoteActivePlayerBridge(
       getStatus: _buildRemoteStatus,
@@ -231,11 +304,98 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _scheduleControlsAutoHide();
   }
 
+  void _ensureMpvEngineCreated({required bool isLiveInitial}) {
+    if (_mpvPlayer != null) return;
+    final isDesktopWindows = !kIsWeb && Platform.isWindows;
+    final player = Player(
+      configuration: PlayerConfiguration(
+        title: 'AuraTV Player',
+        logLevel: MPVLogLevel.warn,
+        bufferSize: (isDesktopWindows || !isLiveInitial)
+            ? 32 * 1024 * 1024
+            : 16 * 1024 * 1024,
+      ),
+    );
+    final vc = VideoController(
+      player,
+      configuration: const VideoControllerConfiguration(
+        enableHardwareAcceleration: true,
+      ),
+    );
+    _mpvPlayer = player;
+    _videoController = vc;
+
+    _playingSub = player.stream.playing.listen(_handlePlayingChanged);
+    _bufferingSub =
+        player.stream.buffering.listen(_watchdog.onBufferingChanged);
+    _posSub = player.stream.position.listen(_handlePositionUpdate);
+    _errSub = player.stream.error.listen(_handlePlayerError);
+    _logSub = player.stream.log.listen(_handlePlayerLog);
+    _videoWidthSub = player.stream.width.listen(_handleVideoWidthChanged);
+    _videoHeightSub = player.stream.height.listen(_handleVideoHeightChanged);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _ensureExoEngineCreated({required bool isLive}) async {
+    if (_exoController != null && !_exoController!.isDisposed) {
+      if (_exoController!.textureId != null) return;
+    }
+    await _disposeExoEngineOnly();
+    final exo = AndroidExoPlayerController();
+    _exoController = exo;
+    _exoPlayingSub = exo.playingStream.listen(_handlePlayingChanged);
+    _exoBufferingSub =
+        exo.bufferingStream.listen(_watchdog.onBufferingChanged);
+    _exoPosSub = exo.positionStream.listen(_handlePositionUpdate);
+    _exoErrSub = exo.errorStream.listen(_handlePlayerError);
+    _exoWidthSub = exo.widthStream.listen(_handleVideoWidthChanged);
+    _exoHeightSub = exo.heightStream.listen(_handleVideoHeightChanged);
+    await exo.initialize(
+      isLive: isLive,
+      stableBuffer: _comfortPrefs.liveBufferProfile == LiveBufferProfile.stable,
+    );
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _disposeExoEngineOnly() async {
+    await _exoPosSub?.cancel();
+    await _exoPlayingSub?.cancel();
+    await _exoBufferingSub?.cancel();
+    await _exoErrSub?.cancel();
+    await _exoWidthSub?.cancel();
+    await _exoHeightSub?.cancel();
+    _exoPosSub = null;
+    _exoPlayingSub = null;
+    _exoBufferingSub = null;
+    _exoErrSub = null;
+    _exoWidthSub = null;
+    _exoHeightSub = null;
+    final prev = _exoController;
+    _exoController = null;
+    if (prev != null) {
+      await prev.disposeController();
+    }
+  }
+
   Future<void> _initializePrefsAndStart(
     String initialUrl, {
     required bool isLive,
   }) async {
     await _loadAndApplyComfortPrefs(isLive: isLive);
+    if (!mounted) return;
+    if (_shouldUseExoEngine) {
+      try {
+        await _ensureExoEngineCreated(isLive: isLive);
+      } catch (_) {
+        _runtimeMpvFallback = true;
+        _ensureMpvEngineCreated(isLiveInitial: isLive);
+      }
+    } else {
+      _ensureMpvEngineCreated(isLiveInitial: isLive);
+      if (_mpvPlayer != null) {
+        await _comfortPrefs.applyToPlayer(_mpvPlayer!, isLive: isLive);
+      }
+    }
     if (!mounted) return;
     await _startPlayback(initialUrl);
   }
@@ -330,11 +490,16 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       if (mounted) {
         setState(() {
           _videoWidth = width;
-          _videoHeight = _player.state.height ?? _videoHeight;
+          _videoHeight = (_isExoActive
+                  ? _exoController?.height
+                  : _mpvPlayer?.state.height) ??
+              _videoHeight;
           _playbackExhaustedError = null;
         });
       }
-      unawaited(_refreshActiveHwdecProperty());
+      if (!_isExoActive) {
+        unawaited(_refreshActiveHwdecProperty());
+      }
       if (_currentItem.kind == MediaKind.live && _joinedRelay == null) {
         final refUrl = _lastUpstreamLiveUrl.isNotEmpty
             ? _lastUpstreamLiveUrl
@@ -355,7 +520,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   Future<void> _refreshActiveHwdecProperty() async {
     try {
-      final platform = _player.platform;
+      final platform = _mpvPlayer?.platform;
       if (platform is NativePlayer) {
         final val = await platform.getProperty('hwdec-current');
         if (mounted && val != _activeHwdecName) {
@@ -400,6 +565,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       }
     }
     if (!kIsWeb &&
+        !_isExoActive &&
         _effectiveDecoderMode == VideoDecoderMode.auto &&
         !_didAutoSwFallback &&
         _activeStreamUrl.isNotEmpty) {
@@ -517,6 +683,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   void _armAndroidBlackScreenTimer() {
     _blackScreenTimer?.cancel();
     if (kIsWeb ||
+        _isExoActive ||
         _effectiveDecoderMode != VideoDecoderMode.auto ||
         _didAutoSwFallback ||
         _activeStreamUrl.isEmpty) {
@@ -525,7 +692,10 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     // 8 saniye içinde video karesi gelmezse veya yalnızca ses gelip görüntü yoksa
     // otomatik olarak yazılımsal çözücüye (hwdec=no) geçip akışı 1 kez yeniden aç.
     _blackScreenTimer = Timer(const Duration(seconds: 8), () {
+      final mpv = _mpvPlayer;
       if (!mounted ||
+          mpv == null ||
+          _isExoActive ||
           _hasRenderedVideoFrame ||
           _didAutoSwFallback ||
           _activeStreamUrl.isEmpty ||
@@ -533,9 +703,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           _playbackExhaustedError != null) {
         return;
       }
-      final hasAudioOnly = _player.state.playing &&
-          (_player.state.position > Duration.zero ||
-              _player.state.tracks.audio.length > 1);
+      final hasAudioOnly = mpv.state.playing &&
+          (mpv.state.position > Duration.zero ||
+              mpv.state.tracks.audio.length > 1);
       if (Platform.isAndroid || hasAudioOnly) {
         unawaited(_triggerAndroidSoftwareDecoderFallback());
       }
@@ -560,6 +730,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   void _handleWatchdogExhausted() {
     if (!mounted) return;
+    // Android / Google TV'de ExoPlayer her iki formatı da deneyip açamadıysa
+    // hata ekranına düşmeden 1 kez otomatik yedek libmpv motoruna geç.
+    if (_isAndroidPlatform && _isExoActive && !_didAutoMpvFallback) {
+      unawaited(_triggerAndroidLibmpvFallback());
+      return;
+    }
     unawaited(() async {
       final tunnels = await PlaybackWatchdog.detectActiveVpnTunnelNames();
       if (!mounted) return;
@@ -576,15 +752,51 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     }());
   }
 
+  Future<void> _triggerAndroidLibmpvFallback() async {
+    if (_didAutoMpvFallback || !mounted) return;
+    _didAutoMpvFallback = true;
+    _runtimeMpvFallback = true;
+    _liveFormatSwapTimer?.cancel();
+    _blackScreenTimer?.cancel();
+    _watchdog.stopMonitoring();
+    _pendingSeekSeconds = _activePosition.inSeconds;
+
+    await _disposeExoEngineOnly();
+    await Future<void>.delayed(const Duration(milliseconds: 220));
+    if (!mounted) return;
+
+    final isLive = _currentItem.kind == MediaKind.live;
+    _ensureMpvEngineCreated(isLiveInitial: isLive);
+    if (_mpvPlayer != null) {
+      await _comfortPrefs.applyToPlayer(_mpvPlayer!, isLive: isLive);
+    }
+    _showBannerMessage(
+      'ExoPlayer yayını açamadı, yedek libmpv motoru ile deneniyor...',
+    );
+    final baseTarget = _currentEpisode?.directUrl ??
+        _currentItem.directStreamUrl ??
+        widget.streamUrl;
+    await _startPlayback(baseTarget);
+  }
+
   Future<void> _loadAndApplyComfortPrefs({required bool isLive}) async {
     final loaded = await PlayerComfortPrefs.load(widget.controller.vault);
     if (!mounted) return;
-    setState(() => _comfortPrefs = loaded);
+    setState(() {
+      _comfortPrefs = loaded;
+      _runtimeMpvFallback =
+          loaded.androidPlayerEngine == AndroidPlayerEngine.libmpv;
+    });
     _videoKey.currentState?.setSubtitleViewPadding(loaded.subtitleViewPadding());
-    await loaded.applyToPlayer(_player, isLive: isLive);
+    if (_mpvPlayer != null) {
+      await loaded.applyToPlayer(_mpvPlayer!, isLive: isLive);
+    }
   }
 
   Future<void> _applyAndSaveComfortPrefs(PlayerComfortPrefs next) async {
+    final engineChanged =
+        _isAndroidPlatform &&
+            next.androidPlayerEngine != _comfortPrefs.androidPlayerEngine;
     final decoderChanged = next.decoderMode != _comfortPrefs.decoderMode;
     final liveFormatChanged =
         next.liveStreamFormat != _comfortPrefs.liveStreamFormat;
@@ -598,6 +810,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     if (mounted) {
       setState(() {
         _comfortPrefs = updated;
+        if (engineChanged) {
+          _runtimeMpvFallback =
+              updated.androidPlayerEngine == AndroidPlayerEngine.libmpv;
+          _didAutoMpvFallback = false;
+        }
         if (decoderChanged) {
           _runtimeSwFallback =
               updated.decoderMode == VideoDecoderMode.software;
@@ -607,14 +824,48 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _videoKey.currentState?.setSubtitleViewPadding(
       updated.subtitleViewPadding(),
     );
-    await updated.applyDecoderMode(_player, overrideMode: _effectiveDecoderMode);
-    await updated.applyLiveBufferProfile(
-      _player,
-      isLive: _currentItem.kind == MediaKind.live,
-    );
-    await updated.applySubtitleAppearance(_player);
-    await updated.applyNightModeAudio(_player);
     await updated.save(widget.controller.vault);
+
+    if (engineChanged) {
+      final isLive = _currentItem.kind == MediaKind.live;
+      if (!isLive) {
+        _pendingSeekSeconds = _activePosition.inSeconds;
+      }
+      if (updated.androidPlayerEngine == AndroidPlayerEngine.exoPlayer) {
+        try {
+          await _mpvPlayer?.stop();
+        } catch (_) {}
+        await Future<void>.delayed(const Duration(milliseconds: 220));
+        await _ensureExoEngineCreated(isLive: isLive);
+      } else {
+        await _disposeExoEngineOnly();
+        await Future<void>.delayed(const Duration(milliseconds: 220));
+        _ensureMpvEngineCreated(isLiveInitial: isLive);
+        if (_mpvPlayer != null) {
+          await updated.applyToPlayer(_mpvPlayer!, isLive: isLive);
+        }
+      }
+      if (!mounted) return;
+      final baseTarget = _currentEpisode?.directUrl ??
+          _currentItem.directStreamUrl ??
+          widget.streamUrl;
+      await _startPlayback(baseTarget);
+      return;
+    }
+
+    if (_mpvPlayer != null) {
+      await updated.applyDecoderMode(
+        _mpvPlayer!,
+        overrideMode: _effectiveDecoderMode,
+      );
+      await updated.applyLiveBufferProfile(
+        _mpvPlayer!,
+        isLive: _currentItem.kind == MediaKind.live,
+      );
+      await updated.applySubtitleAppearance(_mpvPlayer!);
+      await updated.applyNightModeAudio(_mpvPlayer!);
+    }
+
     if (liveFormatChanged &&
         _currentItem.kind == MediaKind.live &&
         _joinedRelay == null) {
@@ -622,7 +873,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       await _startPlayback(baseTarget, forcedFormat: updated.liveStreamFormat);
       return;
     }
-    if (decoderChanged && _activeStreamUrl.isNotEmpty) {
+    if (decoderChanged && !_isExoActive && _activeStreamUrl.isNotEmpty) {
       final isLocal = !_activeStreamUrl.startsWith('http://') &&
           !_activeStreamUrl.startsWith('https://');
       await _openSource(_activeStreamUrl, isLocal: isLocal, resetWatchdog: true);
@@ -654,9 +905,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   }
 
   double _currentProgressPercent() {
-    final dur = _player.state.duration.inSeconds;
+    final dur = _activeDuration.inSeconds;
     if (dur <= 0) return 0.0;
-    return ((_player.state.position.inSeconds / dur) * 100.0).clamp(0.0, 100.0);
+    return ((_activePosition.inSeconds / dur) * 100.0).clamp(0.0, 100.0);
   }
 
   void _handlePlayingChanged(bool playing) {
@@ -689,16 +940,16 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   LanRemotePlaybackStatus _buildRemoteStatus() {
     return LanRemotePlaybackStatus(
       hasActivePlayer: true,
-      playing: _player.state.playing,
+      playing: _activeIsPlaying,
       itemId: _currentItem.id,
       title: _currentItem.title,
       subtitle: _currentEpisode != null
           ? 'S${_currentEpisode!.seasonNumber}B${_currentEpisode!.episodeNumber} - ${_currentEpisode!.title}'
           : _currentItem.categoryName,
       kind: _currentItem.kind.name,
-      positionSeconds: _player.state.position.inSeconds,
-      durationSeconds: _player.state.duration.inSeconds,
-      volume: _player.state.volume,
+      positionSeconds: _activePosition.inSeconds,
+      durationSeconds: _activeDuration.inSeconds,
+      volume: _activeVolume,
     );
   }
 
@@ -720,7 +971,15 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       _nextEpisodePromptVisible = false;
       _nextEpisodePromptDismissed = false;
       _liveEpg = const [];
+      _didAutoMpvFallback = false;
+      _runtimeMpvFallback =
+          _comfortPrefs.androidPlayerEngine == AndroidPlayerEngine.libmpv;
     });
+    if (_shouldUseExoEngine) {
+      await _ensureExoEngineCreated(
+        isLive: mergedItem.kind == MediaKind.live,
+      );
+    }
     await _startPlayback(req.streamUrl);
     _loadLiveEpgIfNeeded();
     _showControlsTemporarily();
@@ -731,23 +990,23 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _showControlsTemporarily();
     switch (cmd.command) {
       case 'togglePlay':
-        await _player.playOrPause();
+        await _activePlayOrPause();
         break;
       case 'seekDelta':
         final delta = cmd.deltaSeconds ?? 0;
-        final dur = _player.state.duration;
-        var next = _player.state.position + Duration(seconds: delta);
+        final dur = _activeDuration;
+        var next = _activePosition + Duration(seconds: delta);
         if (next < Duration.zero) next = Duration.zero;
         if (dur > Duration.zero && next > dur) next = dur;
-        await _player.seek(next);
+        await _activeSeek(next);
         break;
       case 'seekTo':
         final sec = (cmd.positionSeconds ?? 0).clamp(0, 86400);
-        await _player.seek(Duration(seconds: sec));
+        await _activeSeek(Duration(seconds: sec));
         break;
       case 'setVolume':
         final vol = (cmd.volume ?? 100.0).clamp(0.0, 100.0);
-        await _player.setVolume(vol);
+        await _activeSetVolume(vol);
         break;
       case 'nextChannel':
         await _stepLiveChannel(1);
@@ -756,7 +1015,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         await _stepLiveChannel(-1);
         break;
       case 'stop':
-        await _player.stop();
+        await _activeStop();
         if (mounted) Navigator.of(context).maybePop();
         break;
     }
@@ -766,14 +1025,14 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _watchdog.onPositionChanged(pos);
 
     if (_pendingSeekSeconds > 3 &&
-        _player.state.duration.inSeconds > _pendingSeekSeconds) {
+        _activeDuration.inSeconds > _pendingSeekSeconds) {
       final target = _pendingSeekSeconds;
       _pendingSeekSeconds = 0;
-      _player.seek(Duration(seconds: target));
+      _activeSeek(Duration(seconds: target));
     }
 
     if (_currentItem.kind != MediaKind.live && !_traktStopped) {
-      final durSec = _player.state.duration.inSeconds;
+      final durSec = _activeDuration.inSeconds;
       if (durSec > 60) {
         final pct = (pos.inSeconds / durSec) * 100.0;
         if (pct >= 85.0) {
@@ -794,7 +1053,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         _nextEpisode != null &&
         !_nextEpisodePromptDismissed &&
         !_nextEpisodePromptVisible) {
-      final durSec = _player.state.duration.inSeconds;
+      final durSec = _activeDuration.inSeconds;
       final remaining = durSec - pos.inSeconds;
       if (durSec > 60 && remaining > 0 && remaining <= 45) {
         if (mounted) {
@@ -1037,7 +1296,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     setState(() {
       _currentItem = nextChannel;
       _liveEpg = const [];
+      _didAutoMpvFallback = false;
+      _runtimeMpvFallback =
+          _comfortPrefs.androidPlayerEngine == AndroidPlayerEngine.libmpv;
     });
+    if (_shouldUseExoEngine) {
+      await _ensureExoEngineCreated(isLive: true);
+    }
     await _startPlayback(streamUrl);
     _loadLiveEpgIfNeeded();
     _showControlsTemporarily();
@@ -1071,7 +1336,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     // kesin olarak kapatıp yeni isteği açmadan önce soketin serbest kalmasını sağla.
     if (_hasOpenedAnyMedia) {
       try {
-        await _player.stop();
+        await _activeStop();
         if (!isLocal) {
           await Future<void>.delayed(const Duration(milliseconds: 220));
         }
@@ -1103,16 +1368,71 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       mergedHeaders['User-Agent'] = _userAgentOverride!;
     }
 
+    String? initialSidecarUri;
+    if (isLocal) {
+      final dlTask = widget.controller.downloads.taskFor(_downloadKey);
+      final sidecar = PlaybackWatchdog.findLocalSidecarSubtitle(
+        videoFilePath: urlOrPath,
+        recordedSubtitlePath: dlTask?.localSubtitlePath,
+      );
+      if (sidecar != null) {
+        initialSidecarUri = Uri.file(sidecar).toString();
+      }
+    } else if (!_didApplyInitialTempSub &&
+        widget.initialTempSubtitlePath != null &&
+        widget.initialTempSubtitlePath!.isNotEmpty) {
+      _didApplyInitialTempSub = true;
+      initialSidecarUri = Uri.file(widget.initialTempSubtitlePath!).toString();
+    }
+
+    if (_shouldUseExoEngine) {
+      await _ensureExoEngineCreated(isLive: isLive);
+      final exo = _exoController;
+      if (exo != null) {
+        final seekMs = (!isLive && _pendingSeekSeconds > 3)
+            ? _pendingSeekSeconds * 1000
+            : 0;
+        if (seekMs > 0) {
+          _pendingSeekSeconds = 0;
+        }
+        _hasOpenedAnyMedia = true;
+        await exo.open(
+          url: cleanTarget,
+          headers: mergedHeaders,
+          isLive: isLive,
+          startPositionMs: seekMs,
+          externalSubtitleUri: initialSidecarUri,
+          externalSubtitleLang: 'tr',
+        );
+        if (!mounted) return;
+        if (resetWatchdog || startWatchdogAfterSwap) {
+          _watchdog.startMonitoring(
+            activeUrl: cleanTarget,
+            isLive: isLive,
+            isLocal: isLocal,
+            initialTriedTsFallback:
+                startWatchdogAfterSwap || _didSilentLiveFormatSwap,
+          );
+        }
+        if (!isLocal && isLive && _joinedRelay == null) {
+          _armLiveSilentFormatSwapTimer();
+        }
+        return;
+      }
+    }
+
+    _ensureMpvEngineCreated(isLiveInitial: isLive);
+    final mpv = _mpvPlayer!;
     await PlaybackWatchdog.applyNativeMpvNetworkProperties(
-      _player,
+      mpv,
       mergedHeaders: mergedHeaders,
       decoderMode: _effectiveDecoderMode,
       isLive: isLive,
       userAgentOverride: _userAgentOverride,
     );
-    await _comfortPrefs.applyLiveBufferProfile(_player, isLive: isLive);
+    await _comfortPrefs.applyLiveBufferProfile(mpv, isLive: isLive);
 
-    final extraHeaders = _player.platform is NativePlayer
+    final extraHeaders = mpv.platform is NativePlayer
         ? PlaybackWatchdog.stripUserAgentHeader(mergedHeaders)
         : mergedHeaders;
     final media = isLocal
@@ -1120,7 +1440,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         : Media(cleanTarget, httpHeaders: extraHeaders);
 
     _hasOpenedAnyMedia = true;
-    await _player.open(media);
+    await mpv.open(media);
     if (!mounted) return;
 
     if (resetWatchdog || startWatchdogAfterSwap) {
@@ -1138,30 +1458,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       _armAndroidBlackScreenTimer();
     }
 
-    if (isLocal) {
-      final dlTask = widget.controller.downloads.taskFor(_downloadKey);
-      final sidecar = PlaybackWatchdog.findLocalSidecarSubtitle(
-        videoFilePath: urlOrPath,
-        recordedSubtitlePath: dlTask?.localSubtitlePath,
-      );
-      if (sidecar != null) {
-        await _player.setSubtitleTrack(
-          SubtitleTrack.uri(
-            Uri.file(sidecar).toString(),
-            title: 'Yerel Yan Altyazı',
-          ),
-        );
-      }
-    }
-
-    if (!_didApplyInitialTempSub &&
-        widget.initialTempSubtitlePath != null &&
-        widget.initialTempSubtitlePath!.isNotEmpty) {
-      _didApplyInitialTempSub = true;
-      await _player.setSubtitleTrack(
+    if (initialSidecarUri != null) {
+      await mpv.setSubtitleTrack(
         SubtitleTrack.uri(
-          Uri.file(widget.initialTempSubtitlePath!).toString(),
-          title: 'Bulut Altyazı',
+          initialSidecarUri,
+          title: isLocal ? 'Yerel Yan Altyazı' : 'Bulut Altyazı',
         ),
       );
     }
@@ -1181,7 +1482,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   void _scheduleControlsAutoHide() {
     _hideControlsTimer?.cancel();
     _hideControlsTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _player.state.playing && !_channelDrawerOpen) {
+      if (mounted && _activeIsPlaying && !_channelDrawerOpen) {
         setState(() => _controlsVisible = false);
       }
     });
@@ -1209,8 +1510,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   Future<void> _persistCurrentProgress() async {
     if (_currentItem.kind == MediaKind.live) return;
-    final pos = _player.state.position.inSeconds;
-    final dur = _player.state.duration.inSeconds;
+    final pos = _activePosition.inSeconds;
+    final dur = _activeDuration.inSeconds;
     if (pos < 3 || dur <= 0) return;
     await widget.controller.recordWatchProgress(
       item: _currentItem,
@@ -1247,12 +1548,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   void _skipIntro() {
     if (_currentItem.kind == MediaKind.live) return;
-    final dur = _player.state.duration;
-    var target = _player.state.position + const Duration(seconds: 85);
+    final dur = _activeDuration;
+    var target = _activePosition + const Duration(seconds: 85);
     if (dur > const Duration(seconds: 2) && target >= dur) {
       target = dur - const Duration(seconds: 1);
     }
-    _player.seek(target);
+    _activeSeek(target);
     _showControlsTemporarily();
   }
 
@@ -1282,7 +1583,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _hideControlsTimer?.cancel();
     await showPlayerQualitySheet(
       context: context,
-      player: _player,
+      player: _isExoActive ? null : _mpvPlayer,
+      exoPlayer: _isExoActive ? _exoController : null,
       activeStreamUrl: _activeStreamUrl,
       qualityVariants: _activeQualityVariants,
       onSelectVariant: (variant, resumePos) async {
@@ -1301,7 +1603,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await showPlayerComfortSheet(
       context: context,
       controller: widget.controller,
-      player: _player,
+      player: _isExoActive ? null : _mpvPlayer,
+      exoPlayer: _isExoActive ? _exoController : null,
       currentItem: _currentItem,
       currentEpisode: _currentEpisode,
       isLive: _currentItem.kind == MediaKind.live,
@@ -1311,16 +1614,23 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       secondarySubtitleTrackId: _secondarySubTrackId,
       onPrefsChanged: _applyAndSaveComfortPrefs,
       onSpeedChanged: (spd) async {
-        await _player.setRate(spd);
+        await _activeSetRate(spd);
         if (mounted) setState(() => _playbackSpeed = spd);
       },
       onSubtitleDelayChanged: (delay) async {
         if (mounted) setState(() => _subtitleDelaySeconds = delay);
-        await PlaybackWatchdog.applySubtitleDelay(_player, delay);
+        if (_mpvPlayer != null) {
+          await PlaybackWatchdog.applySubtitleDelay(_mpvPlayer!, delay);
+        }
       },
       onSecondarySubtitleChanged: (trackId) async {
         if (mounted) setState(() => _secondarySubTrackId = trackId);
-        await PlaybackWatchdog.applySecondarySubtitleTrack(_player, trackId);
+        if (_mpvPlayer != null) {
+          await PlaybackWatchdog.applySecondarySubtitleTrack(
+            _mpvPlayer!,
+            trackId,
+          );
+        }
       },
     );
     _scheduleControlsAutoHide();
@@ -1359,7 +1669,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
             !_nextEpisodePromptVisible &&
             node.hasPrimaryFocus &&
             key == LogicalKeyboardKey.select)) {
-      _player.playOrPause();
+      _activePlayOrPause();
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.keyQ) {
@@ -1393,15 +1703,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       }
     } else {
       if (key == LogicalKeyboardKey.arrowRight) {
-        final target =
-            _player.state.position + const Duration(seconds: 10);
-        _player.seek(target);
+        final target = _activePosition + const Duration(seconds: 10);
+        _activeSeek(target);
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.arrowLeft) {
-        final target =
-            _player.state.position - const Duration(seconds: 10);
-        _player.seek(target.isNegative ? Duration.zero : target);
+        final target = _activePosition - const Duration(seconds: 10);
+        _activeSeek(target);
         return KeyEventResult.handled;
       }
     }
@@ -1462,17 +1770,30 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _logSub?.cancel();
     _videoWidthSub?.cancel();
     _videoHeightSub?.cancel();
+    _exoPosSub?.cancel();
+    _exoPlayingSub?.cancel();
+    _exoBufferingSub?.cancel();
+    _exoErrSub?.cancel();
+    _exoWidthSub?.cancel();
+    _exoHeightSub?.cancel();
     _watchdog.dispose();
     _channelSearchFocus.dispose();
     _channelSearchCtrl.dispose();
     final tempSub = widget.initialTempSubtitlePath;
     final ctrl = widget.controller;
-    final playerToDispose = _player;
+    final playerToDispose = _mpvPlayer;
+    final exoToDispose = _exoController;
+    _mpvPlayer = null;
+    _videoController = null;
+    _exoController = null;
     super.dispose();
-    // Windows dosya kilidi (PathAccessException) önlemi: libmpv tamamen kapandıktan sonra temizle
+    // Windows dosya kilidi (PathAccessException) ve Android ExoPlayer Surface sızıntısı önlemi
     unawaited(() async {
       try {
-        await playerToDispose.dispose();
+        await exoToDispose?.disposeController();
+      } catch (_) {}
+      try {
+        await playerToDispose?.dispose();
       } catch (_) {}
       if (tempSub != null && tempSub.isNotEmpty) {
         try {
@@ -1484,19 +1805,88 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     }());
   }
 
+  Widget _buildActiveVideoSurface() {
+    if (_isExoActive && _exoController != null) {
+      return ListenableBuilder(
+        listenable: _exoController!,
+        builder: (context, _) {
+          final texId = _exoController!.textureId;
+          if (texId == null) {
+            return const ColoredBox(color: Colors.black);
+          }
+          final vw = (_videoWidth ?? _exoController!.width ?? 1920).toDouble();
+          final vh =
+              (_videoHeight ?? _exoController!.height ?? 1080).toDouble();
+          final safeW = vw > 0 ? vw : 1920.0;
+          final safeH = vh > 0 ? vh : 1080.0;
+          final cueText = _exoController!.activeCueText;
+          final subCfg = _comfortPrefs.toSubtitleViewConfiguration();
+
+          final Widget fittedVideo =
+              _comfortPrefs.aspectMode == VideoAspectMode.ratio16x9
+                  ? AspectRatio(
+                      aspectRatio: 16 / 9,
+                      child: Texture(textureId: texId),
+                    )
+                  : SizedBox.expand(
+                      child: FittedBox(
+                        fit: _comfortPrefs.aspectMode.boxFit,
+                        clipBehavior: Clip.hardEdge,
+                        child: SizedBox(
+                          width: safeW,
+                          height: safeH,
+                          child: Texture(textureId: texId),
+                        ),
+                      ),
+                    );
+
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              Center(child: fittedVideo),
+              if (cueText.isNotEmpty)
+                IgnorePointer(
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Padding(
+                      padding: _comfortPrefs.subtitleViewPadding(),
+                      child: Text(
+                        cueText,
+                        textAlign: TextAlign.center,
+                        style: subCfg.style,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      );
+    }
+
+    if (_videoController == null) {
+      return const ColoredBox(color: Colors.black);
+    }
+
+    final videoWidget = Video(
+      key: _videoKey,
+      controller: _videoController!,
+      controls: NoVideoControls,
+      fit: _comfortPrefs.aspectMode.boxFit,
+      subtitleViewConfiguration: _comfortPrefs.toSubtitleViewConfiguration(),
+    );
+    return Center(
+      child: _comfortPrefs.aspectMode == VideoAspectMode.ratio16x9
+          ? AspectRatio(aspectRatio: 16 / 9, child: videoWidget)
+          : videoWidget,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final titleText = _currentEpisode != null
         ? '${_currentItem.title} • S${_currentEpisode!.seasonNumber}B${_currentEpisode!.episodeNumber} - ${_currentEpisode!.title}'
         : _currentItem.title;
-
-    final videoWidget = Video(
-      key: _videoKey,
-      controller: _videoController,
-      controls: NoVideoControls,
-      fit: _comfortPrefs.aspectMode.boxFit,
-      subtitleViewConfiguration: _comfortPrefs.toSubtitleViewConfiguration(),
-    );
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -1515,11 +1905,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                Center(
-                  child: _comfortPrefs.aspectMode == VideoAspectMode.ratio16x9
-                      ? AspectRatio(aspectRatio: 16 / 9, child: videoWidget)
-                      : videoWidget,
-                ),
+                _buildActiveVideoSurface(),
                 ListenableBuilder(
                   listenable: _watchdog,
                   builder: (context, _) {
@@ -1644,7 +2030,30 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                         icon: const Icon(Icons.swap_horiz_rounded, size: 18),
                         label: Text(alternateLabel),
                       ),
-                    if (_effectiveDecoderMode != VideoDecoderMode.software)
+                    if (_isAndroidPlatform)
+                      FilledButton.tonalIcon(
+                        onPressed: () {
+                          final altEngine = _isExoActive
+                              ? AndroidPlayerEngine.libmpv
+                              : AndroidPlayerEngine.exoPlayer;
+                          _applyAndSaveComfortPrefs(
+                            _comfortPrefs.copyWith(
+                              androidPlayerEngine: altEngine,
+                            ),
+                          );
+                        },
+                        icon: const Icon(
+                          Icons.video_settings_rounded,
+                          size: 18,
+                        ),
+                        label: Text(
+                          _isExoActive
+                              ? 'libmpv (Yedek) ile Dene'
+                              : 'ExoPlayer ile Dene',
+                        ),
+                      ),
+                    if (!_isExoActive &&
+                        _effectiveDecoderMode != VideoDecoderMode.software)
                       FilledButton.tonalIcon(
                         onPressed: () => _applyAndSaveComfortPrefs(
                           _comfortPrefs.copyWith(
@@ -1859,10 +2268,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                         item: _currentItem,
                         streamUrl: outboundUrl,
                         episode: _currentEpisode,
-                        startPositionSeconds:
-                            _player.state.position.inSeconds,
+                        startPositionSeconds: _activePosition.inSeconds,
                         onStopLocalPlayback: () async {
-                          await _player.stop();
+                          await _activeStop();
                           if (mounted) Navigator.of(context).maybePop();
                         },
                       );
@@ -1948,10 +2356,10 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                 children: [
                   if (!isLive)
                     StreamBuilder<Duration>(
-                      stream: _player.stream.position,
+                      stream: _activePositionStream,
                       builder: (context, snapshot) {
-                        final pos = snapshot.data ?? _player.state.position;
-                        final dur = _player.state.duration;
+                        final pos = snapshot.data ?? _activePosition;
+                        final dur = _activeDuration;
                         final maxSec =
                             dur.inSeconds > 0 ? dur.inSeconds.toDouble() : 1.0;
                         final curSec =
@@ -1970,7 +2378,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                                 inactiveColor:
                                     Colors.white.withValues(alpha: 0.24),
                                 onChanged: (v) {
-                                  _player.seek(Duration(seconds: v.round()));
+                                  _activeSeek(Duration(seconds: v.round()));
                                   _showControlsTemporarily();
                                 },
                               ),
@@ -2000,24 +2408,24 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                           iconSize: 32,
                           tooltip: '10 sn geri',
                           onPressed: () {
-                            final t = _player.state.position -
-                                const Duration(seconds: 10);
-                            _player.seek(t.isNegative ? Duration.zero : t);
+                            _activeSeek(
+                              _activePosition - const Duration(seconds: 10),
+                            );
                           },
                           icon: const Icon(Icons.replay_10_rounded),
                         ),
                       const SizedBox(width: 8),
                       StreamBuilder<bool>(
-                        stream: _player.stream.playing,
+                        stream: _activePlayingStream,
                         builder: (context, snap) {
-                          final playing = snap.data ?? _player.state.playing;
+                          final playing = snap.data ?? _activeIsPlaying;
                           return FilledButton(
                             style: FilledButton.styleFrom(
                               shape: const CircleBorder(),
                               padding: const EdgeInsets.all(14),
                               backgroundColor: AuraColors.accent,
                             ),
-                            onPressed: _player.playOrPause,
+                            onPressed: _activePlayOrPause,
                             child: Icon(
                               playing
                                   ? Icons.pause_rounded
@@ -2070,9 +2478,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                           iconSize: 32,
                           tooltip: '10 sn ileri',
                           onPressed: () {
-                            _player.seek(
-                              _player.state.position +
-                                  const Duration(seconds: 10),
+                            _activeSeek(
+                              _activePosition + const Duration(seconds: 10),
                             );
                           },
                           icon: const Icon(Icons.forward_10_rounded),
@@ -2090,9 +2497,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                       ],
                       const SizedBox(width: 24),
                       StreamBuilder<double>(
-                        stream: _player.stream.volume,
+                        stream: _activeVolumeStream,
                         builder: (context, snap) {
-                          final vol = snap.data ?? _player.state.volume;
+                          final vol = snap.data ?? _activeVolume;
                           return Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -2103,21 +2510,21 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                                       : Icons.volume_up_rounded,
                                 ),
                                 onPressed: () {
-                                  _player.setVolume(vol > 0 ? 0.0 : 100.0);
+                                  _activeSetVolume(vol > 0 ? 0.0 : 100.0);
                                 },
                               ),
-                                  SizedBox(
-                                    width: 100,
-                                    child: Slider(
-                                      value: vol.clamp(0.0, 100.0),
-                                      max: 100.0,
-                                      onChanged: _player.setVolume,
-                                    ),
-                                  ),
-                                ],
-                              );
-                            },
-                          ),
+                              SizedBox(
+                                width: 100,
+                                child: Slider(
+                                  value: vol.clamp(0.0, 100.0),
+                                  max: 100.0,
+                                  onChanged: _activeSetVolume,
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
                           const SizedBox(width: 8),
                           OutlinedButton.icon(
                             onPressed: _cycleAspectMode,
