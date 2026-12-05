@@ -115,11 +115,20 @@ enum VideoDecoderMode {
   });
 }
 
-/// Oynatıcı tampon, canlı akış formatı, altyazı görünümü, gece modu, çözücü ve ekran oranı tercihleri.
+/// Oynatıcı tampon, canlı akış formatı, kanal bazlı format hafızası,
+/// altyazı görünümü, gece modu, çözücü ve ekran oranı tercihleri.
 class PlayerComfortPrefs {
   static const _kPrefsFile = 'player_prefs_v1.json';
+  static const int _maxRememberedChannels = 500;
+
+  /// FHD / UHD (HEVC 50fps) canlı yayınların ilk IDR anahtar karesini kesmemek için geniş yoklama sınırları.
+  static const String liveProbeSizeBytes = '16000000';
+  static const String liveAnalyzeDurationSecs = '6.0';
+  static const String vodProbeSizeBytes = '20000000';
+  static const String vodAnalyzeDurationSecs = '8.0';
 
   final LiveStreamFormat liveStreamFormat;
+  final Map<String, LiveStreamFormat> channelFormatMemory;
   final LiveBufferProfile liveBufferProfile;
   final double subtitleFontSize;
   final int subtitlePos;
@@ -130,6 +139,7 @@ class PlayerComfortPrefs {
 
   const PlayerComfortPrefs({
     this.liveStreamFormat = LiveStreamFormat.ts,
+    this.channelFormatMemory = const <String, LiveStreamFormat>{},
     this.liveBufferProfile = LiveBufferProfile.lowLatency,
     this.subtitleFontSize = 38.0,
     this.subtitlePos = 95,
@@ -141,6 +151,7 @@ class PlayerComfortPrefs {
 
   PlayerComfortPrefs copyWith({
     LiveStreamFormat? liveStreamFormat,
+    Map<String, LiveStreamFormat>? channelFormatMemory,
     LiveBufferProfile? liveBufferProfile,
     double? subtitleFontSize,
     int? subtitlePos,
@@ -151,6 +162,7 @@ class PlayerComfortPrefs {
   }) {
     return PlayerComfortPrefs(
       liveStreamFormat: liveStreamFormat ?? this.liveStreamFormat,
+      channelFormatMemory: channelFormatMemory ?? this.channelFormatMemory,
       liveBufferProfile: liveBufferProfile ?? this.liveBufferProfile,
       subtitleFontSize:
           (subtitleFontSize ?? this.subtitleFontSize).clamp(24.0, 64.0),
@@ -163,8 +175,51 @@ class PlayerComfortPrefs {
     );
   }
 
+  /// Kanalın kimliğine (`streamId`) veya URL anahtarına göre daha önce görüntü karesi üreten
+  /// kayıtlı formatı döndürür; kayıt yoksa genel `liveStreamFormat` tercihine düşer.
+  LiveStreamFormat resolveFormatForLiveChannel({
+    required String itemId,
+    String? rawUrl,
+  }) {
+    final key = PlaybackWatchdog.buildLiveChannelFormatKey(
+      itemId: itemId,
+      rawUrl: rawUrl,
+    );
+    if (key.isNotEmpty) {
+      final remembered = channelFormatMemory[key];
+      if (remembered != null) return remembered;
+    }
+    return liveStreamFormat;
+  }
+
+  /// Belirli bir canlı kanal için çalışan akış formatını (`.ts` / `.m3u8`) hafızaya yazar.
+  PlayerComfortPrefs rememberWorkingChannelFormat({
+    required String itemId,
+    String? rawUrl,
+    required LiveStreamFormat format,
+  }) {
+    final key = PlaybackWatchdog.buildLiveChannelFormatKey(
+      itemId: itemId,
+      rawUrl: rawUrl,
+    );
+    if (key.isEmpty) return this;
+    if (channelFormatMemory[key] == format) return this;
+    final nextMap = <String, LiveStreamFormat>{...channelFormatMemory};
+    nextMap.remove(key);
+    nextMap[key] = format;
+    while (nextMap.length > _maxRememberedChannels) {
+      nextMap.remove(nextMap.keys.first);
+    }
+    return copyWith(channelFormatMemory: Map.unmodifiable(nextMap));
+  }
+
   Map<String, dynamic> toJson() => {
         'liveStreamFormat': liveStreamFormat.name,
+        if (channelFormatMemory.isNotEmpty)
+          'channelFormatMemory': {
+            for (final entry in channelFormatMemory.entries)
+              entry.key: entry.value.name,
+          },
         'liveBufferProfile': liveBufferProfile.name,
         'subtitleFontSize': subtitleFontSize,
         'subtitlePos': subtitlePos,
@@ -180,6 +235,21 @@ class PlayerComfortPrefs {
       (f) => f.name == fmtName,
       orElse: () => LiveStreamFormat.ts,
     );
+    final parsedMemory = <String, LiveStreamFormat>{};
+    final rawMem = json['channelFormatMemory'];
+    if (rawMem is Map) {
+      for (final entry in rawMem.entries) {
+        final k = entry.key.toString().trim();
+        final v = entry.value?.toString().trim() ?? '';
+        if (k.isEmpty) continue;
+        for (final candidate in LiveStreamFormat.values) {
+          if (candidate.name == v) {
+            parsedMemory[k] = candidate;
+            break;
+          }
+        }
+      }
+    }
     final bufName = json['liveBufferProfile']?.toString() ?? '';
     final buf = LiveBufferProfile.values.firstWhere(
       (p) => p.name == bufName,
@@ -205,6 +275,7 @@ class PlayerComfortPrefs {
         : (int.tryParse('${rawPos ?? ''}')?.clamp(70, 100) ?? 95);
     return PlayerComfortPrefs(
       liveStreamFormat: fmt,
+      channelFormatMemory: Map.unmodifiable(parsedMemory),
       liveBufferProfile: buf,
       subtitleFontSize: fontSize,
       subtitlePos: pos,
@@ -258,7 +329,9 @@ class PlayerComfortPrefs {
 
   Future<void> applyToPlayer(Player player, {required bool isLive}) async {
     await applyDecoderMode(player);
-    await _safeSetMpvProp(player, 'vd-lavc-fast', 'yes');
+    if (!kIsWeb && Platform.isAndroid) {
+      await _safeSetMpvProp(player, 'vd-lavc-fast', 'yes');
+    }
     await applyLiveBufferProfile(player, isLive: isLive);
     await applySubtitleAppearance(player);
     await applyNightModeAudio(player);
@@ -277,15 +350,31 @@ class PlayerComfortPrefs {
     required bool isLive,
   }) async {
     if (!isLive) {
-      await _safeSetMpvProp(player, 'demuxer-lavf-probesize', '10000000');
-      await _safeSetMpvProp(player, 'demuxer-lavf-analyzeduration', '5.0');
+      await _safeSetMpvProp(
+        player,
+        'demuxer-lavf-probesize',
+        vodProbeSizeBytes,
+      );
+      await _safeSetMpvProp(
+        player,
+        'demuxer-lavf-analyzeduration',
+        vodAnalyzeDurationSecs,
+      );
       await _safeSetMpvProp(player, 'cache-secs', '30');
       await _safeSetMpvProp(player, 'demuxer-max-bytes', '32MiB');
       await _safeSetMpvProp(player, 'demuxer-max-back-bytes', '8MiB');
       return;
     }
-    await _safeSetMpvProp(player, 'demuxer-lavf-probesize', '5000000');
-    await _safeSetMpvProp(player, 'demuxer-lavf-analyzeduration', '3.0');
+    await _safeSetMpvProp(
+      player,
+      'demuxer-lavf-probesize',
+      liveProbeSizeBytes,
+    );
+    await _safeSetMpvProp(
+      player,
+      'demuxer-lavf-analyzeduration',
+      liveAnalyzeDurationSecs,
+    );
     await _safeSetMpvProp(player, 'cache-secs', liveBufferProfile.cacheSecs);
     await _safeSetMpvProp(
       player,
@@ -426,6 +515,7 @@ class PlaybackWatchdog extends ChangeNotifier {
     required String activeUrl,
     required bool isLive,
     bool isLocal = false,
+    bool initialTriedTsFallback = false,
   }) {
     if (_disposed) return;
     _sessionToken++;
@@ -441,7 +531,7 @@ class PlaybackWatchdog extends ChangeNotifier {
     _isBuffering = false;
     _hasProgressedOnce = false;
     _isReconnecting = false;
-    _triedTsFallback = false;
+    _triedTsFallback = initialTriedTsFallback;
     _triedUaFallback = false;
     _usedBackupChannel = false;
     _handlingFailure = false;
@@ -852,14 +942,19 @@ class PlaybackWatchdog extends ChangeNotifier {
   }
 
   /// Android, Google TV ve Windows `NativePlayer` (`libmpv`) için medya açılmadan önce uygulanacak
-  /// ağ, TLS (`tls-verify=no`), yönlendirme `User-Agent` / `Referer` ve çözücü özelliklerini üretir.
+  /// ağ, TLS (`tls-verify=no`), `hls-bitrate=max`, yönlendirme `User-Agent` / `Referer`,
+  /// çözücü ve Windows yüksek kaliteli ölçekleme/deinterlace özelliklerini üretir.
   static Map<String, String> buildNativeMpvNetworkProperties({
     Map<String, String> mergedHeaders = const {},
     VideoDecoderMode decoderMode = VideoDecoderMode.auto,
     bool isLive = true,
     String? userAgentOverride,
     bool? isAndroidOverride,
+    bool? isWindowsOverride,
   }) {
+    final isAndroid = isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
+    final isWindows = isWindowsOverride ??
+        (!kIsWeb && !isAndroid && Platform.isWindows);
     final userAgent = (userAgentOverride != null &&
             userAgentOverride.trim().isNotEmpty)
         ? userAgentOverride.trim()
@@ -870,12 +965,27 @@ class PlaybackWatchdog extends ChangeNotifier {
       'cache': 'yes',
       'cache-on-disk': 'no',
       'network-timeout': '15',
+      'hls-bitrate': 'max',
+      'demuxer-lavf-probesize': isLive
+          ? PlayerComfortPrefs.liveProbeSizeBytes
+          : PlayerComfortPrefs.vodProbeSizeBytes,
+      'demuxer-lavf-analyzeduration': isLive
+          ? PlayerComfortPrefs.liveAnalyzeDurationSecs
+          : PlayerComfortPrefs.vodAnalyzeDurationSecs,
       'demuxer-lavf-o':
           isLive ? defaultLiveDemuxerLavfOptions : defaultVodDemuxerLavfOptions,
       'user-agent': userAgent,
       'referrer': ?referer,
       'hwdec': decoderMode.mpvHwdec,
-      'vd-lavc-fast': 'yes',
+      if (isAndroid) 'vd-lavc-fast': 'yes',
+      if (isWindows) ...<String, String>{
+        'deinterlace': 'auto',
+        'scale': 'spline36',
+        'cscale': 'spline36',
+        'dscale': 'mitchell',
+        'correct-downscaling': 'yes',
+        'dither-depth': 'auto',
+      },
     };
   }
 
@@ -889,6 +999,7 @@ class PlaybackWatchdog extends ChangeNotifier {
     bool isLive = true,
     String? userAgentOverride,
     bool? isAndroidOverride,
+    bool? isWindowsOverride,
   }) async {
     final platform = player.platform;
     if (platform is! NativePlayer) {
@@ -900,6 +1011,7 @@ class PlaybackWatchdog extends ChangeNotifier {
       isLive: isLive,
       userAgentOverride: userAgentOverride,
       isAndroidOverride: isAndroidOverride,
+      isWindowsOverride: isWindowsOverride,
     );
     final applied = <String>[];
     final rejected = <String>[];
@@ -916,6 +1028,55 @@ class PlaybackWatchdog extends ChangeNotifier {
       }
     }
     return (applied: applied, rejected: rejected);
+  }
+
+  /// Canlı kanal için şifre/token barındırmayan kararlı format hafızası anahtarı üretir.
+  static String buildLiveChannelFormatKey({
+    required String itemId,
+    String? rawUrl,
+  }) {
+    final trimmedId = itemId.trim();
+    String hostPrefix = '';
+    if (rawUrl != null && rawUrl.trim().isNotEmpty) {
+      final uri = Uri.tryParse(sanitizeStreamUrl(rawUrl));
+      if (uri != null &&
+          uri.host.isNotEmpty &&
+          uri.host != '127.0.0.1' &&
+          uri.host != 'localhost') {
+        hostPrefix = uri.hasPort ? '${uri.host}:${uri.port}' : uri.host;
+      }
+    }
+    if (trimmedId.isNotEmpty) {
+      return hostPrefix.isNotEmpty ? '$hostPrefix|$trimmedId' : 'id|$trimmedId';
+    }
+    if (rawUrl == null || rawUrl.trim().isEmpty) return '';
+    final masked = maskUrlCredentials(sanitizeStreamUrl(rawUrl));
+    final noExt = masked
+        .replaceFirst(RegExp(r'\.(ts|m3u8)(?=\?|$)', caseSensitive: false), '')
+        .replaceAll(
+          RegExp(r'([?&](?:output|extension)=)(?:ts|mpegts|m3u8|hls)',
+              caseSensitive: false),
+          r'$1*',
+        );
+    return noExt.isEmpty ? '' : 'url|$noExt';
+  }
+
+  /// Oynatıcı üst/alt bilgi çubuğu için anlık çözünürlük, çözücü ve format etiketi üretir
+  /// (ör. `1920x1080 • HW • .ts` veya `3840x2160 • HW • .m3u8`).
+  static String formatStreamTechBadge({
+    int? width,
+    int? height,
+    required bool isHardwareDecoded,
+    String? formatShortLabel,
+  }) {
+    final parts = <String>[
+      if (width != null && width > 0 && height != null && height > 0)
+        '${width}x$height',
+      isHardwareDecoded ? 'HW' : 'SW',
+      if (formatShortLabel != null && formatShortLabel.trim().isNotEmpty)
+        formatShortLabel.trim(),
+    ];
+    return parts.join(' • ');
   }
 
   /// Verilen canlı yayın URL'sinden mevcut akış formatını (`.ts` / `.m3u8`) algılar.

@@ -3125,4 +3125,87 @@ http://panel.example.com:8080/movie/ali/sifre/999.mkv
     final reloadedTs = await PlayerComfortPrefs.load(vault);
     expect(reloadedTs.liveStreamFormat, LiveStreamFormat.ts);
   });
+
+  test(
+      'Kanal bazlı çalışan format hafızası, Windows HQ ölçekleme/hls-bitrate=max ve anlık çözünürlük etiketi doğru çalışır',
+      () async {
+    final vault = SecureVault(supportDirectory: tempDir);
+    var prefs = await PlayerComfortPrefs.load(vault);
+
+    // 1) Genel varsayılan .ts iken belirli bir kanal (ör. beIN UHD id=1653) .m3u8 olarak hatırlanmalı
+    prefs = prefs.rememberWorkingChannelFormat(
+      itemId: '1653',
+      rawUrl: 'http://panel.example.com:8080/live/ali/gizli/1653.m3u8',
+      format: LiveStreamFormat.m3u8,
+    );
+    await prefs.save(vault);
+
+    final reloaded = await PlayerComfortPrefs.load(vault);
+    expect(
+      reloaded.resolveFormatForLiveChannel(
+        itemId: '1653',
+        rawUrl: 'http://panel.example.com:8080/live/ali/gizli/1653.ts',
+      ),
+      LiveStreamFormat.m3u8,
+    );
+    // Kaydı olmayan başka bir kanal genel varsayılan (.ts) ile açılmaya devam etmeli
+    expect(
+      reloaded.resolveFormatForLiveChannel(
+        itemId: '1654',
+        rawUrl: 'http://panel.example.com:8080/live/ali/gizli/1654.ts',
+      ),
+      LiveStreamFormat.ts,
+    );
+    // Şifre/kullanıcı adı kanal anahtarına sızmamalı
+    expect(reloaded.toJson().toString(), isNot(contains('gizli')));
+
+    // 2) Windows yüksek kalite mpv özellikleri + hls-bitrate=max + FHD/UHD probesize
+    final winProps = PlaybackWatchdog.buildNativeMpvNetworkProperties(
+      mergedHeaders: PlaybackWatchdog.mergeHttpHeaders(),
+      decoderMode: VideoDecoderMode.auto,
+      isLive: true,
+      isAndroidOverride: false,
+      isWindowsOverride: true,
+    );
+    expect(winProps['hls-bitrate'], 'max');
+    expect(winProps['demuxer-lavf-probesize'], '16000000');
+    expect(winProps['demuxer-lavf-analyzeduration'], '6.0');
+    expect(winProps['hwdec'], 'auto-safe');
+    expect(winProps['deinterlace'], 'auto');
+    expect(winProps['scale'], 'spline36');
+    expect(winProps['cscale'], 'spline36');
+    expect(winProps['dscale'], 'mitchell');
+    expect(winProps['correct-downscaling'], 'yes');
+    expect(winProps['dither-depth'], 'auto');
+    expect(winProps.containsKey('vd-lavc-fast'), isFalse);
+
+    // 3) Anlık çözünürlük ve çözücü etiketi
+    expect(
+      PlaybackWatchdog.formatStreamTechBadge(
+        width: 1920,
+        height: 1080,
+        isHardwareDecoded: true,
+        formatShortLabel: '.ts',
+      ),
+      '1920x1080 • HW • .ts',
+    );
+    expect(
+      PlaybackWatchdog.formatStreamTechBadge(
+        width: 3840,
+        height: 2160,
+        isHardwareDecoded: true,
+        formatShortLabel: '.m3u8',
+      ),
+      '3840x2160 • HW • .m3u8',
+    );
+    expect(
+      PlaybackWatchdog.formatStreamTechBadge(
+        width: 1920,
+        height: 1080,
+        isHardwareDecoded: false,
+        formatShortLabel: '.ts',
+      ),
+      '1920x1080 • SW • .ts',
+    );
+  });
 }

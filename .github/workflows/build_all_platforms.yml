@@ -171,6 +171,57 @@ jobs:
                   sys.exit(1)
           PY
 
+      - name: Configure Android Release Signing Keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, os, sys
+
+          required = [
+              "ANDROID_KEYSTORE_BASE64",
+              "ANDROID_KEYSTORE_PASSWORD",
+              "ANDROID_KEY_ALIAS",
+              "ANDROID_KEY_PASSWORD",
+          ]
+          missing = [k for k in required if not os.environ.get(k, "").strip()]
+          if missing:
+              print(
+                  f"[ERROR] Missing required Android signing secret(s): {', '.join(missing)}. "
+                  "Refusing to fall back to debug signing.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          b64_clean = "".join(os.environ["ANDROID_KEYSTORE_BASE64"].split())
+          keystore_bytes = base64.b64decode(b64_clean)
+          if not keystore_bytes:
+              print("[ERROR] Decoded ANDROID_KEYSTORE_BASE64 is empty.", file=sys.stderr)
+              sys.exit(1)
+
+          jks_path = os.path.join("android", "app", "auratv-release.jks")
+          os.makedirs(os.path.dirname(jks_path), exist_ok=True)
+          with open(jks_path, "wb") as jf:
+              jf.write(keystore_bytes)
+
+          def esc_prop(val: str) -> str:
+              return val.replace("\r", "").replace("\n", "").replace("\\", "\\\\")
+
+          props_path = os.path.join("android", "key.properties")
+          with open(props_path, "w", encoding="utf-8") as pf:
+              pf.write("storeFile=auratv-release.jks\n")
+              pf.write(f"storePassword={esc_prop(os.environ['ANDROID_KEYSTORE_PASSWORD'])}\n")
+              pf.write(f"keyAlias={esc_prop(os.environ['ANDROID_KEY_ALIAS'].strip())}\n")
+              pf.write(f"keyPassword={esc_prop(os.environ['ANDROID_KEY_PASSWORD'])}\n")
+
+          print(f"[OK] Release keystore written ({len(keystore_bytes)} bytes) and android/key.properties generated.")
+          PY
+
       - name: Build Android & Google TV Universal APK
         shell: bash
         run: |
@@ -228,8 +279,8 @@ jobs:
       - name: Update Latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.4
-          name: "AuraTV v1.3.4 (Varsayılan MPEG-TS .ts Canlı Yayın + Kalıcı .ts/.m3u8 Tercihi • PC + Telefon + Google TV)"
+          tag_name: v1.3.5
+          name: "AuraTV v1.3.5 (Kanal Bazlı Format Hafızası, Windows HQ Ölçekleme & Kalıcı Android İmzası • PC + Telefon + Google TV)"
           make_latest: true
           files: |
             apk_dist/AuraTV-Phone-and-GoogleTV.apk

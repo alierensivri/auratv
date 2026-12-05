@@ -58,10 +58,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   StreamSubscription<String>? _errSub;
   StreamSubscription<PlayerLog>? _logSub;
   StreamSubscription<int?>? _videoWidthSub;
+  StreamSubscription<int?>? _videoHeightSub;
   Timer? _hideControlsTimer;
   Timer? _progressSaveTimer;
   Timer? _relayFollowTimer;
   Timer? _blackScreenTimer;
+  Timer? _liveFormatSwapTimer;
 
   final FocusNode _channelSearchFocus = FocusNode();
   final TextEditingController _channelSearchCtrl = TextEditingController();
@@ -94,6 +96,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   bool _hasOpenedAnyMedia = false;
   bool _didAutoSwFallback = false;
   bool _runtimeSwFallback = false;
+  bool _didSilentLiveFormatSwap = false;
+  bool _isSwappingLiveFormat = false;
+  String _lastUpstreamLiveUrl = '';
+  int? _videoWidth;
+  int? _videoHeight;
+  String? _activeHwdecName;
   String? _userAgentOverride;
   String? _lastErrorDetail;
   String? _lastLogError;
@@ -104,6 +112,54 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           ? VideoDecoderMode.software
           : VideoDecoderMode.auto;
 
+  LiveStreamFormat get _currentOpenedLiveFormat {
+    final refUrl = _lastUpstreamLiveUrl.isNotEmpty
+        ? _lastUpstreamLiveUrl
+        : _activeStreamUrl;
+    return PlaybackWatchdog.inferLiveStreamFormat(refUrl) ??
+        _comfortPrefs.resolveFormatForLiveChannel(
+          itemId: _currentItem.id,
+          rawUrl: _currentItem.directStreamUrl ?? widget.streamUrl,
+        );
+  }
+
+  String _buildStreamTechBadgeText() {
+    final w = _videoWidth ?? _player.state.width;
+    final h = _videoHeight ?? _player.state.height;
+    final bool isHw;
+    if (_effectiveDecoderMode == VideoDecoderMode.software) {
+      isHw = false;
+    } else if (_activeHwdecName != null) {
+      final hw = _activeHwdecName!.trim().toLowerCase();
+      isHw = hw.isNotEmpty && hw != 'no';
+    } else {
+      isHw = true;
+    }
+
+    String? fmtShort;
+    if (_currentItem.kind == MediaKind.live) {
+      fmtShort = _currentOpenedLiveFormat.shortLabel;
+    } else if (_activeStreamUrl.isNotEmpty) {
+      final cleanPath = _activeStreamUrl.toLowerCase().split('?').first;
+      if (cleanPath.endsWith('.mkv')) {
+        fmtShort = '.mkv';
+      } else if (cleanPath.endsWith('.mp4')) {
+        fmtShort = '.mp4';
+      } else if (cleanPath.endsWith('.m3u8')) {
+        fmtShort = '.m3u8';
+      } else if (cleanPath.endsWith('.ts')) {
+        fmtShort = '.ts';
+      }
+    }
+
+    return PlaybackWatchdog.formatStreamTechBadge(
+      width: w,
+      height: h,
+      isHardwareDecoded: isHw,
+      formatShortLabel: fmtShort,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -113,12 +169,15 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _pendingSeekSeconds = widget.startPositionSeconds;
 
     final isLiveInitial = _currentItem.kind == MediaKind.live;
+    final isDesktopWindows = !kIsWeb && Platform.isWindows;
     _player = Player(
       configuration: PlayerConfiguration(
         title: 'AuraTV Player',
         logLevel: MPVLogLevel.warn,
-        // Düşük RAM'li telefonlar ve Android Box'lar için dengeli bellek tamponu
-        bufferSize: isLiveInitial ? 8 * 1024 * 1024 : 32 * 1024 * 1024,
+        // FHD/UHD (HEVC 50fps) canlı yayınlar ve yüksek bit hızlı VOD için geniş bellek tamponu
+        bufferSize: (isDesktopWindows || !isLiveInitial)
+            ? 32 * 1024 * 1024
+            : 16 * 1024 * 1024,
       ),
     );
     _videoController = VideoController(
@@ -153,6 +212,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _errSub = _player.stream.error.listen(_handlePlayerError);
     _logSub = _player.stream.log.listen(_handlePlayerLog);
     _videoWidthSub = _player.stream.width.listen(_handleVideoWidthChanged);
+    _videoHeightSub = _player.stream.height.listen(_handleVideoHeightChanged);
 
     _lanRemoteBridge = LanRemoteActivePlayerBridge(
       getStatus: _buildRemoteStatus,
@@ -209,9 +269,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     if (_currentItem.kind != MediaKind.live || _joinedRelay != null) {
       return null;
     }
-    final swapped =
-        PlaybackWatchdog.buildAlternateLiveFormatUrl(_activeStreamUrl);
-    if (swapped != null && swapped != _activeStreamUrl) {
+    final refUrl = _lastUpstreamLiveUrl.isNotEmpty
+        ? _lastUpstreamLiveUrl
+        : _activeStreamUrl;
+    final swapped = PlaybackWatchdog.buildAlternateLiveFormatUrl(refUrl);
+    if (swapped != null && swapped != refUrl) {
       return swapped;
     }
     final creds = widget.controller.credentials;
@@ -221,8 +283,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       return null;
     }
     final currentFmt =
-        PlaybackWatchdog.inferLiveStreamFormat(_activeStreamUrl) ??
-            _comfortPrefs.liveStreamFormat;
+        PlaybackWatchdog.inferLiveStreamFormat(refUrl) ??
+            _currentOpenedLiveFormat;
     final fallbackFmt = currentFmt == LiveStreamFormat.ts
         ? LiveStreamFormat.m3u8
         : LiveStreamFormat.ts;
@@ -263,17 +325,79 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   void _handleVideoWidthChanged(int? width) {
     if (width != null && width > 0) {
       _hasRenderedVideoFrame = true;
+      _liveFormatSwapTimer?.cancel();
       _blackScreenTimer?.cancel();
-      if (_playbackExhaustedError != null && mounted) {
-        setState(() => _playbackExhaustedError = null);
+      if (mounted) {
+        setState(() {
+          _videoWidth = width;
+          _videoHeight = _player.state.height ?? _videoHeight;
+          _playbackExhaustedError = null;
+        });
+      }
+      unawaited(_refreshActiveHwdecProperty());
+      if (_currentItem.kind == MediaKind.live && _joinedRelay == null) {
+        final refUrl = _lastUpstreamLiveUrl.isNotEmpty
+            ? _lastUpstreamLiveUrl
+            : _activeStreamUrl;
+        final workingFmt = PlaybackWatchdog.inferLiveStreamFormat(refUrl);
+        if (workingFmt != null) {
+          unawaited(_rememberWorkingChannelFormat(workingFmt));
+        }
       }
     }
+  }
+
+  void _handleVideoHeightChanged(int? height) {
+    if (height != null && height > 0 && height != _videoHeight && mounted) {
+      setState(() => _videoHeight = height);
+    }
+  }
+
+  Future<void> _refreshActiveHwdecProperty() async {
+    try {
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        final val = await platform.getProperty('hwdec-current');
+        if (mounted && val != _activeHwdecName) {
+          setState(() => _activeHwdecName = val);
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _rememberWorkingChannelFormat(LiveStreamFormat format) async {
+    final next = _comfortPrefs.rememberWorkingChannelFormat(
+      itemId: _currentItem.id,
+      rawUrl: _currentItem.directStreamUrl ?? widget.streamUrl,
+      format: format,
+    );
+    if (identical(next, _comfortPrefs)) return;
+    if (mounted) {
+      setState(() => _comfortPrefs = next);
+    } else {
+      _comfortPrefs = next;
+    }
+    await next.save(widget.controller.vault);
   }
 
   void _handlePlayerError(String error) {
     final trimmed = error.trim();
     if (trimmed.isNotEmpty) {
       _lastErrorDetail = trimmed;
+    }
+    // Canlı TV'de ilk format hata verirse hata kartına düşmeden sessizce diğer formata (.ts <-> .m3u8) geç
+    if (_currentItem.kind == MediaKind.live &&
+        _joinedRelay == null &&
+        !_didSilentLiveFormatSwap &&
+        !_isSwappingLiveFormat) {
+      final altUrl = _buildLiveTsFallbackIfEligible();
+      final refUrl = _lastUpstreamLiveUrl.isNotEmpty
+          ? _lastUpstreamLiveUrl
+          : _activeStreamUrl;
+      if (altUrl != null && altUrl.isNotEmpty && altUrl != refUrl) {
+        unawaited(_performSilentLiveFormatSwap());
+        return;
+      }
     }
     if (!kIsWeb &&
         _effectiveDecoderMode == VideoDecoderMode.auto &&
@@ -290,6 +414,104 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       }
     }
     _watchdog.onStreamError(error);
+  }
+
+  void _armLiveSilentFormatSwapTimer() {
+    _liveFormatSwapTimer?.cancel();
+    if (_currentItem.kind != MediaKind.live ||
+        _joinedRelay != null ||
+        _activeStreamUrl.isEmpty) {
+      return;
+    }
+    if (!_didSilentLiveFormatSwap) {
+      // İlk formatla açılışta 5 saniye içinde görüntü karesi (width > 0) gelmezse
+      // hata kartı göstermeden sessizce diğer formata (.ts <-> .m3u8) geç.
+      _liveFormatSwapTimer = Timer(const Duration(seconds: 5), () {
+        if (!mounted ||
+            _hasRenderedVideoFrame ||
+            _didSilentLiveFormatSwap ||
+            _isSwappingLiveFormat ||
+            _playbackExhaustedError != null) {
+          return;
+        }
+        unawaited(_performSilentLiveFormatSwap());
+      });
+    } else {
+      // İkinci format da sessizce siyah ekranda asılı kalırsa (sunucu hata göndermeden 0 kare dönerse)
+      // kurtarma zincirinin tamamlanıp hata kartını gösterebilmesi için bekçiyi tetikle.
+      _liveFormatSwapTimer = Timer(const Duration(seconds: 10), () {
+        if (!mounted ||
+            _hasRenderedVideoFrame ||
+            _isSwappingLiveFormat ||
+            _watchdog.isReconnecting ||
+            _playbackExhaustedError != null) {
+          return;
+        }
+        _watchdog.onStreamError('Her iki canlı yayın formatından görüntü karesi alınamadı');
+      });
+    }
+  }
+
+  Future<void> _performSilentLiveFormatSwap() async {
+    if (_didSilentLiveFormatSwap || _isSwappingLiveFormat || !mounted) {
+      return;
+    }
+    final altUrl = _buildLiveTsFallbackIfEligible();
+    final refUrl = _lastUpstreamLiveUrl.isNotEmpty
+        ? _lastUpstreamLiveUrl
+        : _activeStreamUrl;
+    if (altUrl == null || altUrl.isEmpty || altUrl == refUrl) {
+      return;
+    }
+
+    _didSilentLiveFormatSwap = true;
+    _isSwappingLiveFormat = true;
+    _liveFormatSwapTimer?.cancel();
+    _blackScreenTimer?.cancel();
+    _watchdog.stopMonitoring();
+
+    try {
+      _lastUpstreamLiveUrl = altUrl;
+      if (!_canHostLanRelayFor(altUrl) &&
+          widget.controller.lanRelay.isHostingRelay) {
+        widget.controller.lanRelay.stopHostingRelay();
+      }
+      var urlToOpen = altUrl;
+      String? nextLabel;
+      final nextFmt = PlaybackWatchdog.inferLiveStreamFormat(altUrl);
+      if (_canHostLanRelayFor(altUrl)) {
+        try {
+          urlToOpen = await widget.controller.lanRelay.startOrSwitchHosting(
+            item: _currentItem,
+            upstreamUrl: altUrl,
+            onRemoteSwitchRequested: _handleRemoteSwitchRequest,
+          );
+          final shareEp = widget.controller.lanRelay.hostShareEndpoint;
+          final shortFmt = nextFmt?.shortLabel ?? '.ts';
+          nextLabel = shareEp != null
+              ? 'Canlı Akış ($shortFmt) • Ev İçi Ortak Yayın Açık ($shareEp)'
+              : 'Canlı Akış ($shortFmt) • Ev İçi Ortak Yayın Açık';
+        } catch (_) {
+          urlToOpen = altUrl;
+        }
+      }
+      nextLabel ??=
+          nextFmt != null ? 'Canlı Akış • ${nextFmt.label}' : 'Canlı Akış';
+      if (mounted) {
+        setState(() {
+          _activeSourceLabel = nextLabel;
+          _playbackExhaustedError = null;
+        });
+      }
+      await _openSource(
+        urlToOpen,
+        isLocal: false,
+        resetWatchdog: false,
+        startWatchdogAfterSwap: true,
+      );
+    } finally {
+      _isSwappingLiveFormat = false;
+    }
   }
 
   void _armAndroidBlackScreenTimer() {
@@ -366,28 +588,38 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     final decoderChanged = next.decoderMode != _comfortPrefs.decoderMode;
     final liveFormatChanged =
         next.liveStreamFormat != _comfortPrefs.liveStreamFormat;
+    final updated = (liveFormatChanged && _currentItem.kind == MediaKind.live)
+        ? next.rememberWorkingChannelFormat(
+            itemId: _currentItem.id,
+            rawUrl: _currentItem.directStreamUrl ?? widget.streamUrl,
+            format: next.liveStreamFormat,
+          )
+        : next;
     if (mounted) {
       setState(() {
-        _comfortPrefs = next;
+        _comfortPrefs = updated;
         if (decoderChanged) {
-          _runtimeSwFallback = next.decoderMode == VideoDecoderMode.software;
+          _runtimeSwFallback =
+              updated.decoderMode == VideoDecoderMode.software;
         }
       });
     }
-    _videoKey.currentState?.setSubtitleViewPadding(next.subtitleViewPadding());
-    await next.applyDecoderMode(_player, overrideMode: _effectiveDecoderMode);
-    await next.applyLiveBufferProfile(
+    _videoKey.currentState?.setSubtitleViewPadding(
+      updated.subtitleViewPadding(),
+    );
+    await updated.applyDecoderMode(_player, overrideMode: _effectiveDecoderMode);
+    await updated.applyLiveBufferProfile(
       _player,
       isLive: _currentItem.kind == MediaKind.live,
     );
-    await next.applySubtitleAppearance(_player);
-    await next.applyNightModeAudio(_player);
-    await next.save(widget.controller.vault);
+    await updated.applySubtitleAppearance(_player);
+    await updated.applyNightModeAudio(_player);
+    await updated.save(widget.controller.vault);
     if (liveFormatChanged &&
         _currentItem.kind == MediaKind.live &&
         _joinedRelay == null) {
       final baseTarget = _currentItem.directStreamUrl ?? widget.streamUrl;
-      await _startPlayback(baseTarget);
+      await _startPlayback(baseTarget, forcedFormat: updated.liveStreamFormat);
       return;
     }
     if (decoderChanged && _activeStreamUrl.isNotEmpty) {
@@ -401,7 +633,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     LiveStreamFormat nextFormat, {
     String? explicitUrl,
   }) async {
-    final updated = _comfortPrefs.copyWith(liveStreamFormat: nextFormat);
+    final updated = _comfortPrefs
+        .copyWith(liveStreamFormat: nextFormat)
+        .rememberWorkingChannelFormat(
+          itemId: _currentItem.id,
+          rawUrl: _currentItem.directStreamUrl ?? widget.streamUrl,
+          format: nextFormat,
+        );
     if (mounted) {
       setState(() => _comfortPrefs = updated);
     }
@@ -412,7 +650,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     );
     final baseTarget =
         explicitUrl ?? _currentItem.directStreamUrl ?? widget.streamUrl;
-    await _startPlayback(baseTarget);
+    await _startPlayback(baseTarget, forcedFormat: nextFormat);
   }
 
   double _currentProgressPercent() {
@@ -618,7 +856,14 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     return !lower.contains('.m3u8');
   }
 
-  Future<void> _startPlayback(String fallbackStreamUrl) async {
+  Future<void> _startPlayback(
+    String fallbackStreamUrl, {
+    LiveStreamFormat? forcedFormat,
+  }) async {
+    _didSilentLiveFormatSwap = false;
+    _isSwappingLiveFormat = false;
+    _lastUpstreamLiveUrl = '';
+
     final offlinePath =
         widget.controller.downloads.completedLocalPathFor(_downloadKey) ??
             (_currentItem.id.startsWith('webdav_')
@@ -645,12 +890,20 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     }
 
     final isLive = _currentItem.kind == MediaKind.live;
+    final channelFormat = forcedFormat ??
+        _comfortPrefs.resolveFormatForLiveChannel(
+          itemId: _currentItem.id,
+          rawUrl: fallbackStreamUrl,
+        );
     final targetStreamUrl = (isLive && _joinedRelay == null)
         ? PlaybackWatchdog.applyPreferredLiveFormatUrl(
             fallbackStreamUrl,
-            _comfortPrefs.liveStreamFormat,
+            channelFormat,
           )
         : fallbackStreamUrl;
+    if (isLive) {
+      _lastUpstreamLiveUrl = targetStreamUrl;
+    }
 
     if (isLive &&
         !_canHostLanRelayFor(targetStreamUrl) &&
@@ -667,11 +920,14 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           onRemoteSwitchRequested: _handleRemoteSwitchRequest,
         );
         final shareEp = widget.controller.lanRelay.hostShareEndpoint;
+        final resolvedFmt =
+            PlaybackWatchdog.inferLiveStreamFormat(targetStreamUrl) ??
+                channelFormat;
         if (mounted) {
           setState(() {
             _activeSourceLabel = shareEp != null
-                ? 'Canlı Akış (${_comfortPrefs.liveStreamFormat.shortLabel}) • Ev İçi Ortak Yayın Açık ($shareEp)'
-                : 'Canlı Akış (${_comfortPrefs.liveStreamFormat.shortLabel}) • Ev İçi Ortak Yayın Açık';
+                ? 'Canlı Akış (${resolvedFmt.shortLabel}) • Ev İçi Ortak Yayın Açık ($shareEp)'
+                : 'Canlı Akış (${resolvedFmt.shortLabel}) • Ev İçi Ortak Yayın Açık';
           });
         }
         await _openSource(localRelayUrl, isLocal: false);
@@ -684,7 +940,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     if (mounted) {
       final resolvedFmt = isLive
           ? (PlaybackWatchdog.inferLiveStreamFormat(targetStreamUrl) ??
-              _comfortPrefs.liveStreamFormat)
+              channelFormat)
           : null;
       setState(() {
         _activeSourceLabel = isLive
@@ -791,11 +1047,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     String urlOrPath, {
     required bool isLocal,
     bool resetWatchdog = true,
+    bool startWatchdogAfterSwap = false,
   }) async {
     final cleanTarget =
         isLocal ? urlOrPath.trim() : PlaybackWatchdog.sanitizeStreamUrl(urlOrPath);
     if (cleanTarget.isEmpty) return;
 
+    _liveFormatSwapTimer?.cancel();
     _blackScreenTimer?.cancel();
     if (resetWatchdog) {
       _watchdog.stopMonitoring();
@@ -823,6 +1081,17 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     _activeStreamUrl = cleanTarget;
     _hasRenderedVideoFrame = false;
+    if (mounted) {
+      setState(() {
+        _videoWidth = null;
+        _videoHeight = null;
+        _activeHwdecName = null;
+      });
+    } else {
+      _videoWidth = null;
+      _videoHeight = null;
+      _activeHwdecName = null;
+    }
 
     final isLive = _currentItem.kind == MediaKind.live;
     final mergedHeaders = PlaybackWatchdog.mergeHttpHeaders(
@@ -854,14 +1123,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await _player.open(media);
     if (!mounted) return;
 
-    if (resetWatchdog) {
+    if (resetWatchdog || startWatchdogAfterSwap) {
       _watchdog.startMonitoring(
         activeUrl: cleanTarget,
         isLive: isLive,
         isLocal: isLocal,
+        initialTriedTsFallback: startWatchdogAfterSwap || _didSilentLiveFormatSwap,
       );
     }
     if (!isLocal) {
+      if (isLive && _joinedRelay == null) {
+        _armLiveSilentFormatSwapTimer();
+      }
       _armAndroidBlackScreenTimer();
     }
 
@@ -1181,12 +1454,14 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _progressSaveTimer?.cancel();
     _relayFollowTimer?.cancel();
     _blackScreenTimer?.cancel();
+    _liveFormatSwapTimer?.cancel();
     _posSub?.cancel();
     _playingSub?.cancel();
     _bufferingSub?.cancel();
     _errSub?.cancel();
     _logSub?.cancel();
     _videoWidthSub?.cancel();
+    _videoHeightSub?.cancel();
     _watchdog.dispose();
     _channelSearchFocus.dispose();
     _channelSearchCtrl.dispose();
@@ -1444,14 +1719,43 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                           ),
                         ),
                         if (_activeSourceLabel != null)
-                          Text(
-                            _activeSourceLabel!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 11.5,
-                              color: AuraColors.accentCyan,
-                            ),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Text(
+                                _activeSourceLabel!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  color: AuraColors.accentCyan,
+                                ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color: AuraColors.accentCyan
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: Text(
+                                  _buildStreamTechBadgeText(),
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                       ],
                     ),
@@ -1747,7 +2051,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                           OutlinedButton.icon(
                             onPressed: () {
                               final nextFmt =
-                                  _comfortPrefs.liveStreamFormat ==
+                                  _currentOpenedLiveFormat ==
                                           LiveStreamFormat.ts
                                       ? LiveStreamFormat.m3u8
                                       : LiveStreamFormat.ts;
@@ -1758,7 +2062,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                               size: 18,
                             ),
                             label: Text(
-                              'Format: ${_comfortPrefs.liveStreamFormat.shortLabel}',
+                              'Format: ${_currentOpenedLiveFormat.shortLabel}',
                             ),
                           ),
                       ] else ...[

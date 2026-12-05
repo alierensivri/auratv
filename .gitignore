@@ -45,5 +45,9 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
+# Android release signing keys
+android/key.properties
+*.jks
+
 # Widget Preview related
 .widget_preview/
