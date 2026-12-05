@@ -123,6 +123,35 @@ class LanRemotePlaybackStatus {
   }
 }
 
+class LanRemoteHealthStatus {
+  final bool ok;
+  final String deviceName;
+  final String platform;
+  final String version;
+  final int port;
+
+  const LanRemoteHealthStatus({
+    required this.ok,
+    required this.deviceName,
+    required this.platform,
+    required this.version,
+    required this.port,
+  });
+
+  factory LanRemoteHealthStatus.fromJson(
+    Map<String, dynamic> json, {
+    required int fallbackPort,
+  }) {
+    return LanRemoteHealthStatus(
+      ok: json['ok'] == true,
+      deviceName: json['deviceName']?.toString() ?? 'AuraTV Cihazı',
+      platform: json['platform']?.toString() ?? 'unknown',
+      version: json['version']?.toString() ?? '1.3.3',
+      port: int.tryParse('${json['port'] ?? ''}') ?? fallbackPort,
+    );
+  }
+}
+
 class LanRemotePeerInfo {
   final String instanceId;
   final String deviceName;
@@ -306,6 +335,7 @@ class LanRemoteException implements Exception {
 class LanRemoteControlService extends ChangeNotifier {
   static const int defaultHttpPort = 49225;
   static const int discoveryUdpPort = 49226;
+  static const String protocolVersion = '1.3.3';
   static const String _beaconType = 'auratv_remote_beacon';
   static const String _byeType = 'auratv_remote_bye';
 
@@ -332,6 +362,8 @@ class LanRemoteControlService extends ChangeNotifier {
 
   bool _receiverEnabled = false;
   String? _localLanIp;
+  List<({String interfaceName, String ip})> _candidateLanIps = const [];
+  String? _receiverBindError;
   String _receiverPin = '';
   String _pinSalt = '';
   String _pinHash = '';
@@ -364,12 +396,30 @@ class LanRemoteControlService extends ChangeNotifier {
   bool get receiverEnabled => _receiverEnabled;
   bool get isReceiverRunning => _httpServer != null;
   int? get receiverPort => _httpServer?.port;
+  String? get receiverBindAddress => _httpServer?.address.address;
+  String? get receiverBindError => _receiverBindError;
   String? get localLanIp => _localLanIp;
+  List<({String interfaceName, String ip})> get candidateLanIps =>
+      List.unmodifiable(_candidateLanIps);
+  List<String> get candidateLanEndpoints {
+    final port = _httpServer?.port ?? defaultHttpPort;
+    if (_candidateLanIps.isEmpty) {
+      final single = _localLanIp;
+      if (single != null && single.isNotEmpty && single != '127.0.0.1') {
+        return <String>['$single:$port'];
+      }
+      return const <String>[];
+    }
+    return [
+      for (final entry in _candidateLanIps)
+        '${entry.interfaceName}: ${entry.ip}:$port',
+    ];
+  }
   String get receiverPin => _receiverPin;
   int get pairedClientCount => _issuedTokens.length;
 
   String? get receiverEndpoint => (_httpServer != null)
-      ? '${_localLanIp ?? '127.0.0.1'}:${_httpServer!.port}'
+      ? '${_localLanIp ?? '0.0.0.0'}:${_httpServer!.port}'
       : null;
 
   List<LanRemotePeer> get discoveredPeers => _discovered.values.toList()
@@ -377,6 +427,15 @@ class LanRemoteControlService extends ChangeNotifier {
 
   bool hasSavedTokenForPeer(LanRemotePeer peer) {
     return _lookupSavedToken(peer) != null;
+  }
+
+  /// Sanal adaptörleri eleyerek gerçek LAN IPv4 adaylarını yeniden tarar.
+  Future<void> refreshNetworkInterfaces() async {
+    if (kIsWeb) return;
+    final entries = await LanStreamRelayService.listLocalLanIpv4Entries();
+    _candidateLanIps = entries;
+    _localLanIp = entries.isNotEmpty ? entries.first.ip : null;
+    notifyListeners();
   }
 
   /// Kasadaki PIN ve eşleştirilmiş token'ları yükler; PIN yoksa güvenli 6 haneli PIN üretir.
@@ -387,7 +446,7 @@ class LanRemoteControlService extends ChangeNotifier {
   }) async {
     await _loadSecrets();
     if (!kIsWeb) {
-      _localLanIp ??= await LanStreamRelayService.findLocalIpv4();
+      await refreshNetworkInterfaces();
     }
     if (startDiscoveryImmediately && !kIsWeb) {
       await startDiscovery();
@@ -498,14 +557,22 @@ class LanRemoteControlService extends ChangeNotifier {
     if (_receiverPin.isEmpty) {
       await _loadSecrets();
     }
-    _localLanIp ??= await LanStreamRelayService.findLocalIpv4();
+    await refreshNetworkInterfaces();
 
     if (_httpServer == null) {
+      // Varsayılan olarak kesinlikle 0.0.0.0 (InternetAddress.anyIPv4) dinlenir;
+      // port doluysa hata yutulmaz, Ayarlar ekranındaki LAN kartında görünür kılınır.
       final addr = bindAddress ?? InternetAddress.anyIPv4;
       try {
         _httpServer = await HttpServer.bind(addr, port, shared: true);
-      } catch (_) {
-        _httpServer = await HttpServer.bind(addr, 0, shared: true);
+        _receiverBindError = null;
+      } catch (e) {
+        _httpServer = null;
+        _receiverEnabled = false;
+        _receiverBindError =
+            'Port $port (${addr.address}:$port) açılamadı: $e';
+        notifyListeners();
+        return null;
       }
       _httpServer!.listen(
         _handleHttpRequest,
@@ -513,6 +580,7 @@ class LanRemoteControlService extends ChangeNotifier {
       );
     }
 
+    _receiverBindError = null;
     _receiverEnabled = true;
     _startBeaconing();
     notifyListeners();
@@ -521,6 +589,7 @@ class LanRemoteControlService extends ChangeNotifier {
 
   Future<void> stopReceiver() async {
     _receiverEnabled = false;
+    _receiverBindError = null;
     _beaconTimer?.cancel();
     _beaconTimer = null;
     _sendByePacket();
@@ -548,6 +617,22 @@ class LanRemoteControlService extends ChangeNotifier {
     request.response.headers.set('Cache-Control', 'no-store');
 
     final path = request.uri.path;
+    if (path == '/health' && request.method == 'GET') {
+      request.response.statusCode = HttpStatus.ok;
+      request.response.write(
+        jsonEncode({
+          'ok': true,
+          'instanceId': instanceId,
+          'deviceName': deviceName,
+          'platform': platformLabel,
+          'version': protocolVersion,
+          'port': _httpServer?.port ?? defaultHttpPort,
+        }),
+      );
+      await request.response.close();
+      return;
+    }
+
     if (!path.startsWith('/remote/')) {
       request.response.statusCode = HttpStatus.notFound;
       request.response.write(jsonEncode({'error': 'not_found'}));
@@ -813,6 +898,17 @@ class LanRemoteControlService extends ChangeNotifier {
     });
   }
 
+  List<InternetAddress> _broadcastTargets() {
+    final targets = <String>{'255.255.255.255'};
+    for (final entry in _candidateLanIps) {
+      final parts = entry.ip.split('.');
+      if (parts.length == 4) {
+        targets.add('${parts[0]}.${parts[1]}.${parts[2]}.255');
+      }
+    }
+    return [for (final ip in targets) InternetAddress(ip)];
+  }
+
   void _sendBeaconPacket() {
     final sock = _udpSocket;
     final srv = _httpServer;
@@ -827,9 +923,11 @@ class LanRemoteControlService extends ChangeNotifier {
         'port': srv.port,
       }),
     );
-    try {
-      sock.send(payload, InternetAddress('255.255.255.255'), discoveryUdpPort);
-    } catch (_) {}
+    for (final dest in _broadcastTargets()) {
+      try {
+        sock.send(payload, dest, discoveryUdpPort);
+      } catch (_) {}
+    }
   }
 
   void _sendByePacket() {
@@ -841,27 +939,52 @@ class LanRemoteControlService extends ChangeNotifier {
         'instanceId': instanceId,
       }),
     );
-    try {
-      sock.send(payload, InternetAddress('255.255.255.255'), discoveryUdpPort);
-    } catch (_) {}
+    for (final dest in _broadcastTargets()) {
+      try {
+        sock.send(payload, dest, discoveryUdpPort);
+      } catch (_) {}
+    }
+  }
+
+  /// Manuel `IP` veya `IP:Port` girişini temizler (`http://`, boşluk ve sondaki `/` silinir;
+  /// port belirtilmediyse otomatik `:49225` eklenir).
+  static ({String host, int port})? normalizeManualEndpoint(
+    String rawInput, {
+    int defaultPort = defaultHttpPort,
+  }) {
+    var cleaned = rawInput
+        .replaceAll(RegExp(r'[\r\n\t\s]+'), '')
+        .replaceFirst(RegExp(r'^https?://', caseSensitive: false), '');
+    while (cleaned.endsWith('/')) {
+      cleaned = cleaned.substring(0, cleaned.length - 1);
+    }
+    final slashIdx = cleaned.indexOf('/');
+    if (slashIdx >= 0) {
+      cleaned = cleaned.substring(0, slashIdx);
+    }
+    if (cleaned.isEmpty) return null;
+
+    var host = cleaned;
+    var port = defaultPort;
+    final colonIdx = cleaned.lastIndexOf(':');
+    if (colonIdx > 0 && !cleaned.contains(']')) {
+      host = cleaned.substring(0, colonIdx).trim();
+      final parsedPort = int.tryParse(cleaned.substring(colonIdx + 1).trim());
+      if (parsedPort == null || parsedPort <= 0 || parsedPort > 65535) {
+        return null;
+      }
+      port = parsedPort;
+    }
+    if (host.isEmpty) return null;
+    return (host: host, port: port);
   }
 
   /// Manuel `IP` veya `IP:Port` adresinden bir hedef cihaz kaydı ekler.
   LanRemotePeer? addManualPeer(String hostOrEndpoint, {String? customName}) {
-    final cleaned = hostOrEndpoint
-        .trim()
-        .replaceFirst(RegExp(r'^https?://', caseSensitive: false), '')
-        .replaceAll('/', '');
-    if (cleaned.isEmpty) return null;
-
-    var host = cleaned;
-    var port = defaultHttpPort;
-    if (cleaned.contains(':')) {
-      final parts = cleaned.split(':');
-      host = parts.first.trim();
-      port = int.tryParse(parts.last.trim()) ?? defaultHttpPort;
-    }
-    if (host.isEmpty) return null;
+    final parsed = normalizeManualEndpoint(hostOrEndpoint);
+    if (parsed == null) return null;
+    final host = parsed.host;
+    final port = parsed.port;
 
     final peer = LanRemotePeer(
       instanceId: 'manual_$host:$port',
@@ -880,6 +1003,61 @@ class LanRemoteControlService extends ChangeNotifier {
   }
 
   // --- Gönderici İstemci Çağrıları ---
+
+  static String unreachableMessage(int port) =>
+      'Cihaza ulaşılamadı (Port $port): İki cihaz aynı Wi-Fi\'da değil, Windows Güvenlik Duvarı engelliyor veya alıcı açık değil.';
+
+  static const String invalidPinMessage =
+      'Cihaza erişildi ancak 6 haneli PIN hatalı.';
+
+  /// PIN gerektirmeyen `GET /health` ucu üzerinden hedef alıcıya 4 saniye zaman aşımıyla
+  /// erişilebilirlik kontrolü yapar; ulaşılamazsa net Türkçe ağ/güvenlik duvarı teşhisi fırlatır.
+  Future<LanRemoteHealthStatus> checkHealth(
+    LanRemotePeer peer, {
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    try {
+      final response = await _dio.get<dynamic>(
+        '${peer.baseUrl}/health',
+        options: Options(
+          sendTimeout: timeout,
+          receiveTimeout: timeout,
+          responseType: ResponseType.plain,
+          validateStatus: (_) => true,
+        ),
+      ).timeout(timeout + const Duration(milliseconds: 500));
+
+      final code = response.statusCode ?? 0;
+      if (code != 200) {
+        throw LanRemoteException(unreachableMessage(peer.port), statusCode: code);
+      }
+      final raw = response.data?.toString() ?? '';
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        throw LanRemoteException(unreachableMessage(peer.port));
+      }
+      final health = LanRemoteHealthStatus.fromJson(
+        Map<String, dynamic>.from(decoded),
+        fallbackPort: peer.port,
+      );
+      if (!health.ok) {
+        throw LanRemoteException(unreachableMessage(peer.port));
+      }
+      if (health.deviceName.isNotEmpty) {
+        _discovered[peer.instanceId] = peer.copyWith(
+          deviceName: health.deviceName,
+          platform: health.platform,
+          lastSeen: DateTime.now(),
+        );
+        notifyListeners();
+      }
+      return health;
+    } on LanRemoteException {
+      rethrow;
+    } catch (_) {
+      throw LanRemoteException(unreachableMessage(peer.port));
+    }
+  }
 
   String? _lookupSavedToken(LanRemotePeer peer) {
     return _pairedPeerTokens[peer.endpointKey] ??
@@ -912,10 +1090,13 @@ class LanRemoteControlService extends ChangeNotifier {
     LanRemotePeer peer, {
     String? pin,
   }) async {
+    await checkHealth(peer);
     final res = await _requestJson(
       method: 'GET',
       url: '${peer.baseUrl}/remote/info',
       headers: _buildAuthHeaders(peer, pin: pin),
+      port: peer.port,
+      pinProvided: pin != null && pin.trim().isNotEmpty,
     );
     final info = LanRemotePeerInfo.fromJson(res);
     if (info.issuedToken != null && info.issuedToken!.isNotEmpty) {
@@ -938,11 +1119,14 @@ class LanRemoteControlService extends ChangeNotifier {
     LanRemotePlayRequest request, {
     String? pin,
   }) async {
+    await checkHealth(peer);
     final res = await _requestJson(
       method: 'POST',
       url: '${peer.baseUrl}/remote/play',
       headers: _buildAuthHeaders(peer, pin: pin),
       body: request.toJson(),
+      port: peer.port,
+      pinProvided: pin != null && pin.trim().isNotEmpty,
     );
     final issued = res['token']?.toString();
     if (issued != null && issued.isNotEmpty) {
@@ -969,6 +1153,8 @@ class LanRemoteControlService extends ChangeNotifier {
       url: '${peer.baseUrl}/remote/command',
       headers: _buildAuthHeaders(peer, pin: pin),
       body: body,
+      port: peer.port,
+      pinProvided: pin != null && pin.trim().isNotEmpty,
     );
     final pbRaw = res['playback'];
     return pbRaw is Map
@@ -980,6 +1166,8 @@ class LanRemoteControlService extends ChangeNotifier {
     required String method,
     required String url,
     required Map<String, String> headers,
+    required int port,
+    bool pinProvided = false,
     Map<String, dynamic>? body,
   }) async {
     try {
@@ -1009,24 +1197,25 @@ class LanRemoteControlService extends ChangeNotifier {
 
       if (code == 401) {
         throw LanRemoteException(
-          parsed['message']?.toString() ??
-              'Yetkisiz erişim (401). Lütfen hedef cihazdaki 6 haneli PIN kodunu girin.',
+          pinProvided
+              ? invalidPinMessage
+              : (parsed['message']?.toString() ??
+                  'Cihaza erişildi. Eşleşmek için hedef ekrandaki 6 haneli PIN kodunu girin.'),
           statusCode: 401,
         );
       }
       if (code < 200 || code >= 300) {
         throw LanRemoteException(
-          parsed['error']?.toString() ?? 'Alıcı cihaz isteği reddetti (HTTP $code).',
+          parsed['error']?.toString() ??
+              'Alıcı cihaz isteği reddetti (HTTP $code).',
           statusCode: code,
         );
       }
       return parsed;
     } on LanRemoteException {
       rethrow;
-    } on DioException catch (e) {
-      throw LanRemoteException(
-        'Hedef cihaza ulaşılamadı (${e.message ?? 'ağ hatası'}). Aynı Wi-Fi/LAN ağında olduğunuzu doğrulayın.',
-      );
+    } on DioException {
+      throw LanRemoteException(unreachableMessage(port));
     }
   }
 

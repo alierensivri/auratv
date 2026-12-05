@@ -98,7 +98,7 @@ class _HomeShellState extends State<HomeShell> {
         _handleIncomingLanRemotePlay;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (MediaQuery.sizeOf(context).width >= 900) {
+      if (widget.controller.isTvMode) {
         unawaited(widget.controller.ensureTvDefaultLanRemoteReceiver());
       }
     });
@@ -106,14 +106,17 @@ class _HomeShellState extends State<HomeShell> {
 
   Future<void> _handleIncomingLanRemotePlay(LanRemotePlayRequest req) async {
     if (!mounted) return;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => AuraPlayerScreen(
-          controller: widget.controller,
-          item: req.item,
-          streamUrl: req.streamUrl,
-          episode: req.episode,
-          startPositionSeconds: req.startPositionSeconds,
+    // Rota kapanmasını beklemeden oynatıcıyı hemen aç ki /remote/play HTTP 200 yanıtı anında dönsün!
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => AuraPlayerScreen(
+            controller: widget.controller,
+            item: req.item,
+            streamUrl: req.streamUrl,
+            episode: req.episode,
+            startPositionSeconds: req.startPositionSeconds,
+          ),
         ),
       ),
     );
@@ -536,9 +539,16 @@ class _HomeShellState extends State<HomeShell> {
           return Scaffold(
             body: Row(
               children: [
-                _buildAlwaysLabeledSidebar(),
+                FocusTraversalGroup(
+                  policy: OrderedTraversalPolicy(),
+                  child: _buildAlwaysLabeledSidebar(),
+                ),
                 const VerticalDivider(width: 1, color: Colors.white10),
-                Expanded(child: body),
+                Expanded(
+                  child: FocusTraversalGroup(
+                    child: body,
+                  ),
+                ),
               ],
             ),
           );
@@ -925,16 +935,18 @@ class _HomeShellState extends State<HomeShell> {
       scrollCacheExtent: const ScrollCacheExtent.pixels(320),
       slivers: [
         SliverFloatingHeader(
-          child: ColoredBox(
-            color: AuraColors.bgPrimary.withValues(alpha: 0.97),
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(
-                hPad,
-                isCompact ? 10 : 16,
-                hPad,
-                10,
+          child: FocusTraversalGroup(
+            child: ColoredBox(
+              color: AuraColors.bgPrimary.withValues(alpha: 0.97),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  hPad,
+                  isCompact ? 10 : 16,
+                  hPad,
+                  10,
+                ),
+                child: header,
               ),
-              child: header,
             ),
           ),
         ),
@@ -2456,10 +2468,12 @@ class _LiveFolderCardState extends State<_LiveFolderCard> {
         color: AuraColors.bgSurface,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: highlighted
-              ? widget.accentColor
-              : Colors.white.withValues(alpha: 0.08),
-          width: highlighted ? 2.2 : 1.0,
+          color: _focused
+              ? AuraColors.accentCyan
+              : (highlighted
+                  ? widget.accentColor
+                  : Colors.white.withValues(alpha: 0.08)),
+          width: _focused ? 2.5 : (highlighted ? 2.0 : 1.0),
         ),
         boxShadow: (highlighted && !widget.lowResourceMode)
             ? [
@@ -2600,7 +2614,16 @@ class _SideNavTileState extends State<_SideNavTile> {
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: FocusableActionDetector(
-        onShowFocusHighlight: (v) => setState(() => _focused = v),
+        onShowFocusHighlight: (v) {
+          setState(() => _focused = v);
+          if (v) {
+            Scrollable.ensureVisible(
+              context,
+              alignment: 0.35,
+              duration: const Duration(milliseconds: 100),
+            );
+          }
+        },
         onShowHoverHighlight: (v) => setState(() => _hovered = v),
         actions: <Type, Action<Intent>>{
           ActivateIntent: CallbackAction<ActivateIntent>(
@@ -2629,7 +2652,7 @@ class _SideNavTileState extends State<_SideNavTile> {
                     : (active
                         ? AuraColors.accent.withValues(alpha: 0.6)
                         : Colors.transparent),
-                width: _focused ? 2 : 1,
+                width: _focused ? 2.5 : 1,
               ),
             ),
             child: Column(

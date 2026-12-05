@@ -65,6 +65,61 @@ class LanRemoteSettingsCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 12),
+                if (remote.receiverBindError != null) ...[
+                  Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AuraColors.danger.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: AuraColors.danger.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Icon(
+                          Icons.error_outline_rounded,
+                          size: 20,
+                          color: AuraColors.danger,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'LAN Alıcı Sunucusu Başlatılamadı',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: AuraColors.danger,
+                                ),
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                remote.receiverBindError!,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AuraColors.textSecondary,
+                                  height: 1.35,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () async {
+                            await controller.setLanRemoteReceiverEnabled(true);
+                          },
+                          child: const Text('Tekrar Dene'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (remote.isReceiverRunning) ...[
                   Container(
                     width: double.infinity,
@@ -95,7 +150,7 @@ class LanRemoteSettingsCard extends StatelessWidget {
                                 const SizedBox(width: 6),
                                 Flexible(
                                   child: Text(
-                                    'Alıcı Aktif: ${remote.receiverEndpoint ?? 'hazır'}',
+                                    'Alıcı Aktif (${remote.receiverBindAddress ?? '0.0.0.0'}:${remote.receiverPort ?? 49225}): ${remote.receiverEndpoint ?? 'hazır'}',
                                     style: const TextStyle(
                                       fontSize: 13,
                                       fontWeight: FontWeight.w600,
@@ -129,6 +184,25 @@ class LanRemoteSettingsCard extends StatelessWidget {
                             ),
                           ],
                         ),
+                        if (remote.candidateLanEndpoints.length > 1) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            'Geçerli Yerel Ağ Adresleri: ${remote.candidateLanEndpoints.join(' • ')}',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: AuraColors.accentCyan,
+                            ),
+                          ),
+                        ] else if (remote.candidateLanEndpoints.isEmpty) ...[
+                          const SizedBox(height: 6),
+                          const Text(
+                            'Uyarı: Aktif yerel Wi-Fi/Ethernet IPv4 adresi bulunamadı (VPN/sanal adaptör açık olabilir).',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: AuraColors.warning,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 8),
                         Text(
                           'Eşleştirilmiş cihaz sayısı: ${remote.pairedClientCount} • Ağda bulunan cihaz: ${peers.length}',
@@ -167,6 +241,13 @@ class LanRemoteSettingsCard extends StatelessWidget {
                       },
                       icon: const Icon(Icons.password_rounded, size: 18),
                       label: const Text('Yeni PIN'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        await remote.refreshNetworkInterfaces();
+                      },
+                      icon: const Icon(Icons.lan_rounded, size: 18),
+                      label: const Text('IP Yenile'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () async {
@@ -213,6 +294,8 @@ Future<void> showLanPeerPickerForRemote({
   final remote = controller.lanRemote;
   final manualCtrl = TextEditingController();
   final pinCtrl = TextEditingController();
+  var checkingManual = false;
+  String? manualError;
 
   await showModalBottomSheet<void>(
     context: context,
@@ -222,143 +305,199 @@ Future<void> showLanPeerPickerForRemote({
       borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
     ),
     builder: (sheetCtx) {
-      return Padding(
-        padding: EdgeInsets.fromLTRB(
-          18,
-          16,
-          18,
-          MediaQuery.of(sheetCtx).viewInsets.bottom + 18,
-        ),
-        child: ListenableBuilder(
-          listenable: remote,
-          builder: (context, _) {
-            final peers = remote.discoveredPeers;
-            return SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+      return StatefulBuilder(
+        builder: (sheetCtx, setModalState) {
+          return Padding(
+            padding: EdgeInsets.fromLTRB(
+              18,
+              16,
+              18,
+              MediaQuery.of(sheetCtx).viewInsets.bottom + 18,
+            ),
+            child: ListenableBuilder(
+              listenable: remote,
+              builder: (context, _) {
+                final peers = remote.discoveredPeers;
+                return SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Icon(
-                        Icons.settings_remote_rounded,
-                        color: AuraColors.accentCyan,
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.settings_remote_rounded,
+                            color: AuraColors.accentCyan,
+                          ),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                            child: Text(
+                              'Kumanda Edilecek Cihazı Seçin',
+                              style: TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: () => Navigator.of(sheetCtx).pop(),
+                            icon: const Icon(Icons.close_rounded),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 8),
-                      const Expanded(
-                        child: Text(
-                          'Kumanda Edilecek Cihazı Seçin',
-                          style: TextStyle(
-                            fontSize: 17,
-                            fontWeight: FontWeight.w700,
+                      const SizedBox(height: 8),
+                      if (peers.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 8),
+                          child: Text(
+                            'Henüz otomatik keşfedilen TV/PC yok. Hedef cihazda "LAN Uzaktan Kontrol" alıcısını açın veya aşağıya IP adresini yazın (port yazılmazsa 49225 kullanılır).',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: AuraColors.textSecondary,
+                            ),
+                          ),
+                        )
+                      else
+                        ...peers.map((peer) {
+                          final paired = remote.hasSavedTokenForPeer(peer);
+                          return ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              peer.platform == 'windows'
+                                  ? Icons.desktop_windows_rounded
+                                  : Icons.tv_rounded,
+                              color: AuraColors.accentCyan,
+                            ),
+                            title: Text(peer.deviceName),
+                            subtitle: Text(
+                              '${peer.endpointKey} • ${paired ? 'Eşleştirildi' : 'PIN gerekli'}',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            trailing: FilledButton.tonal(
+                              onPressed: () {
+                                Navigator.of(sheetCtx).pop();
+                                showLanMiniRemoteSheet(
+                                  context: context,
+                                  controller: controller,
+                                  peer: peer,
+                                  initialPin: pinCtrl.text.trim(),
+                                );
+                              },
+                              child: const Text('Bağlan'),
+                            ),
+                          );
+                        }),
+                      const Divider(height: 22),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: DpadTextFieldEscape(
+                              child: TextField(
+                                controller: manualCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'Manuel IP veya IP:Port',
+                                  hintText: '192.168.1.35',
+                                  isDense: true,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          SizedBox(
+                            width: 112,
+                            child: DpadTextFieldEscape(
+                              child: TextField(
+                                controller: pinCtrl,
+                                keyboardType: TextInputType.number,
+                                maxLength: 6,
+                                decoration: const InputDecoration(
+                                  labelText: '6 Haneli PIN',
+                                  counterText: '',
+                                  isDense: true,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (manualError != null) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          manualError!,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AuraColors.danger,
                           ),
                         ),
-                      ),
-                      IconButton(
-                        onPressed: () => Navigator.of(sheetCtx).pop(),
-                        icon: const Icon(Icons.close_rounded),
+                      ],
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: FilledButton.icon(
+                          onPressed: checkingManual
+                              ? null
+                              : () async {
+                                  final peer =
+                                      remote.addManualPeer(manualCtrl.text);
+                                  if (peer == null) {
+                                    setModalState(() {
+                                      manualError =
+                                          'Lütfen geçerli bir yerel IP adresi girin (ör. 192.168.1.35).';
+                                    });
+                                    return;
+                                  }
+                                  setModalState(() {
+                                    checkingManual = true;
+                                    manualError = null;
+                                  });
+                                  try {
+                                    final health =
+                                        await remote.checkHealth(peer);
+                                    final enrichedPeer = peer.copyWith(
+                                      deviceName: health.deviceName,
+                                      platform: health.platform,
+                                    );
+                                    if (!sheetCtx.mounted) return;
+                                    Navigator.of(sheetCtx).pop();
+                                    if (!context.mounted) return;
+                                    unawaited(
+                                      showLanMiniRemoteSheet(
+                                        context: context,
+                                        controller: controller,
+                                        peer: enrichedPeer,
+                                        initialPin: pinCtrl.text.trim(),
+                                      ),
+                                    );
+                                  } catch (e) {
+                                    if (!sheetCtx.mounted) return;
+                                    setModalState(() {
+                                      checkingManual = false;
+                                      manualError = e.toString();
+                                    });
+                                  }
+                                },
+                          icon: checkingManual
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child:
+                                      CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.link_rounded, size: 18),
+                          label: Text(
+                            checkingManual
+                                ? 'Kontrol Ediliyor...'
+                                : 'Manuel Cihaza Bağlan',
+                          ),
+                        ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 8),
-                  if (peers.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 8),
-                      child: Text(
-                        'Henüz otomatik keşfedilen TV/PC yok. Hedef cihazda "LAN Uzaktan Kontrol" alıcısını açın veya aşağıya IP:Port yazın.',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: AuraColors.textSecondary,
-                        ),
-                      ),
-                    )
-                  else
-                    ...peers.map((peer) {
-                      final paired = remote.hasSavedTokenForPeer(peer);
-                      return ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(
-                          peer.platform == 'windows'
-                              ? Icons.desktop_windows_rounded
-                              : Icons.tv_rounded,
-                          color: AuraColors.accentCyan,
-                        ),
-                        title: Text(peer.deviceName),
-                        subtitle: Text(
-                          '${peer.endpointKey} • ${paired ? 'Eşleştirildi' : 'PIN gerekli'}',
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                        trailing: FilledButton.tonal(
-                          onPressed: () {
-                            Navigator.of(sheetCtx).pop();
-                            showLanMiniRemoteSheet(
-                              context: context,
-                              controller: controller,
-                              peer: peer,
-                              initialPin: pinCtrl.text.trim(),
-                            );
-                          },
-                          child: const Text('Bağlan'),
-                        ),
-                      );
-                    }),
-                  const Divider(height: 22),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: DpadTextFieldEscape(
-                          child: TextField(
-                            controller: manualCtrl,
-                            decoration: const InputDecoration(
-                              labelText: 'Manuel IP:Port',
-                              hintText: '192.168.1.35:49225',
-                              isDense: true,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        width: 112,
-                        child: DpadTextFieldEscape(
-                          child: TextField(
-                            controller: pinCtrl,
-                            keyboardType: TextInputType.number,
-                            maxLength: 6,
-                            decoration: const InputDecoration(
-                              labelText: '6 Haneli PIN',
-                              counterText: '',
-                              isDense: true,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: FilledButton.icon(
-                      onPressed: () {
-                        final peer = remote.addManualPeer(manualCtrl.text);
-                        if (peer == null) return;
-                        Navigator.of(sheetCtx).pop();
-                        showLanMiniRemoteSheet(
-                          context: context,
-                          controller: controller,
-                          peer: peer,
-                          initialPin: pinCtrl.text.trim(),
-                        );
-                      },
-                      icon: const Icon(Icons.link_rounded, size: 18),
-                      label: const Text('Manuel Cihaza Bağlan'),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        ),
+                );
+              },
+            ),
+          );
+        },
       );
     },
   );

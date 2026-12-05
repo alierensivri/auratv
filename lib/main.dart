@@ -28,18 +28,26 @@ class AuraTvApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'AuraTV',
-      debugShowCheckedModeBanner: false,
-      theme: AuraTheme.darkTheme(),
-      shortcuts: <ShortcutActivator, Intent>{
-        ...WidgetsApp.defaultShortcuts,
-        const SingleActivator(LogicalKeyboardKey.select):
-            const ActivateIntent(),
-        const SingleActivator(LogicalKeyboardKey.gameButtonA):
-            const ActivateIntent(),
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        return AuraTvModeScope(
+          isTvMode: controller.isTvMode,
+          child: MaterialApp(
+            title: 'AuraTV',
+            debugShowCheckedModeBanner: false,
+            theme: AuraTheme.darkTheme(),
+            shortcuts: <ShortcutActivator, Intent>{
+              ...WidgetsApp.defaultShortcuts,
+              const SingleActivator(LogicalKeyboardKey.select):
+                  const ActivateIntent(),
+              const SingleActivator(LogicalKeyboardKey.gameButtonA):
+                  const ActivateIntent(),
+            },
+            home: HomeShell(controller: controller),
+          ),
+        );
       },
-      home: HomeShell(controller: controller),
     );
   }
 }

@@ -181,7 +181,7 @@ class CatalogFilterBar extends StatelessWidget {
         if (availableGenres.isNotEmpty) ...[
           const SizedBox(height: 8),
           SizedBox(
-            height: 36,
+            height: 38,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: availableGenres.length + 1,
@@ -189,26 +189,53 @@ class CatalogFilterBar extends StatelessWidget {
               itemBuilder: (context, index) {
                 if (index == 0) {
                   final allSelected = selectedGenres.isEmpty;
-                  return ChoiceChip(
-                    visualDensity: VisualDensity.compact,
-                    label: const Text('Tümü'),
-                    selected: allSelected,
-                    onSelected: (_) => onClearGenres(),
+                  return _EnsureChipVisibleOnFocus(
+                    child: ChoiceChip(
+                      visualDensity: VisualDensity.compact,
+                      label: const Text('Tümü'),
+                      selected: allSelected,
+                      onSelected: (_) => onClearGenres(),
+                    ),
                   );
                 }
                 final bucket = availableGenres[index - 1];
                 final selected = selectedGenres.contains(bucket.name);
-                return FilterChip(
-                  visualDensity: VisualDensity.compact,
-                  label: Text('${bucket.name} (${bucket.count})'),
-                  selected: selected,
-                  onSelected: (_) => onToggleGenre(bucket.name),
+                return _EnsureChipVisibleOnFocus(
+                  child: FilterChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text('${bucket.name} (${bucket.count})'),
+                    selected: selected,
+                    onSelected: (_) => onToggleGenre(bucket.name),
+                  ),
                 );
               },
             ),
           ),
         ],
       ],
+    );
+  }
+}
+
+class _EnsureChipVisibleOnFocus extends StatelessWidget {
+  final Widget child;
+
+  const _EnsureChipVisibleOnFocus({required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      canRequestFocus: false,
+      onFocusChange: (hasFocus) {
+        if (hasFocus) {
+          Scrollable.ensureVisible(
+            context,
+            alignment: 0.4,
+            duration: const Duration(milliseconds: 120),
+          );
+        }
+      },
+      child: child,
     );
   }
 }

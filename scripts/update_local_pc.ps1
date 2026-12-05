@@ -103,3 +103,39 @@ foreach ($t in $targets) {
 
 $sw.Stop()
 Write-Output ("Yerel PC sürümü {0:N1} saniyede güncellendi!" -f $sw.Elapsed.TotalSeconds)
+
+# --- Windows Güvenlik Duvarı (LAN Uzaktan Kumanda & Relay TCP/UDP 49225) Kontrolü ---
+$ruleTcpName = "AuraTV LAN Remote TCP 49225"
+$ruleUdpName = "AuraTV LAN Discovery UDP 49226"
+$exePath = "$distDir\auratv.exe"
+
+$existingTcp = Get-NetFirewallRule -DisplayName $ruleTcpName -ErrorAction SilentlyContinue
+$existingUdp = Get-NetFirewallRule -DisplayName $ruleUdpName -ErrorAction SilentlyContinue
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+if (($null -ne $existingTcp -and $existingTcp.Enabled -eq 'True') -and ($null -ne $existingUdp -and $existingUdp.Enabled -eq 'True')) {
+    Write-Output "[FIREWALL OK] Windows Güvenlik Duvarı kuralları aktif (TCP 49225/49221 & UDP 49226/49222)."
+} elseif ($isAdmin) {
+    if ($null -eq $existingTcp) {
+        New-NetFirewallRule -DisplayName $ruleTcpName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 49225,49221 -Profile Private,Domain | Out-Null
+    } else {
+        Enable-NetFirewallRule -DisplayName $ruleTcpName | Out-Null
+    }
+    if ($null -eq $existingUdp) {
+        New-NetFirewallRule -DisplayName $ruleUdpName -Direction Inbound -Action Allow -Protocol UDP -LocalPort 49226,49222 -Profile Private,Domain | Out-Null
+    } else {
+        Enable-NetFirewallRule -DisplayName $ruleUdpName | Out-Null
+    }
+    if (Test-Path $exePath) {
+        $exeRuleName = "AuraTV Executable Inbound"
+        if ($null -eq (Get-NetFirewallRule -DisplayName $exeRuleName -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName $exeRuleName -Direction Inbound -Action Allow -Program $exePath -Profile Private,Domain | Out-Null
+        }
+    }
+    Write-Output "[FIREWALL AÇILDI] Yönetici yetkisiyle TCP 49225/49221, UDP 49226/49222 ve auratv.exe gelen bağlantı kuralları eklendi."
+} else {
+    $oneLiner = "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command `"New-NetFirewallRule -DisplayName ''AuraTV LAN Remote TCP 49225'' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 49225,49221 -Profile Private,Domain; New-NetFirewallRule -DisplayName ''AuraTV LAN Discovery UDP 49226'' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 49226,49222 -Profile Private,Domain`"' "
+    Write-Output "[FIREWALL UYARISI] TCP/UDP 49225 gelen bağlantı kuralı henüz tanımlı değil (yönetici yetkisi yok)."
+    Write-Output "Telefon -> Windows PC bağlantısı engellenirse şu tek satırlık PowerShell komutunu çalıştırın:"
+    Write-Output $oneLiner
+}

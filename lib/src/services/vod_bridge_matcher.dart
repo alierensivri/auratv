@@ -123,6 +123,37 @@ class VodBridgeMatcher {
     required List<MediaItem> iptvCatalog,
   }) {
     if (iptvCatalog.isEmpty) return null;
+    final targetTmdb =
+        (stremioItem.tmdbId != null && stremioItem.tmdbId! > 0)
+            ? stremioItem.tmdbId
+            : null;
+    final targetImdb = stremioItem.resolvedImdbId?.toLowerCase();
+    final wantSeries = stremioItem.kind == MediaKind.series;
+
+    // 1) Önce kesin TMDB veya IMDb kimliği eşleşmesini kontrol et (İngilizce <-> Türkçe başlık farkını aşar)
+    if (targetTmdb != null || (targetImdb != null && targetImdb.isNotEmpty)) {
+      for (final cand in iptvCatalog) {
+        if (cand.id == stremioItem.id) continue;
+        if (StremioAddonClient.isStremioItemId(cand.id) ||
+            cand.id.startsWith('tvmaze_')) {
+          continue;
+        }
+        if (wantSeries && cand.kind != MediaKind.series) continue;
+        if (!wantSeries && cand.kind == MediaKind.series) continue;
+        if (cand.kind == MediaKind.live) continue;
+
+        if (targetTmdb != null && cand.tmdbId == targetTmdb) {
+          return cand;
+        }
+        final candImdb = cand.resolvedImdbId?.toLowerCase();
+        if (targetImdb != null &&
+            targetImdb.isNotEmpty &&
+            candImdb == targetImdb) {
+          return cand;
+        }
+      }
+    }
+
     final targetNorm = normalizeTitle(stremioItem.title);
     if (targetNorm.isEmpty) return null;
 
@@ -130,14 +161,16 @@ class VodBridgeMatcher {
         targetNorm.split(' ').where((t) => t.isNotEmpty).toSet();
     final targetYear =
         int.tryParse(extractYear(stremioItem.year, stremioItem.title) ?? '');
-    final wantSeries = stremioItem.kind == MediaKind.series;
 
     MediaItem? best;
     var bestScore = 0.0;
 
     for (final cand in iptvCatalog) {
       if (cand.id == stremioItem.id) continue;
-      if (StremioAddonClient.isStremioItemId(cand.id)) continue;
+      if (StremioAddonClient.isStremioItemId(cand.id) ||
+          cand.id.startsWith('tvmaze_')) {
+        continue;
+      }
       if (wantSeries && cand.kind != MediaKind.series) continue;
       if (!wantSeries && cand.kind == MediaKind.series) continue;
       if (cand.kind == MediaKind.live) continue;

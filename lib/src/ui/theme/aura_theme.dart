@@ -2,6 +2,27 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_models.dart';
 
+/// Google TV / kumanda modunun tüm alt ağaca reaktif olarak iletilmesini sağlayan kapsam.
+class AuraTvModeScope extends InheritedWidget {
+  final bool isTvMode;
+
+  const AuraTvModeScope({
+    super.key,
+    required this.isTvMode,
+    required super.child,
+  });
+
+  static bool isTvModeOf(BuildContext context) {
+    final scope =
+        context.dependOnInheritedWidgetOfExactType<AuraTvModeScope>();
+    return scope?.isTvMode ?? false;
+  }
+
+  @override
+  bool updateShouldNotify(AuraTvModeScope oldWidget) =>
+      oldWidget.isTvMode != isTvMode;
+}
+
 class AuraColors {
   static const bgPrimary = Color(0xFF080A10);
   static const bgSurface = Color(0xFF121622);
@@ -20,11 +41,66 @@ class AuraTheme {
     final base = ThemeData.dark(useMaterial3: true);
     return base.copyWith(
       scaffoldBackgroundColor: AuraColors.bgPrimary,
+      focusColor: AuraColors.accentCyan.withValues(alpha: 0.24),
       colorScheme: const ColorScheme.dark(
         primary: AuraColors.accent,
         secondary: AuraColors.accentCyan,
         surface: AuraColors.bgSurface,
         error: AuraColors.danger,
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: ButtonStyle(
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return const BorderSide(color: AuraColors.accentCyan, width: 2.5);
+            }
+            return null;
+          }),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: ButtonStyle(
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return const BorderSide(color: AuraColors.accentCyan, width: 2.5);
+            }
+            return BorderSide(color: Colors.white.withValues(alpha: 0.24));
+          }),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: ButtonStyle(
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return const BorderSide(color: AuraColors.accentCyan, width: 2.5);
+            }
+            return BorderSide.none;
+          }),
+        ),
+      ),
+      iconButtonTheme: IconButtonThemeData(
+        style: ButtonStyle(
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return const BorderSide(color: AuraColors.accentCyan, width: 2.5);
+            }
+            return null;
+          }),
+        ),
+      ),
+      chipTheme: base.chipTheme.copyWith(
+        side: WidgetStateBorderSide.resolveWith((states) {
+          if (states.contains(WidgetState.focused)) {
+            return const BorderSide(color: AuraColors.accentCyan, width: 2.5);
+          }
+          if (states.contains(WidgetState.selected)) {
+            return BorderSide(
+              color: AuraColors.accentCyan.withValues(alpha: 0.65),
+              width: 1.2,
+            );
+          }
+          return BorderSide(color: Colors.white.withValues(alpha: 0.14));
+        }),
       ),
       cardTheme: CardThemeData(
         color: AuraColors.bgSurface,

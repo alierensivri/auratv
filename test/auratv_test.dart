@@ -21,6 +21,7 @@ import 'package:auratv/src/services/xtream_client.dart';
 import 'package:auratv/src/state/app_controller.dart';
 import 'package:auratv/src/storage/secure_vault.dart';
 import 'package:auratv/src/ui/player/next_episode_overlay.dart';
+import 'package:auratv/src/ui/theme/aura_theme.dart';
 import 'package:auratv/src/ui/widgets/aura_search_field.dart';
 import 'package:auratv/src/ui/widgets/catalog_filter_bar.dart';
 import 'package:flutter/services.dart';
@@ -2643,13 +2644,14 @@ seg1.m4s
     expect(androidSwCustom['user-agent'], 'CustomTV/2.1');
     expect(androidSwCustom['hwdec'], 'no');
 
-    // Masaüstü Windows'ta tls-verify zorlanmamalı
+    // Masaüstü Windows'ta da bozuk IPTV SSL sertifikaları için tls-verify=no uygulanmalı
     final desktopProps = PlaybackWatchdog.buildNativeMpvNetworkProperties(
       mergedHeaders: PlaybackWatchdog.mergeHttpHeaders(),
       decoderMode: VideoDecoderMode.auto,
       isAndroidOverride: false,
     );
-    expect(desktopProps.containsKey('tls-verify'), isFalse);
+    expect(desktopProps['tls-verify'], 'no');
+    expect(desktopProps['network-timeout'], '15');
     expect(desktopProps['user-agent'], 'VLC/3.0.20');
 
     // 3) Hata teşhisi sınıflandırması ve decoderMode JSON kalıcılığı
@@ -2677,5 +2679,382 @@ seg1.m4s
     );
     final restored = PlayerComfortPrefs.fromJson(prefs.toJson());
     expect(restored.decoderMode, VideoDecoderMode.software);
+  });
+
+  test(
+      'Canlı TV .ts <-> .m3u8 format yedeği, IPTVSmartersPro UA yedeği, URL/EXTVLCOPT başlık temizliği ve şifre maskeleme sırayla çalışır',
+      () async {
+    // 1) Gizli yeni satır, eksik şema ve çift eğik çizgi temizliği
+    expect(
+      PlaybackWatchdog.sanitizeStreamUrl(
+        '  \r\npanel.example.com:8080//live///ali//gizli123//501.ts?token=a//b\r\n  ',
+      ),
+      'http://panel.example.com:8080/live/ali/gizli123/501.ts?token=a//b',
+    );
+    // Şifre ve token maskeleme
+    final masked = PlaybackWatchdog.maskUrlCredentials(
+      'http://panel.example.com:8080/live/ali/gizli123/501.ts?token=secret999&type=ts',
+    );
+    expect(masked, isNot(contains('ali')));
+    expect(masked, isNot(contains('gizli123')));
+    expect(masked, isNot(contains('secret999')));
+    expect(masked, contains('***'));
+
+    // 2) M3U #EXTVLCOPT (User-Agent, Referer, Origin) ayrıştırma ve yönlendirme özellikleri
+    const vlcM3u = '''
+#EXTM3U
+#EXTINF:-1 group-title="TR: SPOR",SPOR HD
+#EXTVLCOPT:http-user-agent=MyCustomIPTV/4.0
+#EXTVLCOPT:http-referrer=https://origin.panel.tv/player
+#EXTVLCOPT:http-origin=https://origin.panel.tv
+  http://edge.panel.tv:8080//live//u/p/777.ts\r
+''';
+    final parsedM3u = XtreamAndCatalogClient.parseM3uContent(vlcM3u);
+    expect(parsedM3u.length, 1);
+    expect(
+      parsedM3u.single.directStreamUrl,
+      'http://edge.panel.tv:8080/live/u/p/777.ts',
+    );
+    expect(parsedM3u.single.httpHeaders?['User-Agent'], 'MyCustomIPTV/4.0');
+    expect(
+      parsedM3u.single.httpHeaders?['Referer'],
+      'https://origin.panel.tv/player',
+    );
+    expect(
+      parsedM3u.single.httpHeaders?['Origin'],
+      'https://origin.panel.tv',
+    );
+    expect(
+      PlaybackWatchdog.hasCustomUserAgent(
+        itemHeaders: parsedM3u.single.httpHeaders,
+      ),
+      isTrue,
+    );
+    final mpvProps = PlaybackWatchdog.buildNativeMpvNetworkProperties(
+      mergedHeaders: PlaybackWatchdog.mergeHttpHeaders(
+        itemHeaders: parsedM3u.single.httpHeaders,
+      ),
+    );
+    expect(mpvProps['user-agent'], 'MyCustomIPTV/4.0');
+    expect(mpvProps['referrer'], 'https://origin.panel.tv/player');
+    expect(mpvProps['demuxer-lavf-o'], contains('protocol_whitelist='));
+    expect(
+      mpvProps['demuxer-lavf-o'],
+      contains('reconnect=1,reconnect_streamed=1,reconnect_delay_max=5'),
+    );
+
+    // 3) Sıralı kurtarma zinciri: önce .ts -> .m3u8 format yedeği, sonra tek seferlik IPTVSmartersPro UA yedeği
+    final events = <String>[];
+    var exhausted = false;
+    final watchdog = PlaybackWatchdog(
+      stallThreshold: const Duration(seconds: 10),
+      retryDelays: const [Duration(milliseconds: 20)],
+      onReconnectUrl: (url) async {
+        events.add('reconnect:$url');
+      },
+      shouldTryUserAgentFallback: () => true,
+      onReconnectWithUserAgent: (url, ua) async {
+        events.add('ua:$ua:$url');
+      },
+      onExhausted: () => exhausted = true,
+    );
+
+    try {
+      watchdog.startMonitoring(
+        activeUrl: 'http://panel.example.com:8080/live/u/p/900?token=xyz',
+        isLive: true,
+      );
+
+      // Adım a: Uzantısız canlı URL -> query korunarak .m3u8 yedeği
+      watchdog.onStreamError('HTTP 403 Forbidden');
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      expect(watchdog.triedTsFallback, isTrue);
+      expect(watchdog.triedUaFallback, isFalse);
+
+      // Adım b: .m3u8 de 403 döndürünce tek seferlik IPTVSmartersPro UA yedeği
+      watchdog.onStreamError('HTTP 403 Forbidden');
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      expect(watchdog.triedUaFallback, isTrue);
+
+      // Sonraki hatalarda sonsuz döngüye girmeden kademeli denemeyi bitirip onExhausted çağırır
+      watchdog.onStreamError('HTTP 403 Forbidden');
+      await Future<void>.delayed(const Duration(milliseconds: 45));
+      watchdog.onStreamError('HTTP 403 Forbidden');
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+
+      expect(events, [
+        'reconnect:http://panel.example.com:8080/live/u/p/900.m3u8?token=xyz',
+        'ua:IPTVSmartersPro:http://panel.example.com:8080/live/u/p/900.m3u8?token=xyz',
+        'reconnect:http://panel.example.com:8080/live/u/p/900.m3u8?token=xyz',
+      ]);
+      expect(exhausted, isTrue);
+    } finally {
+      watchdog.dispose();
+    }
+  });
+
+  testWidgets(
+      'TV modunda AuraSearchField satır içi TextField üretmez, OK/Select ile TV Arama Diyaloğu açar ve Back/Escape ile kapatır',
+      (tester) async {
+    // 1) isAndroidTv MethodChannel doğrulaması
+    const channel = MethodChannel(VoiceSearchService.channelName);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'isAndroidTv') return true;
+      return null;
+    });
+    try {
+      const tvVoice = VoiceSearchService(
+        channel: channel,
+        overrideIsAndroid: true,
+        overrideIsWindows: false,
+      );
+      expect(await tvVoice.detectAndroidTv(), isTrue);
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+    }
+
+    // 2) TV Modu aktifken ana ekranda sıfır satır içi TextField + Diyalog akışı
+    final searchCtrl = TextEditingController();
+    final submitted = <String>[];
+    final topBtnFocus = FocusNode(debugLabel: 'TvTopBtn');
+
+    await tester.pumpWidget(
+      AuraTvModeScope(
+        isTvMode: true,
+        child: MaterialApp(
+          shortcuts: <ShortcutActivator, Intent>{
+            ...WidgetsApp.defaultShortcuts,
+            const SingleActivator(LogicalKeyboardKey.select):
+                const ActivateIntent(),
+          },
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                children: [
+                  FilledButton(
+                    focusNode: topBtnFocus,
+                    autofocus: true,
+                    onPressed: () {},
+                    child: const Text('Üst Sekme'),
+                  ),
+                  const SizedBox(height: 16),
+                  AuraSearchField(
+                    controller: searchCtrl,
+                    hintText: 'TV Kanal veya Film Ara...',
+                    onSubmitted: submitted.add,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Ana ekranda kesinlikle satır içi TextField olmamalı!
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('TV Kanal veya Film Ara...'), findsOneWidget);
+
+    // Aşağı ok ile arama butonuna geçince klavye / TextField açılmamalı
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNothing);
+
+    // OK (select) basılınca TV Arama Diyaloğu açılmalı (yalnızca diyalog içinde 1 TextField)
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.byType(TextField), findsOneWidget);
+
+    // Escape / Back basılınca diyalog kapanmalı ve ana ekranda yine TextField olmamalı
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+
+    // Tekrar OK ile açıp metin girip Ara'ya basınca sorgu iletilmeli ve diyalog kapanmalı
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '  Ezel. ');
+    await tester.pump();
+    await tester.tap(find.text('Ara'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(searchCtrl.text, 'Ezel');
+    expect(submitted, ['Ezel']);
+
+    topBtnFocus.dispose();
+    searchCtrl.dispose();
+  });
+
+  test(
+      'LAN akıllı IPv4 seçici sanal adaptörleri (WSL/vEthernet/WARP) eler ve gerçek HttpServer üzerinde GET /health + PIN + kumanda uçtan uca çalışır',
+      () async {
+    // 1) Sanal adaptör ve link-local temizliği + çoklu gerçek adaptör sıralaması
+    final entries = LanStreamRelayService.selectValidLanIpv4Entries([
+      (interfaceName: 'vEthernet (WSL)', addresses: ['172.24.16.1']),
+      (interfaceName: 'CloudflareWARP', addresses: ['172.16.0.2']),
+      (interfaceName: 'Tailscale', addresses: ['100.88.1.4']),
+      (interfaceName: 'Ethernet 2', addresses: ['169.254.10.20']),
+      (interfaceName: 'Ethernet', addresses: ['10.0.0.45']),
+      (interfaceName: 'Wi-Fi', addresses: ['192.168.1.38']),
+    ]);
+    expect(
+      entries.map((e) => e.ip).toList(),
+      ['192.168.1.38', '10.0.0.45'],
+    );
+    expect(
+      LanStreamRelayService.selectBestLanIpv4([
+        (interfaceName: 'vEthernet (WSL)', addresses: ['172.24.16.1']),
+        (interfaceName: 'Wi-Fi', addresses: ['192.168.1.38']),
+      ]),
+      '192.168.1.38',
+    );
+
+    // Manuel IP giriş temizliği (varsayılan :49225 ekleme)
+    final norm = LanRemoteControlService.normalizeManualEndpoint(
+      '  http://192.168.1.55/  ',
+    );
+    expect(norm?.host, '192.168.1.55');
+    expect(norm?.port, 49225);
+
+    // 2) Gerçek HttpServer (0.0.0.0) üzerinde /health, yanlış PIN teşhisi, ulaşılamayan port teşhisi ve kumanda komutları
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+
+    final receiverVault = SecureVault(supportDirectory: tempDir);
+    final senderDir =
+        await Directory('${tempDir.path}${Platform.pathSeparator}sender_v133')
+            .create(recursive: true);
+    final senderVault = SecureVault(supportDirectory: senderDir);
+
+    final receiver = LanRemoteControlService(
+      vault: receiverVault,
+      deviceName: 'Oturma Odası PC',
+      platformLabel: 'windows',
+    );
+    final sender = LanRemoteControlService(
+      vault: senderVault,
+      deviceName: 'Cep Telefonu',
+      platformLabel: 'android',
+    );
+
+    var playing = true;
+    var position = 30;
+    var volume = 90.0;
+    var stopped = false;
+
+    receiver.registerActivePlayer(
+      LanRemoteActivePlayerBridge(
+        getStatus: () => LanRemotePlaybackStatus(
+          hasActivePlayer: !stopped,
+          playing: playing,
+          itemId: 'ch_1',
+          title: 'TRT 1 HD',
+          kind: 'live',
+          positionSeconds: position,
+          durationSeconds: 0,
+          volume: volume,
+        ),
+        onReplacePlayback: (_) async {},
+        onCommand: (cmd) async {
+          if (cmd.command == 'togglePlay') playing = !playing;
+          if (cmd.command == 'seekDelta') position += cmd.deltaSeconds ?? 0;
+          if (cmd.command == 'setVolume') volume = cmd.volume ?? volume;
+          if (cmd.command == 'stop') stopped = true;
+        },
+      ),
+    );
+
+    try {
+      await receiver.initialize(
+        startReceiverImmediately: false,
+        startDiscoveryImmediately: false,
+      );
+      await sender.initialize(
+        startReceiverImmediately: false,
+        startDiscoveryImmediately: false,
+      );
+
+      // InternetAddress.anyIPv4 (0.0.0.0) ile gerçek soket bağlama
+      final port = await receiver.startReceiver(port: 0);
+      expect(port, isNotNull);
+      expect(receiver.receiverBindAddress, '0.0.0.0');
+      expect(receiver.receiverBindError, isNull);
+
+      final peer = sender.addManualPeer('http://127.0.0.1:$port/')!;
+
+      // a) PIN olmadan GET /health 200 dönmeli
+      final health = await sender.checkHealth(peer);
+      expect(health.ok, isTrue);
+      expect(health.deviceName, 'Oturma Odası PC');
+      expect(health.platform, 'windows');
+      expect(health.version, '1.3.3');
+      expect(health.port, port);
+
+      // b) /health 200 dönüp yanlış PIN verilirse net Türkçe PIN hatası vermeli
+      final badPin = receiver.receiverPin == '123456' ? '654321' : '123456';
+      await expectLater(
+        () => sender.fetchPeerInfo(peer, pin: badPin),
+        throwsA(
+          isA<LanRemoteException>()
+              .having((e) => e.statusCode, 'statusCode', 401)
+              .having(
+                (e) => e.message,
+                'message',
+                contains('6 haneli PIN hatalı'),
+              ),
+        ),
+      );
+
+      // c) Kapalı bir porta bağlanmaya çalışınca net Türkçe ağ/güvenlik duvarı hatası vermeli
+      final closedServer =
+          await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final closedPort = closedServer.port;
+      await closedServer.close(force: true);
+      final deadPeer = sender.addManualPeer('127.0.0.1:$closedPort')!;
+      await expectLater(
+        () => sender.checkHealth(
+          deadPeer,
+          timeout: const Duration(milliseconds: 500),
+        ),
+        throwsA(
+          isA<LanRemoteException>().having(
+            (e) => e.message,
+            'message',
+            contains('Windows Güvenlik Duvarı'),
+          ),
+        ),
+      );
+
+      // d) Doğru PIN ile eşleşip tüm kumanda komutlarını doğrula
+      final info = await sender.fetchPeerInfo(peer, pin: receiver.receiverPin);
+      expect(info.playback.title, 'TRT 1 HD');
+
+      expect((await sender.sendCommand(peer, 'togglePlay')).playing, isFalse);
+      expect(
+        (await sender.sendCommand(peer, 'seekDelta', deltaSeconds: 15))
+            .positionSeconds,
+        45,
+      );
+      expect(
+        (await sender.sendCommand(peer, 'setVolume', volume: 55)).volume,
+        55.0,
+      );
+      expect(
+        (await sender.sendCommand(peer, 'stop')).hasActivePlayer,
+        isFalse,
+      );
+    } finally {
+      await receiver.stopReceiver();
+      receiver.dispose();
+      sender.dispose();
+      HttpOverrides.global = prevHttpOverrides;
+    }
   });
 }

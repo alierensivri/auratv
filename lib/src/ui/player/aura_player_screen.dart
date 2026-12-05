@@ -54,6 +54,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<bool>? _playingSub;
+  StreamSubscription<bool>? _bufferingSub;
   StreamSubscription<String>? _errSub;
   StreamSubscription<PlayerLog>? _logSub;
   StreamSubscription<int?>? _videoWidthSub;
@@ -90,8 +91,10 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   bool _traktStopped = false;
   bool _lastPlayingForTrakt = false;
   bool _hasRenderedVideoFrame = false;
+  bool _hasOpenedAnyMedia = false;
   bool _didAutoSwFallback = false;
   bool _runtimeSwFallback = false;
+  String? _userAgentOverride;
   String? _lastErrorDetail;
   String? _lastLogError;
   String? _playbackExhaustedError;
@@ -113,8 +116,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _player = Player(
       configuration: PlayerConfiguration(
         title: 'AuraTV Player',
-        // Düşük RAM'li telefonlar ve Android Box'lar için yalın bellek tamponu
-        bufferSize: isLiveInitial ? 8 * 1024 * 1024 : 16 * 1024 * 1024,
+        logLevel: MPVLogLevel.warn,
+        // Düşük RAM'li telefonlar ve Android Box'lar için dengeli bellek tamponu
+        bufferSize: isLiveInitial ? 8 * 1024 * 1024 : 32 * 1024 * 1024,
       ),
     );
     _videoController = VideoController(
@@ -125,9 +129,15 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     );
 
     _watchdog = PlaybackWatchdog(
+      stallThreshold: const Duration(seconds: 12),
       onReconnectUrl: (url) =>
           _openSource(url, isLocal: false, resetWatchdog: false),
       onBuildTsFallbackUrl: _buildLiveTsFallbackIfEligible,
+      shouldTryUserAgentFallback: _shouldTryUserAgentFallback,
+      onReconnectWithUserAgent: (url, fallbackUa) async {
+        _userAgentOverride = fallbackUa;
+        await _openSource(url, isLocal: false, resetWatchdog: false);
+      },
       onFindBackupChannel: () => PlaybackWatchdog.findBestBackupChannel(
         _currentItem,
         widget.controller.secondaryLiveStreams,
@@ -137,9 +147,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       onExhausted: _handleWatchdogExhausted,
     );
 
-    unawaited(_loadAndApplyComfortPrefs(isLive: isLiveInitial));
-
     _playingSub = _player.stream.playing.listen(_handlePlayingChanged);
+    _bufferingSub = _player.stream.buffering.listen(_watchdog.onBufferingChanged);
     _posSub = _player.stream.position.listen(_handlePositionUpdate);
     _errSub = _player.stream.error.listen(_handlePlayerError);
     _logSub = _player.stream.log.listen(_handlePlayerLog);
@@ -152,7 +161,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     );
     widget.controller.lanRemote.registerActivePlayer(_lanRemoteBridge);
 
-    _startPlayback(widget.streamUrl);
+    unawaited(_initializePrefsAndStart(widget.streamUrl, isLive: isLiveInitial));
     _loadLiveEpgIfNeeded();
     _setupRelayFollowIfNeeded();
 
@@ -160,6 +169,36 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       _persistCurrentProgress();
     });
     _scheduleControlsAutoHide();
+  }
+
+  Future<void> _initializePrefsAndStart(
+    String initialUrl, {
+    required bool isLive,
+  }) async {
+    await _loadAndApplyComfortPrefs(isLive: isLive);
+    if (!mounted) return;
+    await _startPlayback(initialUrl);
+  }
+
+  bool _shouldTryUserAgentFallback() {
+    final hasCustomUa = PlaybackWatchdog.hasCustomUserAgent(
+      sourceHeaders: widget.controller.externalHeadersForItem(_currentItem),
+      itemHeaders: _currentItem.httpHeaders,
+      episodeHeaders: _currentEpisode?.httpHeaders,
+    );
+    if (hasCustomUa || _userAgentOverride != null) return false;
+    final combined = '${_lastErrorDetail ?? ''} ${_lastLogError ?? ''}'
+        .toLowerCase()
+        .trim();
+    if (combined.isEmpty) return true;
+    return combined.contains('403') ||
+        combined.contains('458') ||
+        combined.contains('401') ||
+        combined.contains('forbidden') ||
+        combined.contains('unauthorized') ||
+        combined.contains('server returned 4') ||
+        combined.contains('eof') ||
+        combined.contains('failed to open');
   }
 
   String get _downloadKey => _currentEpisode != null
@@ -184,6 +223,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     return widget.controller.xtreamClient.buildLiveTsFallbackUrl(
       creds,
       _currentItem.id,
+      allowedOutputFormats:
+          widget.controller.accountStatus?.allowedOutputFormats ?? const [],
     );
   }
 
@@ -191,16 +232,23 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     final level = log.level.toLowerCase();
     final text = log.text.trim();
     if (text.isEmpty) return;
+    final lowerText = text.toLowerCase();
     if (level == 'error' ||
         level == 'fatal' ||
         (level == 'warn' &&
             (text.contains('403') ||
                 text.contains('401') ||
                 text.contains('404') ||
-                text.toLowerCase().contains('tls') ||
-                text.toLowerCase().contains('timeout') ||
-                text.toLowerCase().contains('mediacodec') ||
-                text.toLowerCase().contains('hwdec')))) {
+                text.contains('405') ||
+                text.contains('458') ||
+                text.contains('502') ||
+                text.contains('503') ||
+                lowerText.contains('http error') ||
+                lowerText.contains('tls') ||
+                lowerText.contains('ssl') ||
+                lowerText.contains('timeout') ||
+                lowerText.contains('mediacodec') ||
+                lowerText.contains('hwdec')))) {
       _lastLogError = '${log.prefix}: $text';
     }
   }
@@ -221,7 +269,6 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       _lastErrorDetail = trimmed;
     }
     if (!kIsWeb &&
-        Platform.isAndroid &&
         _effectiveDecoderMode == VideoDecoderMode.auto &&
         !_didAutoSwFallback &&
         _activeStreamUrl.isNotEmpty) {
@@ -241,20 +288,28 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   void _armAndroidBlackScreenTimer() {
     _blackScreenTimer?.cancel();
     if (kIsWeb ||
-        !Platform.isAndroid ||
         _effectiveDecoderMode != VideoDecoderMode.auto ||
         _didAutoSwFallback ||
-        _currentItem.kind != MediaKind.live) {
+        _activeStreamUrl.isEmpty) {
       return;
     }
+    // 8 saniye içinde video karesi gelmezse veya yalnızca ses gelip görüntü yoksa
+    // otomatik olarak yazılımsal çözücüye (hwdec=no) geçip akışı 1 kez yeniden aç.
     _blackScreenTimer = Timer(const Duration(seconds: 8), () {
       if (!mounted ||
           _hasRenderedVideoFrame ||
           _didAutoSwFallback ||
-          _activeStreamUrl.isEmpty) {
+          _activeStreamUrl.isEmpty ||
+          _watchdog.isReconnecting ||
+          _playbackExhaustedError != null) {
         return;
       }
-      unawaited(_triggerAndroidSoftwareDecoderFallback());
+      final hasAudioOnly = _player.state.playing &&
+          (_player.state.position > Duration.zero ||
+              _player.state.tracks.audio.length > 1);
+      if (Platform.isAndroid || hasAudioOnly) {
+        unawaited(_triggerAndroidSoftwareDecoderFallback());
+      }
     });
   }
 
@@ -276,14 +331,20 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   void _handleWatchdogExhausted() {
     if (!mounted) return;
-    final detail = PlaybackWatchdog.formatPlaybackDiagnostic(
-      lastError: _lastErrorDetail,
-      lastLog: _lastLogError,
-    );
-    setState(() {
-      _playbackExhaustedError = detail;
-      _controlsVisible = true;
-    });
+    unawaited(() async {
+      final tunnels = await PlaybackWatchdog.detectActiveVpnTunnelNames();
+      if (!mounted) return;
+      final detail = PlaybackWatchdog.formatPlaybackDiagnostic(
+        lastError: _lastErrorDetail,
+        lastLog: _lastLogError,
+        activeUrl: _activeStreamUrl,
+        activeTunnelNames: tunnels,
+      );
+      setState(() {
+        _playbackExhaustedError = detail;
+        _controlsVisible = true;
+      });
+    }());
   }
 
   Future<void> _loadAndApplyComfortPrefs({required bool isLive}) async {
@@ -371,8 +432,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   Future<void> _handleIncomingRemotePlay(LanRemotePlayRequest req) async {
     if (!mounted) return;
+    final mergedItem = req.item.copyWith(
+      httpHeaders: req.httpHeaders ?? req.item.httpHeaders,
+      qualityVariants: req.qualityVariants ?? req.item.qualityVariants,
+      remoteSubtitles: req.remoteSubtitles ?? req.item.remoteSubtitles,
+    );
     setState(() {
-      _currentItem = req.item;
+      _currentItem = mergedItem;
       _currentEpisode = req.episode;
       _joinedRelay = null;
       _pendingSeekSeconds = req.startPositionSeconds;
@@ -673,42 +739,75 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     required bool isLocal,
     bool resetWatchdog = true,
   }) async {
-    _activeStreamUrl = urlOrPath;
-    _hasRenderedVideoFrame = false;
+    final cleanTarget =
+        isLocal ? urlOrPath.trim() : PlaybackWatchdog.sanitizeStreamUrl(urlOrPath);
+    if (cleanTarget.isEmpty) return;
+
+    _blackScreenTimer?.cancel();
     if (resetWatchdog) {
+      _watchdog.stopMonitoring();
       _didAutoSwFallback = false;
+      _userAgentOverride = null;
       _runtimeSwFallback = _comfortPrefs.decoderMode == VideoDecoderMode.software;
       _lastErrorDetail = null;
       _lastLogError = null;
       if (_playbackExhaustedError != null && mounted) {
         setState(() => _playbackExhaustedError = null);
       }
-      _watchdog.startMonitoring(
-        activeUrl: urlOrPath,
-        isLive: _currentItem.kind == MediaKind.live,
-        isLocal: isLocal,
-      );
     }
 
+    // Tek bağlantılı (max_connections: 1) IPTV sunucularında eski akış bağlantısını
+    // kesin olarak kapatıp yeni isteği açmadan önce soketin serbest kalmasını sağla.
+    if (_hasOpenedAnyMedia) {
+      try {
+        await _player.stop();
+        if (!isLocal) {
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+        }
+      } catch (_) {}
+      if (!mounted) return;
+    }
+
+    _activeStreamUrl = cleanTarget;
+    _hasRenderedVideoFrame = false;
+
+    final isLive = _currentItem.kind == MediaKind.live;
     final mergedHeaders = PlaybackWatchdog.mergeHttpHeaders(
       sourceHeaders: widget.controller.externalHeadersForItem(_currentItem),
       itemHeaders: _currentItem.httpHeaders,
       episodeHeaders: _currentEpisode?.httpHeaders,
     );
+    if (_userAgentOverride != null && _userAgentOverride!.isNotEmpty) {
+      mergedHeaders['User-Agent'] = _userAgentOverride!;
+    }
 
     await PlaybackWatchdog.applyNativeMpvNetworkProperties(
       _player,
       mergedHeaders: mergedHeaders,
       decoderMode: _effectiveDecoderMode,
+      isLive: isLive,
+      userAgentOverride: _userAgentOverride,
     );
-    if (_currentItem.kind == MediaKind.live) {
-      await _comfortPrefs.applyLiveBufferProfile(_player, isLive: true);
-    }
+    await _comfortPrefs.applyLiveBufferProfile(_player, isLive: isLive);
 
+    final extraHeaders = _player.platform is NativePlayer
+        ? PlaybackWatchdog.stripUserAgentHeader(mergedHeaders)
+        : mergedHeaders;
     final media = isLocal
-        ? Media(Uri.file(urlOrPath).toString())
-        : Media(urlOrPath, httpHeaders: mergedHeaders);
+        ? Media(Uri.file(cleanTarget).toString())
+        : Media(cleanTarget, httpHeaders: extraHeaders);
+
+    _hasOpenedAnyMedia = true;
     await _player.open(media);
+    if (!mounted) return;
+
+    if (resetWatchdog) {
+      _watchdog.startMonitoring(
+        activeUrl: cleanTarget,
+        isLive: isLive,
+        isLocal: isLocal,
+      );
+    }
     if (!isLocal) {
       _armAndroidBlackScreenTimer();
     }
@@ -905,12 +1004,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
 
-    final primaryWidget = FocusManager.instance.primaryFocus?.context?.widget;
-    final editingText = primaryWidget is EditableText ||
-        _channelSearchFocus.hasFocus ||
-        MediaQuery.viewInsetsOf(context).bottom > 0;
-    if (editingText) {
-      if (MediaQuery.viewInsetsOf(context).bottom == 0 &&
+    final focusCtx = FocusManager.instance.primaryFocus?.context;
+    final primaryWidget = focusCtx?.widget;
+    final insideEditable = primaryWidget is EditableText ||
+        focusCtx?.findAncestorWidgetOfExactType<EditableText>() != null;
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    if (insideEditable || _channelSearchFocus.hasFocus || keyboardOpen) {
+      if (!keyboardOpen &&
           _channelSearchFocus.hasFocus &&
           key == LogicalKeyboardKey.escape) {
         _channelSearchFocus.unfocus();
@@ -931,6 +1031,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         key == LogicalKeyboardKey.mediaPlayPause ||
         (!_channelDrawerOpen &&
             !_nextEpisodePromptVisible &&
+            node.hasPrimaryFocus &&
             key == LogicalKeyboardKey.select)) {
       _player.playOrPause();
       return KeyEventResult.handled;
@@ -1029,6 +1130,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _blackScreenTimer?.cancel();
     _posSub?.cancel();
     _playingSub?.cancel();
+    _bufferingSub?.cancel();
     _errSub?.cancel();
     _logSub?.cancel();
     _videoWidthSub?.cancel();
@@ -1129,11 +1231,21 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   }
 
   Widget _buildPlaybackErrorOverlay(String detail) {
+    final alternateFormatUrl =
+        (_currentItem.kind == MediaKind.live && _joinedRelay == null)
+            ? PlaybackWatchdog.buildAlternateLiveFormatUrl(_activeStreamUrl)
+            : null;
+    final alternateLabel = alternateFormatUrl != null
+        ? (alternateFormatUrl.toLowerCase().contains('.m3u8')
+            ? '.m3u8 (HLS) ile Dene'
+            : '.ts (MPEG-TS) ile Dene')
+        : null;
+
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 480),
+        constraints: const BoxConstraints(maxWidth: 520),
         child: Card(
-          color: AuraColors.bgSurface.withValues(alpha: 0.94),
+          color: AuraColors.bgSurface.withValues(alpha: 0.96),
           margin: const EdgeInsets.all(20),
           child: Padding(
             padding: const EdgeInsets.all(20),
@@ -1166,7 +1278,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                   style: const TextStyle(
                     fontSize: 13,
                     color: AuraColors.textSecondary,
-                    height: 1.35,
+                    height: 1.4,
                   ),
                 ),
                 const SizedBox(height: 16),
@@ -1184,6 +1296,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                       icon: const Icon(Icons.refresh_rounded, size: 18),
                       label: const Text('Tekrar Dene'),
                     ),
+                    if (alternateFormatUrl != null && alternateLabel != null)
+                      FilledButton.tonalIcon(
+                        onPressed: () {
+                          _openSource(
+                            alternateFormatUrl,
+                            isLocal: false,
+                            resetWatchdog: true,
+                          );
+                        },
+                        icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                        label: Text(alternateLabel),
+                      ),
                     if (_effectiveDecoderMode != VideoDecoderMode.software)
                       FilledButton.tonalIcon(
                         onPressed: () => _applyAndSaveComfortPrefs(
@@ -1192,7 +1316,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                           ),
                         ),
                         icon: const Icon(Icons.memory_rounded, size: 18),
-                        label: const Text('Yazılım (SW) ile Dene'),
+                        label: const Text('Yazılım (SW) Çözücü ile Dene'),
                       ),
                     OutlinedButton.icon(
                       onPressed: () => Navigator.of(context).maybePop(),

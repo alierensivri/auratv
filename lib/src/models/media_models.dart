@@ -2,6 +2,24 @@ import 'dart:convert';
 
 enum MediaKind { live, movie, series, publicDomain }
 
+/// Google TV / Android TV kumanda (D-Pad) arayüzü modu tercihi.
+enum TvNavigationMode {
+  auto(label: 'Otomatik'),
+  enabled(label: 'Açık'),
+  disabled(label: 'Kapalı');
+
+  final String label;
+  const TvNavigationMode({required this.label});
+
+  static TvNavigationMode fromName(String? raw) {
+    final lower = raw?.trim().toLowerCase() ?? '';
+    for (final m in TvNavigationMode.values) {
+      if (m.name.toLowerCase() == lower) return m;
+    }
+    return TvNavigationMode.auto;
+  }
+}
+
 class XtreamCredentials {
   final String name;
   final String serverUrl;
@@ -115,6 +133,7 @@ class XtreamAccountStatus {
   final int activeConnections;
   final int maxConnections;
   final String? serverTimezone;
+  final List<String> allowedOutputFormats;
 
   const XtreamAccountStatus({
     required this.status,
@@ -122,9 +141,16 @@ class XtreamAccountStatus {
     required this.activeConnections,
     required this.maxConnections,
     this.serverTimezone,
+    this.allowedOutputFormats = const [],
   });
 
   bool get isActive => status.toLowerCase() == 'active';
+
+  bool get supportsHlsOutput =>
+      allowedOutputFormats.isEmpty ||
+      allowedOutputFormats.any(
+        (f) => f.toLowerCase() == 'm3u8' || f.toLowerCase() == 'hls',
+      );
 }
 
 class MediaCategory {

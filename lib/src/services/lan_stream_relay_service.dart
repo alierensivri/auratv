@@ -292,11 +292,12 @@ class LanStreamRelayService extends ChangeNotifier {
 
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12)
+      ..badCertificateCallback = ((_, _, _) => true)
       ..autoUncompress = false;
     _upstreamClient = client;
 
     final req = await client.getUrl(Uri.parse(upstreamUrl));
-    req.headers.set(HttpHeaders.userAgentHeader, 'AuraTV/1.0 (LibMPV)');
+    req.headers.set(HttpHeaders.userAgentHeader, 'VLC/3.0.20');
     req.followRedirects = true;
     req.maxRedirects = 5;
 
@@ -596,25 +597,115 @@ class LanStreamRelayService extends ChangeNotifier {
   }
 
   static Future<String> findLocalIpv4() async {
+    final valid = await listLocalLanIpv4Entries();
+    if (valid.isNotEmpty) return valid.first.ip;
+    return '127.0.0.1';
+  }
+
+  /// Sistemdeki tüm geçerli yerel ağ (Ethernet / Wi-Fi) IPv4 adaylarını döndürür;
+  /// sanal ve VPN adaptörlerini (`WSL`, `vEthernet`, `Docker`, `Tailscale`, `tun` vb.) eler.
+  static Future<List<({String interfaceName, String ip})>>
+      listLocalLanIpv4Entries() async {
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
-      String? fallback;
-      for (final iface in interfaces) {
-        for (final addr in iface.addresses) {
-          final ip = addr.address;
-          if (ip.startsWith('192.168.') ||
-              ip.startsWith('10.') ||
-              ip.startsWith('172.')) {
-            return ip;
-          }
-          fallback ??= ip;
+      return selectValidLanIpv4Entries([
+        for (final iface in interfaces)
+          (
+            interfaceName: iface.name,
+            addresses: [for (final a in iface.addresses) a.address],
+          ),
+      ]);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Sanal/VPN arayüzlerini (`vEthernet`, `WSL`, `Hyper-V`, `Docker`, `VirtualBox`, `VMware`,
+  /// `Tailscale`, `ZeroTier`, `Hamachi`, `Radmin`, `CloudflareWARP`, `utun`, `tun`) ve
+  /// loopback/link-local (`127.x`, `169.254.x`) adresleri eleyip tüm geçerli LAN IPv4 adaylarını sıralar.
+  static List<({String interfaceName, String ip})> selectValidLanIpv4Entries(
+    List<({String interfaceName, List<String> addresses})> candidates,
+  ) {
+    bool isVirtualOrVpnAdapter(String name) {
+      final n = name.toLowerCase();
+      return n.contains('vethernet') ||
+          n.contains('wsl') ||
+          n.contains('hyper-v') ||
+          n.contains('docker') ||
+          n.contains('virtualbox') ||
+          n.contains('vbox') ||
+          n.contains('vmware') ||
+          n.contains('tailscale') ||
+          n.contains('zerotier') ||
+          n.contains('hamachi') ||
+          n.contains('radmin') ||
+          n.contains('warp') ||
+          n.contains('cloudflare') ||
+          n.contains('wireguard') ||
+          n.startsWith('wg') ||
+          n.contains('nordlynx') ||
+          n.contains('proton') ||
+          n.contains('openvpn') ||
+          n.contains('wintun') ||
+          n.startsWith('utun') ||
+          n == 'tun' ||
+          n.startsWith('tun0') ||
+          n.startsWith('tun1') ||
+          RegExp(r'(^|[^a-z])tun\d*($|[^a-z])').hasMatch(n) ||
+          n.startsWith('tap') ||
+          n.startsWith('ppp') ||
+          n.contains('loopback');
+    }
+
+    int? privateLanPriority(String ip) {
+      final trimmed = ip.trim();
+      if (trimmed.startsWith('127.') || trimmed.startsWith('169.254.')) {
+        return null;
+      }
+      if (trimmed.startsWith('192.168.')) return 0;
+      if (trimmed.startsWith('10.')) return 1;
+      if (trimmed.startsWith('172.')) {
+        final parts = trimmed.split('.');
+        final second = parts.length > 1 ? int.tryParse(parts[1]) : null;
+        if (second != null && second >= 16 && second <= 31) {
+          return 2;
         }
       }
-      if (fallback != null) return fallback;
-    } catch (_) {}
+      return null;
+    }
+
+    final scored = <({String interfaceName, String ip, int priority})>[];
+    final seenIps = <String>{};
+
+    for (final cand in candidates) {
+      if (isVirtualOrVpnAdapter(cand.interfaceName)) continue;
+      for (final rawIp in cand.addresses) {
+        final ip = rawIp.trim();
+        final prio = privateLanPriority(ip);
+        if (prio == null || !seenIps.add(ip)) continue;
+        scored.add((
+          interfaceName: cand.interfaceName,
+          ip: ip,
+          priority: prio,
+        ));
+      }
+    }
+
+    scored.sort((a, b) => a.priority.compareTo(b.priority));
+    return [
+      for (final s in scored) (interfaceName: s.interfaceName, ip: s.ip),
+    ];
+  }
+
+  /// Sanal VPN/WARP/Docker/WSL arayüzlerini atlayıp birincil gerçek yerel ağ IPv4 adresini seçer.
+  static String selectBestLanIpv4(
+    List<({String interfaceName, List<String> addresses})> candidates,
+  ) {
+    final valid = selectValidLanIpv4Entries(candidates);
+    if (valid.isNotEmpty) return valid.first.ip;
     return '127.0.0.1';
   }
 

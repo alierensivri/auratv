@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 
 import '../models/media_models.dart';
 import 'catalog_filter_service.dart';
+import 'playback_watchdog.dart';
 
 /// Standart Xtream Codes API + M3U ayrıştırıcı + Yasal Açık Arşiv (Archive.org) istemcisi.
 /// Hiçbir WebView, arka plan proxy'si veya kazıyıcı (scraper) içermez.
@@ -57,6 +58,13 @@ class XtreamAndCatalogClient {
       throw const FormatException('Xtream sunucusu geçerli kullanıcı bilgisi döndürmedi.');
     }
     final expSec = int.tryParse('${userInfo['exp_date'] ?? ''}');
+    final rawFormats = userInfo['allowed_output_formats'];
+    final allowedFormats = rawFormats is List
+        ? rawFormats
+            .map((e) => e.toString().trim().toLowerCase())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const <String>[];
     return XtreamAccountStatus(
       status: '${userInfo['status'] ?? 'Unknown'}',
       expDate: (expSec != null && expSec > 0)
@@ -65,6 +73,7 @@ class XtreamAndCatalogClient {
       activeConnections: int.tryParse('${userInfo['active_cons'] ?? '0'}') ?? 0,
       maxConnections: int.tryParse('${userInfo['max_connections'] ?? '1'}') ?? 1,
       serverTimezone: serverInfo['timezone']?.toString(),
+      allowedOutputFormats: allowedFormats,
     );
   }
 
@@ -135,6 +144,7 @@ class XtreamAndCatalogClient {
       final m = _asMap(raw);
       final streamId = '${m['stream_id'] ?? ''}';
       final catId = '${m['category_id'] ?? ''}';
+      final directSource = _cleanUrl(m['direct_source']);
       return MediaItem(
         id: streamId,
         title: '${m['name'] ?? 'Kanal'}'.trim(),
@@ -143,15 +153,27 @@ class XtreamAndCatalogClient {
         categoryName: categoryNames[catId] ?? '',
         posterUrl: _cleanUrl(m['stream_icon']),
         epgChannelId: m['epg_channel_id']?.toString(),
-        directStreamUrl: '$base/live/$u/$p/$streamId.ts',
+        directStreamUrl: directSource ?? '$base/live/$u/$p/$streamId.ts',
       );
     }).where((i) => i.id.isNotEmpty).toList();
   }
 
-  String buildLiveTsFallbackUrl(XtreamCredentials creds, String streamId) {
+  String buildLiveTsFallbackUrl(
+    XtreamCredentials creds,
+    String streamId, {
+    List<String> allowedOutputFormats = const [],
+  }) {
     final base = creds.normalizedServerUrl;
     final u = Uri.encodeComponent(creds.username.trim());
     final p = Uri.encodeComponent(creds.password);
+    final supportsHls = allowedOutputFormats.isEmpty ||
+        allowedOutputFormats.any(
+          (f) => f.toLowerCase() == 'm3u8' || f.toLowerCase() == 'hls',
+        );
+    if (!supportsHls) {
+      // Yalnızca MPEG-TS ('ts') destekleyen XUI/Xtream panellerinde .m3u8 (HTTP 405) yerine kök get.php yolunu kullan
+      return '$base/$u/$p/$streamId';
+    }
     return '$base/live/$u/$p/$streamId.m3u8';
   }
 
@@ -196,7 +218,8 @@ class XtreamAndCatalogClient {
       final streamId = '${m['stream_id'] ?? ''}';
       final catId = '${m['category_id'] ?? ''}';
       final ext = _nonEmpty('${m['container_extension'] ?? ''}', 'mp4');
-      final streamUrl = '$base/movie/$u/$p/$streamId.$ext';
+      final directSource = _cleanUrl(m['direct_source']);
+      final streamUrl = directSource ?? '$base/movie/$u/$p/$streamId.$ext';
       final catName = categoryNames[catId] ?? '';
       final parsedGenres =
           CatalogFilterService.parseGenresFromRaw(m['genre'] ?? m['genres']);
@@ -240,28 +263,26 @@ class XtreamAndCatalogClient {
       final backdrop = backdrops.isNotEmpty
           ? _cleanUrl(backdrops.first)
           : _cleanUrl(info['cover_big'] ?? info['movie_image']);
-      final ext = _nonEmpty(
-        '${movieData['container_extension'] ?? item.containerExtension ?? ''}',
-        'mp4',
-      );
+      final ext = _nonEmptyNullable(movieData['container_extension']) ??
+          _nonEmptyNullable(item.containerExtension) ??
+          'mp4';
       final base = creds.normalizedServerUrl;
       final u = Uri.encodeComponent(creds.username.trim());
       final p = Uri.encodeComponent(creds.password);
-      final url = '$base/movie/$u/$p/${item.id}.$ext';
+      final directSource = _cleanUrl(movieData['direct_source']);
+      final url = directSource ?? '$base/movie/$u/$p/${item.id}.$ext';
 
+      // Tek hatlı (max_connections: 1) IPTV sunucularında oynatma öncesi akış URL'sine
+      // fazladan Range/HEAD bağlantısı açıp hattı kilitlememek için yalnızca JSON meta verisini kullan.
       final tech = _extractStreamTechInfo(info, ext);
-      int? resolvedBytes = tech.sizeBytes;
-      bool estimated = tech.isEstimated;
+      int? resolvedBytes = tech.sizeBytes ?? item.sizeBytes;
+      bool estimated = tech.sizeBytes != null
+          ? tech.isEstimated
+          : item.isEstimatedSize;
 
-      // Gerçek dosya boyutunu sunucudan HTTP Range (bytes=0-0 -> Content-Range) ile bayt hassasiyetinde sorgula
-      final probedBytes = await probeExactRemoteSizeBytes(url);
-      if (probedBytes != null && probedBytes > 0) {
-        resolvedBytes = probedBytes;
-        estimated = false;
-      } else if ((resolvedBytes == null || resolvedBytes <= 0) &&
+      if ((resolvedBytes == null || resolvedBytes <= 0) &&
           tech.durationSecs != null &&
           tech.durationSecs! > 0) {
-        // Sunucu Content-Range döndürmediyse süreden yaklaşık boyutu hesapla (~2.0 Mbps standart VOD akışı)
         resolvedBytes = (2000 * 1000 ~/ 8) * tech.durationSecs!;
         estimated = true;
       }
@@ -271,7 +292,9 @@ class XtreamAndCatalogClient {
       return item.copyWith(
         posterUrl: _cleanUrl(info['movie_image']) ?? item.posterUrl,
         backdropUrl: backdrop ?? item.backdropUrl,
-        overview: _nonEmptyNullable(info['plot'] ?? info['description']),
+        overview:
+            _nonEmptyNullable(info['plot'] ?? info['description']) ??
+                item.overview,
         rating: CatalogFilterService.parseXtreamRating(
               info['rating'],
               info['rating_5based'],
@@ -285,8 +308,8 @@ class XtreamAndCatalogClient {
         tmdbId: int.tryParse('${info['tmdb_id'] ?? ''}') ?? item.tmdbId,
         sizeBytes: resolvedBytes,
         isEstimatedSize: estimated,
-        qualityBadge: tech.qualityBadge,
-        durationSeconds: tech.durationSecs,
+        qualityBadge: tech.qualityBadge ?? item.qualityBadge,
+        durationSeconds: tech.durationSecs ?? item.durationSeconds,
       );
     } catch (_) {
       return item;
@@ -422,8 +445,9 @@ class XtreamAndCatalogClient {
         final sNum = int.tryParse('${em['season'] ?? fallbackSeason}') ??
             fallbackSeason;
         final eNum = int.tryParse('${em['episode_num'] ?? '1'}') ?? 1;
-        final ext = _nonEmpty('${em['container_extension'] ?? ''}', 'mp4');
-        final epUrl = '$base/series/$u/$p/$epId.$ext';
+        final ext = _nonEmptyNullable(em['container_extension']) ?? 'mp4';
+        final directSource = _cleanUrl(em['direct_source']);
+        final epUrl = directSource ?? '$base/series/$u/$p/$epId.$ext';
         final tech = _extractStreamTechInfo(epInfo, ext);
         int? epBytes = tech.sizeBytes;
         bool epEstimated = tech.isEstimated;
@@ -600,7 +624,13 @@ class XtreamAndCatalogClient {
           directStreamUrl: parsed[i].directStreamUrl,
           directDownloadUrl: parsed[i].directDownloadUrl,
           containerExtension: parsed[i].containerExtension,
-          httpHeaders: source.httpHeaders,
+          httpHeaders: (source.httpHeaders != null ||
+                  parsed[i].httpHeaders != null)
+              ? <String, String>{
+                  ...?source.httpHeaders,
+                  ...?parsed[i].httpHeaders,
+                }
+              : null,
         ),
     ];
   }
@@ -756,28 +786,119 @@ class XtreamAndCatalogClient {
     String? pendingLogo;
     String pendingGroup = 'Genel';
     String? pendingTvgId;
+    final pendingHeaders = <String, String>{};
 
     final logoRe = RegExp(r'tvg-logo="([^"]*)"', caseSensitive: false);
     final groupRe = RegExp(r'group-title="([^"]*)"', caseSensitive: false);
     final idRe = RegExp(r'tvg-id="([^"]*)"', caseSensitive: false);
+    final uaAttrRe = RegExp(r'user-agent="([^"]*)"', caseSensitive: false);
+    final refAttrRe =
+        RegExp(r'(?:http-)?referr?er="([^"]*)"', caseSensitive: false);
 
     var index = 0;
     for (final rawLine in lines) {
       final line = rawLine.trim();
       if (line.isEmpty) continue;
-      if (line.startsWith('#EXTINF:')) {
+      final upper = line.toUpperCase();
+      if (upper.startsWith('#EXTINF:')) {
+        pendingHeaders.clear();
         final commaIdx = line.lastIndexOf(',');
         pendingTitle =
             commaIdx >= 0 ? line.substring(commaIdx + 1).trim() : 'Yayın';
         pendingLogo = logoRe.firstMatch(line)?.group(1);
         pendingGroup = groupRe.firstMatch(line)?.group(1)?.trim() ?? 'Genel';
         pendingTvgId = idRe.firstMatch(line)?.group(1);
-      } else if (!line.startsWith('#') &&
-          (line.startsWith('http://') || line.startsWith('https://'))) {
+        final uaInExtinf = uaAttrRe.firstMatch(line)?.group(1)?.trim();
+        if (uaInExtinf != null && uaInExtinf.isNotEmpty) {
+          pendingHeaders['User-Agent'] = uaInExtinf;
+        }
+        final refInExtinf = refAttrRe.firstMatch(line)?.group(1)?.trim();
+        if (refInExtinf != null && refInExtinf.isNotEmpty) {
+          pendingHeaders['Referer'] = refInExtinf;
+        }
+      } else if (upper.startsWith('#EXTVLCOPT:')) {
+        final optBody = line.substring('#EXTVLCOPT:'.length).trim();
+        final eqIdx = optBody.indexOf('=');
+        if (eqIdx > 0) {
+          final k = optBody.substring(0, eqIdx).trim().toLowerCase();
+          final v = optBody.substring(eqIdx + 1).trim();
+          if (v.isNotEmpty) {
+            if (k == 'http-user-agent') {
+              pendingHeaders['User-Agent'] = v;
+            } else if (k == 'http-referrer' || k == 'http-referer') {
+              pendingHeaders['Referer'] = v;
+            } else if (k == 'http-origin') {
+              pendingHeaders['Origin'] = v;
+            }
+          }
+        }
+      } else if (upper.startsWith('#KODIPROP:')) {
+        final propBody = line.substring('#KODIPROP:'.length).trim();
+        if (propBody
+            .toLowerCase()
+            .startsWith('inputstream.adaptive.stream_headers=')) {
+          final rawPairs = propBody
+              .substring('inputstream.adaptive.stream_headers='.length)
+              .split('&');
+          for (final pair in rawPairs) {
+            final eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            final hk = Uri.decodeComponent(pair.substring(0, eq).trim());
+            final hv = Uri.decodeComponent(pair.substring(eq + 1).trim());
+            if (hk.isEmpty || hv.isEmpty) continue;
+            final lk = hk.toLowerCase();
+            if (lk == 'user-agent') {
+              pendingHeaders['User-Agent'] = hv;
+            } else if (lk == 'referer' || lk == 'referrer') {
+              pendingHeaders['Referer'] = hv;
+            } else if (lk == 'origin') {
+              pendingHeaders['Origin'] = hv;
+            } else {
+              pendingHeaders[hk] = hv;
+            }
+          }
+        }
+      } else if (!line.startsWith('#')) {
+        // Pipe-separated header syntax in some M3Us: http://...|User-Agent=...|Referer=...
+        var urlPart = line;
+        final pipeIdx = line.indexOf('|');
+        if (pipeIdx > 0 &&
+            (line.toLowerCase().startsWith('http://') ||
+                line.toLowerCase().startsWith('https://'))) {
+          urlPart = line.substring(0, pipeIdx).trim();
+          final headerTail = line.substring(pipeIdx + 1).trim();
+          for (final seg in headerTail.split(RegExp(r'[&|]'))) {
+            final eq = seg.indexOf('=');
+            if (eq <= 0) continue;
+            final hk = seg.substring(0, eq).trim();
+            final hv = seg.substring(eq + 1).trim();
+            if (hk.isEmpty || hv.isEmpty) continue;
+            final lk = hk.toLowerCase();
+            if (lk == 'user-agent') {
+              pendingHeaders['User-Agent'] = hv;
+            } else if (lk == 'referer' || lk == 'referrer') {
+              pendingHeaders['Referer'] = hv;
+            } else if (lk == 'origin') {
+              pendingHeaders['Origin'] = hv;
+            } else {
+              pendingHeaders[hk] = hv;
+            }
+          }
+        }
+
+        final cleanUrl = PlaybackWatchdog.sanitizeStreamUrl(urlPart);
+        final lowerUrl = cleanUrl.toLowerCase();
+        if (!lowerUrl.startsWith('http://') &&
+            !lowerUrl.startsWith('https://') &&
+            !lowerUrl.startsWith('rtsp://') &&
+            !lowerUrl.startsWith('rtmp://')) {
+          continue;
+        }
+
         index++;
-        final lowerUrl = line.toLowerCase();
         final lowerGroup = pendingGroup.toLowerCase();
         final titleVal = pendingTitle ?? 'Yayın $index';
+        final pathOnly = lowerUrl.split('?').first;
         final isSeries = lowerUrl.contains('/series/') ||
             RegExp(r'\bs\d{1,2}\s*e\d{1,3}\b', caseSensitive: false)
                 .hasMatch(titleVal) ||
@@ -785,12 +906,15 @@ class XtreamAndCatalogClient {
             lowerGroup.contains('series');
         final isVod = !isSeries &&
             (lowerUrl.contains('/movie/') ||
-                lowerUrl.endsWith('.mp4') ||
-                lowerUrl.endsWith('.mkv') ||
-                lowerUrl.endsWith('.avi'));
+                pathOnly.endsWith('.mp4') ||
+                pathOnly.endsWith('.mkv') ||
+                pathOnly.endsWith('.avi'));
         final kind = isSeries
             ? MediaKind.series
             : (isVod ? MediaKind.movie : MediaKind.live);
+        final itemHeaders = pendingHeaders.isEmpty
+            ? null
+            : Map<String, String>.from(pendingHeaders);
         items.add(
           MediaItem(
             id: 'm3u_$index',
@@ -800,13 +924,15 @@ class XtreamAndCatalogClient {
             categoryName: pendingGroup,
             posterUrl: _cleanUrl(pendingLogo),
             epgChannelId: pendingTvgId,
-            directStreamUrl: line,
-            directDownloadUrl: (isVod || isSeries) ? line : null,
+            directStreamUrl: cleanUrl,
+            directDownloadUrl: (isVod || isSeries) ? cleanUrl : null,
+            httpHeaders: itemHeaders,
           ),
         );
         pendingTitle = null;
         pendingLogo = null;
         pendingTvgId = null;
+        pendingHeaders.clear();
       }
     }
     return items;
@@ -1307,8 +1433,13 @@ class XtreamAndCatalogClient {
 
   static String? _cleanUrl(Object? v) {
     if (v == null) return null;
-    final s = v.toString().trim();
-    if (s.startsWith('http://') || s.startsWith('https://')) return s;
+    final s = v
+        .toString()
+        .replaceAll(RegExp(r'[\r\n\t]'), '')
+        .trim();
+    if (s.startsWith('http://') || s.startsWith('https://')) {
+      return PlaybackWatchdog.sanitizeStreamUrl(s);
+    }
     return null;
   }
 

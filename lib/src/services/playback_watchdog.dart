@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -239,9 +239,16 @@ class PlayerComfortPrefs {
     Player player, {
     required bool isLive,
   }) async {
-    if (!isLive) return;
-    await _safeSetMpvProp(player, 'demuxer-lavf-probesize', '400000');
-    await _safeSetMpvProp(player, 'demuxer-lavf-analyzeduration', '0.6');
+    if (!isLive) {
+      await _safeSetMpvProp(player, 'demuxer-lavf-probesize', '10000000');
+      await _safeSetMpvProp(player, 'demuxer-lavf-analyzeduration', '5.0');
+      await _safeSetMpvProp(player, 'cache-secs', '30');
+      await _safeSetMpvProp(player, 'demuxer-max-bytes', '32MiB');
+      await _safeSetMpvProp(player, 'demuxer-max-back-bytes', '8MiB');
+      return;
+    }
+    await _safeSetMpvProp(player, 'demuxer-lavf-probesize', '5000000');
+    await _safeSetMpvProp(player, 'demuxer-lavf-analyzeduration', '3.0');
     await _safeSetMpvProp(player, 'cache-secs', liveBufferProfile.cacheSecs);
     await _safeSetMpvProp(
       player,
@@ -286,9 +293,12 @@ class PlayerComfortPrefs {
       final platform = player.platform;
       if (platform is NativePlayer) {
         await platform.setProperty(key, value);
+        debugPrint('[AuraPlayer/mpv] applied $key=$value');
         return true;
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[AuraPlayer/mpv] rejected $key=$value ($e)');
+    }
     return false;
   }
 }
@@ -297,8 +307,18 @@ class PlayerComfortPrefs {
 /// ve yedek M3U (`sec_N`) otomatik kanal geçişi yöneticisi.
 class PlaybackWatchdog extends ChangeNotifier {
   static const String defaultUserAgent = 'VLC/3.0.20';
-  static const String defaultDemuxerLavfOptions =
-      'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,fflags=+genpts+discardcorrupt';
+  static const String fallbackIptvUserAgent = 'IPTVSmartersPro';
+
+  /// `media_kit` varsayılan `protocol_whitelist` ve `allowed_extensions=ALL` listesini korur;
+  /// silinirse yerel/uzak `.m3u8` ve yönlendirmeli segmentler `libmpv` tarafından engellenir.
+  static const String baseMpvLavfOptions =
+      'seg_max_retry=5,strict=experimental,allowed_extensions=ALL,'
+      'protocol_whitelist=[udp,rtp,tcp,tls,data,file,http,https,crypto]';
+  static const String defaultLiveDemuxerLavfOptions =
+      '$baseMpvLavfOptions,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5';
+  static const String defaultVodDemuxerLavfOptions =
+      '$baseMpvLavfOptions,reconnect=1,reconnect_at_eof=0,reconnect_delay_max=5';
+  static const String defaultDemuxerLavfOptions = defaultLiveDemuxerLavfOptions;
 
   final Duration stallThreshold;
   final Duration pollInterval;
@@ -307,6 +327,9 @@ class PlaybackWatchdog extends ChangeNotifier {
 
   final Future<void> Function(String url) onReconnectUrl;
   final String? Function()? onBuildTsFallbackUrl;
+  final bool Function()? shouldTryUserAgentFallback;
+  final Future<void> Function(String url, String fallbackUserAgent)?
+      onReconnectWithUserAgent;
   final MediaItem? Function()? onFindBackupChannel;
   final Future<void> Function(MediaItem backupChannel)? onSwitchToBackupChannel;
   final void Function(String message)? onNotifyUser;
@@ -320,8 +343,11 @@ class PlaybackWatchdog extends ChangeNotifier {
   bool _isLive = false;
   bool _isLocal = false;
   bool _isPlaying = false;
+  bool _isBuffering = false;
+  bool _hasProgressedOnce = false;
   bool _isReconnecting = false;
   bool _triedTsFallback = false;
+  bool _triedUaFallback = false;
   bool _usedBackupChannel = false;
   bool _handlingFailure = false;
   bool _disposed = false;
@@ -334,6 +360,8 @@ class PlaybackWatchdog extends ChangeNotifier {
   PlaybackWatchdog({
     required this.onReconnectUrl,
     this.onBuildTsFallbackUrl,
+    this.shouldTryUserAgentFallback,
+    this.onReconnectWithUserAgent,
     this.onFindBackupChannel,
     this.onSwitchToBackupChannel,
     this.onNotifyUser,
@@ -353,6 +381,7 @@ class PlaybackWatchdog extends ChangeNotifier {
   int get maxAttempts => retryDelays.length;
   String? get statusMessage => _statusMessage;
   bool get triedTsFallback => _triedTsFallback;
+  bool get triedUaFallback => _triedUaFallback;
   bool get usedBackupChannel => _usedBackupChannel;
   String get activeUrl => _activeUrl;
 
@@ -372,8 +401,11 @@ class PlaybackWatchdog extends ChangeNotifier {
     _isLive = isLive;
     _isLocal = isLocal;
     _isPlaying = true;
+    _isBuffering = false;
+    _hasProgressedOnce = false;
     _isReconnecting = false;
     _triedTsFallback = false;
+    _triedUaFallback = false;
     _usedBackupChannel = false;
     _handlingFailure = false;
     _attempt = 0;
@@ -381,7 +413,9 @@ class PlaybackWatchdog extends ChangeNotifier {
     _lastProgressAt = _now();
     _statusMessage = null;
 
-    if (!isLocal && activeUrl.isNotEmpty) {
+    // Yalnızca Canlı TV akışlarında donma bekçisi çalıştırılır; VOD (.mkv/.mp4) filmlerde
+    // libmpv'nin HTTP Range / Cues indeks okuması ve tamponlaması yarıda kesilmez.
+    if (isLive && !isLocal && activeUrl.isNotEmpty) {
       _pollTimer = Timer.periodic(pollInterval, _checkStall);
     }
     notifyListeners();
@@ -408,9 +442,20 @@ class PlaybackWatchdog extends ChangeNotifier {
     }
   }
 
+  void onBufferingChanged(bool buffering) {
+    if (_disposed) return;
+    _isBuffering = buffering;
+    if (_hasProgressedOnce) {
+      _lastProgressAt = _now();
+    }
+  }
+
   void onPositionChanged(Duration pos) {
     if (_disposed) return;
     if (pos != _lastPosition) {
+      if (pos > Duration.zero) {
+        _hasProgressedOnce = true;
+      }
       _lastPosition = pos;
       _lastProgressAt = _now();
       // Akış tekrar ilerlemeye başladıysa yeniden bağlanma durumunu temizle
@@ -426,14 +471,22 @@ class PlaybackWatchdog extends ChangeNotifier {
   void onStreamError(String error) {
     if (_disposed || _isLocal || _activeUrl.isEmpty) return;
     if (_retryTimer != null || _handlingFailure) return;
+    // VOD filmlerde oynatma başladıktan sonra ufak geçici paket uyarılarında dosyayı baştan açma
+    if (!_isLive && _hasProgressedOnce) return;
     _handleFailure();
   }
 
   void _checkStall(Timer _) {
-    if (_disposed || _isLocal || !_isPlaying || _activeUrl.isEmpty) return;
+    if (_disposed || !_isLive || _isLocal || !_isPlaying || _activeUrl.isEmpty) {
+      return;
+    }
     if (_retryTimer != null || _handlingFailure) return;
+    final effectiveThreshold = (stallThreshold >= const Duration(seconds: 5) &&
+            (!_hasProgressedOnce || _isBuffering))
+        ? Duration(seconds: math.max(stallThreshold.inSeconds * 2, 20))
+        : stallThreshold;
     final elapsed = _now().difference(_lastProgressAt);
-    if (elapsed >= stallThreshold) {
+    if (elapsed >= effectiveThreshold) {
       _handleFailure();
     }
   }
@@ -472,6 +525,33 @@ class PlaybackWatchdog extends ChangeNotifier {
         }());
         return;
       }
+    }
+
+    // 1.b) Kullanıcı özel bir UA sabitlemediyse ve sunucu HTTP 403/458/401 veya boş yanıt
+    // döndürdüyse tek seferlik alternatif oynatıcı kimliğiyle (IPTVSmartersPro) tekrar dene
+    if (!_triedUaFallback &&
+        onReconnectWithUserAgent != null &&
+        (shouldTryUserAgentFallback?.call() ?? false)) {
+      _triedUaFallback = true;
+      _isReconnecting = true;
+      _statusMessage = 'Yeniden bağlanıyor... (Alternatif oynatıcı kimliği)';
+      _lastProgressAt = _now();
+      notifyListeners();
+      unawaited(() async {
+        try {
+          await onReconnectWithUserAgent!(_activeUrl, fallbackIptvUserAgent);
+        } catch (_) {
+          if (!_disposed && token == _sessionToken) {
+            _handlingFailure = false;
+            _handleFailure();
+            return;
+          }
+        }
+        if (!_disposed && token == _sessionToken) {
+          _handlingFailure = false;
+        }
+      }());
+      return;
     }
 
     // 2) Kademeli bekleme (2s, 4s, 8s — en fazla 3 deneme)
@@ -579,6 +659,132 @@ class PlaybackWatchdog extends ChangeNotifier {
     return result;
   }
 
+  /// Uzak akış URL'lerindeki gizli `\r`, `\n`, `\t`, görünmez karakterleri, baş/son boşlukları,
+  /// eksik şema (`panel.com:8080/...` -> `http://...`) ve yol içindeki çift eğik çizgileri temizler.
+  /// Yerel dosya yollarına (`C:\...`, `/storage/...`, `file://...`) dokunmaz.
+  static String sanitizeStreamUrl(String rawUrl) {
+    var s = rawUrl
+        .replaceAll(RegExp(r'[\r\n\t\u200B-\u200D\uFEFF]'), '')
+        .trim();
+    if (s.isEmpty) return '';
+
+    // Yerel dosya yollarını (Windows sürücü harfi, POSIX mutlak yol veya file://) olduğu gibi bırak
+    if (s.startsWith('/') ||
+        s.toLowerCase().startsWith('file://') ||
+        RegExp(r'^[A-Za-z]:[\\/]').hasMatch(s)) {
+      return s;
+    }
+
+    final lower = s.toLowerCase();
+    if (!lower.startsWith('http://') &&
+        !lower.startsWith('https://') &&
+        !lower.startsWith('rtsp://') &&
+        !lower.startsWith('rtmp://')) {
+      if (RegExp(r'^[A-Za-z0-9.\-]+(:\d+)?/.+').hasMatch(s)) {
+        s = 'http://$s';
+      } else {
+        return s;
+      }
+    }
+
+    final schemeIdx = s.indexOf('://');
+    if (schemeIdx <= 0) return s;
+    final schemePrefix = s.substring(0, schemeIdx + 3);
+    final rest = s.substring(schemeIdx + 3);
+    final qIdx = rest.indexOf('?');
+    final authorityAndPath = qIdx >= 0 ? rest.substring(0, qIdx) : rest;
+    final queryPart = qIdx >= 0 ? rest.substring(qIdx) : '';
+
+    final slashIdx = authorityAndPath.indexOf('/');
+    if (slashIdx < 0) {
+      return '$schemePrefix$authorityAndPath$queryPart';
+    }
+    final authority = authorityAndPath.substring(0, slashIdx);
+    final rawPath = authorityAndPath.substring(slashIdx);
+    final normalizedPath = rawPath.replaceAll(RegExp(r'/{2,}'), '/');
+    return '$schemePrefix$authority$normalizedPath$queryPart';
+  }
+
+  /// Hata ekranında kullanıcıya gösterilen URL içindeki kullanıcı adı, şifre ve token
+  /// bilgilerini güvenli biçimde `***` ile maskeler.
+  static String maskUrlCredentials(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return '';
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return trimmed;
+    }
+    final segs = List<String>.from(uri.pathSegments);
+    if (segs.length >= 4 &&
+        (segs[0].toLowerCase() == 'live' ||
+            segs[0].toLowerCase() == 'movie' ||
+            segs[0].toLowerCase() == 'series')) {
+      segs[1] = '***';
+      segs[2] = '***';
+    } else if (segs.length == 3) {
+      segs[0] = '***';
+      segs[1] = '***';
+    }
+
+    Map<String, String>? maskedQuery;
+    if (uri.queryParameters.isNotEmpty) {
+      maskedQuery = <String, String>{};
+      for (final e in uri.queryParameters.entries) {
+        final k = e.key.toLowerCase();
+        if (k.contains('pass') ||
+            k.contains('user') ||
+            k.contains('token') ||
+            k.contains('auth') ||
+            k.contains('key')) {
+          maskedQuery[e.key] = '***';
+        } else {
+          maskedQuery[e.key] = e.value;
+        }
+      }
+    }
+
+    return Uri(
+      scheme: uri.scheme,
+      host: uri.host,
+      port: uri.hasPort ? uri.port : null,
+      pathSegments: segs,
+      queryParameters: (maskedQuery != null && maskedQuery.isNotEmpty)
+          ? maskedQuery
+          : null,
+    ).toString();
+  }
+
+  /// Kaynak, öğe veya bölüm başlıklarında açıkça özel bir `User-Agent` tanımlanıp
+  /// tanımlanmadığını kontrol eder.
+  static bool hasCustomUserAgent({
+    Map<String, String>? sourceHeaders,
+    Map<String, String>? itemHeaders,
+    Map<String, String>? episodeHeaders,
+  }) {
+    for (final map in [sourceHeaders, itemHeaders, episodeHeaders]) {
+      if (map == null || map.isEmpty) continue;
+      for (final entry in map.entries) {
+        if (entry.key.trim().toLowerCase() == 'user-agent' &&
+            entry.value.trim().isNotEmpty) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Birleştirilmiş HTTP başlıklarından `Referer` değerini (büyük/küçük harf duyarsız) okur.
+  static String? resolveReferer(Map<String, String> headers) {
+    for (final entry in headers.entries) {
+      final lower = entry.key.trim().toLowerCase();
+      if (lower == 'referer' || lower == 'referrer') {
+        final v = entry.value.trim();
+        if (v.isNotEmpty) return v;
+      }
+    }
+    return null;
+  }
+
   /// Birleştirilmiş HTTP başlıklarından `User-Agent` değerini (büyük/küçük harf duyarsız)
   /// okur; yoksa `VLC/3.0.20` döndürür.
   static String resolveUserAgent(Map<String, String> headers) {
@@ -591,51 +797,94 @@ class PlaybackWatchdog extends ChangeNotifier {
     return defaultUserAgent;
   }
 
-  /// Android & masaüstü `NativePlayer` (`libmpv`) için medya açılmadan önce uygulanacak
-  /// ağ, TLS, yönlendirme `User-Agent` ve donanım/yazılım çözücü özelliklerini üretir.
+  /// `NativePlayer` üzerinde `user-agent` özelliği ayrıca ayarlandığı için `Media.httpHeaders`
+  /// içinde mükerrer `User-Agent` başlığı gönderilmesini engeller; ek başlık yoksa `null` döner.
+  static Map<String, String>? stripUserAgentHeader(
+    Map<String, String> headers,
+  ) {
+    final out = <String, String>{};
+    for (final entry in headers.entries) {
+      if (entry.key.trim().toLowerCase() == 'user-agent') continue;
+      final k = entry.key.trim();
+      final v = entry.value.trim();
+      if (k.isNotEmpty && v.isNotEmpty) {
+        out[k] = v;
+      }
+    }
+    return out.isEmpty ? null : out;
+  }
+
+  /// Android, Google TV ve Windows `NativePlayer` (`libmpv`) için medya açılmadan önce uygulanacak
+  /// ağ, TLS (`tls-verify=no`), yönlendirme `User-Agent` / `Referer` ve çözücü özelliklerini üretir.
   static Map<String, String> buildNativeMpvNetworkProperties({
     Map<String, String> mergedHeaders = const {},
     VideoDecoderMode decoderMode = VideoDecoderMode.auto,
+    bool isLive = true,
+    String? userAgentOverride,
     bool? isAndroidOverride,
   }) {
-    final isAndroid = isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
-    final userAgent = resolveUserAgent(mergedHeaders);
+    final userAgent = (userAgentOverride != null &&
+            userAgentOverride.trim().isNotEmpty)
+        ? userAgentOverride.trim()
+        : resolveUserAgent(mergedHeaders);
+    final referer = resolveReferer(mergedHeaders);
     return <String, String>{
-      if (isAndroid) 'tls-verify': 'no',
+      'tls-verify': 'no',
+      'cache': 'yes',
+      'cache-on-disk': 'no',
       'network-timeout': '15',
-      'demuxer-lavf-o': defaultDemuxerLavfOptions,
+      'demuxer-lavf-o':
+          isLive ? defaultLiveDemuxerLavfOptions : defaultVodDemuxerLavfOptions,
       'user-agent': userAgent,
+      'referrer': ?referer,
       'hwdec': decoderMode.mpvHwdec,
       'vd-lavc-fast': 'yes',
     };
   }
 
   /// `player.platform` bir `NativePlayer` ise `libmpv` ağ/TLS/çözücü özelliklerini
-  /// medya açılmadan önce güvenli `try/catch` ile uygular.
-  static Future<void> applyNativeMpvNetworkProperties(
+  /// medya açılmadan önce güvenli `try/catch` ile uygular ve uygulanan/reddedilenleri loglar.
+  static Future<({List<String> applied, List<String> rejected})>
+      applyNativeMpvNetworkProperties(
     Player player, {
     Map<String, String> mergedHeaders = const {},
     VideoDecoderMode decoderMode = VideoDecoderMode.auto,
+    bool isLive = true,
+    String? userAgentOverride,
     bool? isAndroidOverride,
   }) async {
     final platform = player.platform;
-    if (platform is! NativePlayer) return;
+    if (platform is! NativePlayer) {
+      return (applied: const <String>[], rejected: const <String>[]);
+    }
     final props = buildNativeMpvNetworkProperties(
       mergedHeaders: mergedHeaders,
       decoderMode: decoderMode,
+      isLive: isLive,
+      userAgentOverride: userAgentOverride,
       isAndroidOverride: isAndroidOverride,
     );
+    final applied = <String>[];
+    final rejected = <String>[];
     for (final entry in props.entries) {
       try {
         await platform.setProperty(entry.key, entry.value);
-      } catch (_) {}
+        applied.add(entry.key);
+        debugPrint('[AuraPlayer/mpv] applied ${entry.key}=${entry.value}');
+      } catch (e) {
+        rejected.add(entry.key);
+        debugPrint(
+          '[AuraPlayer/mpv] rejected ${entry.key}=${entry.value} ($e)',
+        );
+      }
     }
+    return (applied: applied, rejected: rejected);
   }
 
   /// Canlı TV URL'si için tek seferlik `.ts` ↔ `.m3u8` (veya uzantısız -> `.m3u8`)
-  /// alternatif akış adresi üretir. Yerel dosyalar, LAN relay ve VOD uzantıları için `null` döner.
+  /// alternatif akış adresi üretir; query parametrelerini korur.
   static String? buildAlternateLiveFormatUrl(String rawUrl) {
-    final trimmed = rawUrl.trim();
+    final trimmed = sanitizeStreamUrl(rawUrl);
     if (trimmed.isEmpty) return null;
     final uri = Uri.tryParse(trimmed);
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
@@ -647,7 +896,9 @@ class PlaybackWatchdog extends ChangeNotifier {
     final path = uri.path;
     if (path.isEmpty || path == '/') return null;
 
+    final segs = uri.pathSegments;
     final lowerPath = path.toLowerCase();
+
     if (lowerPath.endsWith('.m3u8')) {
       final swapped = '${path.substring(0, path.length - 5)}.ts';
       return uri.replace(path: swapped).toString();
@@ -659,10 +910,51 @@ class PlaybackWatchdog extends ChangeNotifier {
 
     // Son segmentte başka bir dosya uzantısı (.mp4, .mkv vb.) varsa dokunma
     final lastSeg =
-        uri.pathSegments.isNotEmpty ? uri.pathSegments.last.toLowerCase() : '';
+        segs.isNotEmpty ? segs.last.toLowerCase() : '';
     if (lastSeg.isEmpty || lastSeg.contains('.')) return null;
 
     return uri.replace(path: '$path.m3u8').toString();
+  }
+
+  /// Verilen ağ arayüz adları içinden aktif VPN / Cloudflare WARP tünellerini ayıklar.
+  static List<String> extractVpnTunnelInterfaceNames(
+    Iterable<String> interfaceNames,
+  ) {
+    final found = <String>[];
+    final seen = <String>{};
+    for (final raw in interfaceNames) {
+      final name = raw.trim();
+      if (name.isEmpty) continue;
+      final n = name.toLowerCase();
+      final isVpn = n.contains('warp') ||
+          n.contains('cloudflare') ||
+          n == 'tun0' ||
+          n == 'tun1' ||
+          n.startsWith('tun') ||
+          n.startsWith('utun') ||
+          n.startsWith('ppp') ||
+          n.startsWith('wg') ||
+          n.contains('wireguard') ||
+          n.contains('nordlynx') ||
+          n.contains('proton') ||
+          n.contains('openvpn') ||
+          n.contains('wintun');
+      if (isVpn && seen.add(n)) {
+        found.add(name);
+      }
+    }
+    return found;
+  }
+
+  /// Sistemdeki aktif VPN / Cloudflare WARP tünel arayüzlerini güvenli şekilde algılar.
+  static Future<List<String>> detectActiveVpnTunnelNames() async {
+    if (kIsWeb) return const [];
+    try {
+      final list = await NetworkInterface.list(includeLoopback: false);
+      return extractVpnTunnelInterfaceNames(list.map((i) => i.name));
+    } catch (_) {
+      return const [];
+    }
   }
 
   /// `player.stream.error` ve son `player.stream.log` kaydından kısa, okunabilir
@@ -670,26 +962,54 @@ class PlaybackWatchdog extends ChangeNotifier {
   static String formatPlaybackDiagnostic({
     String? lastError,
     String? lastLog,
+    String? activeUrl,
+    List<String> activeTunnelNames = const [],
   }) {
+    final tunnelHint = activeTunnelNames.isNotEmpty
+        ? ' • Aktif VPN/WARP tüneli algılandı (${activeTunnelNames.join(', ')}): Çoğu IPTV sunucusu Cloudflare WARP / VPN açıkken yayın akışlarını engeller; kapatıp Tekrar Dene\'ye basın.'
+        : '';
+    String formatSuffix = '';
+    if (activeUrl != null && activeUrl.trim().isNotEmpty) {
+      final clean = sanitizeStreamUrl(activeUrl);
+      final lowerUrl = clean.toLowerCase().split('?').first;
+      final fmt = lowerUrl.endsWith('.m3u8')
+          ? 'HLS (.m3u8)'
+          : (lowerUrl.endsWith('.ts')
+              ? 'MPEG-TS (.ts)'
+              : (lowerUrl.endsWith('.mkv')
+                  ? 'MKV'
+                  : (lowerUrl.endsWith('.mp4') ? 'MP4' : 'HTTP Akış')));
+      final masked = maskUrlCredentials(clean);
+      formatSuffix = ' • Denenen: $fmt ($masked)';
+    }
     final combined = '${lastError ?? ''} ${lastLog ?? ''}'.trim();
     final lower = combined.toLowerCase();
     if (lower.isEmpty) {
-      return 'Sunucu akış verisi göndermedi (Bağlantı / Zaman Aşımı)';
+      return 'Sunucu akış verisi göndermedi (Bağlantı / Zaman Aşımı)$formatSuffix$tunnelHint';
+    }
+    if (lower.contains('458')) {
+      return 'HTTP 458 (IPTV abonelik / eşzamanlı bağlantı sınırı aşıldı)$formatSuffix$tunnelHint';
     }
     if (lower.contains('403') || lower.contains('forbidden')) {
-      return 'HTTP 403 (Sunucu erişimi veya User-Agent reddedildi)';
+      return 'HTTP 403 (Sunucu erişimi veya User-Agent reddedildi)$formatSuffix$tunnelHint';
     }
     if (lower.contains('401') || lower.contains('unauthorized')) {
-      return 'HTTP 401 (IPTV kimlik doğrulama / hat limiti reddedildi)';
+      return 'HTTP 401 (IPTV sunucusu bağlantıyı reddetti / tek hat kilidi veya VPN engeli)$formatSuffix$tunnelHint';
+    }
+    if (lower.contains('502') || lower.contains('503') || lower.contains('bad gateway')) {
+      return 'HTTP 502/503 (Kaynak yayın sunucusu şu an yanıt vermiyor)$formatSuffix$tunnelHint';
+    }
+    if (lower.contains('405') || lower.contains('not allowed')) {
+      return 'HTTP 405 (Sunucu bu akış formatına izin vermiyor)$formatSuffix';
     }
     if (lower.contains('404') || lower.contains('not found')) {
-      return 'HTTP 404 (Kanal akışı sunucuda bulunamadı)';
+      return 'HTTP 404 (Kanal veya içerik akışı sunucuda bulunamadı)$formatSuffix';
     }
     if (lower.contains('tls') ||
         lower.contains('ssl') ||
         lower.contains('certificate') ||
         lower.contains('handshake')) {
-      return 'TLS / Sertifika Hatası';
+      return 'TLS / Sertifika Hatası$formatSuffix';
     }
     if (lower.contains('timeout') ||
         lower.contains('timed out') ||
@@ -697,21 +1017,22 @@ class PlaybackWatchdog extends ChangeNotifier {
         lower.contains('failed to resolve') ||
         lower.contains('unreachable') ||
         lower.contains('i/o error')) {
-      return 'Ağ Zaman Aşımı / Sunucuya Ulaşılamadı';
+      return 'Ağ Zaman Aşımı / Sunucuya Ulaşılamadı$formatSuffix$tunnelHint';
     }
     if (lower.contains('mediacodec') ||
         lower.contains('hwdec') ||
         lower.contains('codec') ||
         lower.contains('decoder') ||
         lower.contains('unsupported format')) {
-      return 'Codec / Donanım Çözücü Hatası (SW çözücüyü deneyin)';
+      return 'Codec / Donanım Çözücü Hatası (SW çözücüyü deneyin)$formatSuffix';
     }
     final preferred = (lastError != null && lastError.trim().isNotEmpty)
         ? lastError.trim()
         : lastLog!.trim();
-    return preferred.length > 110
+    final truncated = preferred.length > 110
         ? '${preferred.substring(0, 107)}...'
         : preferred;
+    return '$truncated$formatSuffix$tunnelHint';
   }
 
   /// Yedek M3U (`sec_N`) kanalları içinde hedef kanal adına en yakın eşleşmeyi bulur.

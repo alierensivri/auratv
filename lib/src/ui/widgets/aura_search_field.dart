@@ -70,8 +70,13 @@ class AuraSearchField extends StatefulWidget {
   final VoiceSearchService voiceService;
 
   /// Testler veya özel ekranlar için iki aşamalı TV odak davranışını açıkça zorlar.
-  /// `null` ise Android geniş ekran (Google TV / Android TV Box) otomatik algılanır.
   final bool? tvTwoStageFocus;
+
+  /// Google TV / Android TV diyalog tabanlı arama modunu açıkça zorlar.
+  /// `true` olduğunda ana ekranda satır içi `TextField` oluşturulmaz; arama çubuğu
+  /// odaklanabilir bir buton olarak davranır ve OK/Select ile TV Arama Diyaloğu açar.
+  /// `null` ise [AuraTvModeScope] üzerinden gerçek Android TV / kullanıcı ayarı okunur.
+  final bool? tvMode;
 
   const AuraSearchField({
     super.key,
@@ -86,6 +91,7 @@ class AuraSearchField extends StatefulWidget {
     this.autoSubmitDebounce = const Duration(milliseconds: 650),
     this.voiceService = VoiceSearchService.instance,
     this.tvTwoStageFocus,
+    this.tvMode,
   });
 
   @override
@@ -109,6 +115,8 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
   bool _clearFocused = false;
   bool _micFocused = false;
   bool _useTwoStage = false;
+  bool _useTvDialog = false;
+  bool _tvDialogOpen = false;
   int _composingWaitRetries = 0;
   String _lastObservedText = '';
   String _lastSubmittedText = '';
@@ -118,11 +126,16 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
   FocusNode get _textFocusNode =>
       widget.focusNode ?? (_internalTextFocusNode ??= FocusNode());
 
+  bool _resolveTvDialogMode(BuildContext context) {
+    if (widget.tvMode != null) return widget.tvMode!;
+    if (widget.tvTwoStageFocus != null) return false;
+    return AuraTvModeScope.isTvModeOf(context);
+  }
+
   bool _resolveTwoStageMode(BuildContext context) {
+    if (_resolveTvDialogMode(context)) return false;
     if (widget.tvTwoStageFocus != null) return widget.tvTwoStageFocus!;
-    return !kIsWeb &&
-        Platform.isAndroid &&
-        MediaQuery.sizeOf(context).width >= 600;
+    return false;
   }
 
   @override
@@ -139,7 +152,10 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
     _clearFocusNode.addListener(_onClearFocusChanged);
     _micFocusNode.addListener(_onMicFocusChanged);
 
-    if (widget.tvTwoStageFocus == true) {
+    if (widget.tvMode == true) {
+      _useTvDialog = true;
+      _textFocusNode.canRequestFocus = false;
+    } else if (widget.tvTwoStageFocus == true) {
       _useTwoStage = true;
       _textFocusNode.canRequestFocus = false;
     }
@@ -148,10 +164,12 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final nextTvDialog = _resolveTvDialogMode(context);
     final nextTwoStage = _resolveTwoStageMode(context);
-    if (nextTwoStage != _useTwoStage) {
+    if (nextTvDialog != _useTvDialog || nextTwoStage != _useTwoStage) {
+      _useTvDialog = nextTvDialog;
       _useTwoStage = nextTwoStage;
-      if (_useTwoStage && !_isEditing) {
+      if (_useTvDialog || (_useTwoStage && !_isEditing)) {
         _textFocusNode.canRequestFocus = false;
       } else {
         _textFocusNode.canRequestFocus = true;
@@ -173,10 +191,13 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
           ?.removeListener(_onTextFocusChanged);
       _textFocusNode.addListener(_onTextFocusChanged);
     }
+    final nextTvDialog = _resolveTvDialogMode(context);
     final nextTwoStage = _resolveTwoStageMode(context);
-    if (nextTwoStage != _useTwoStage) {
+    if (nextTvDialog != _useTvDialog || nextTwoStage != _useTwoStage) {
+      _useTvDialog = nextTvDialog;
       _useTwoStage = nextTwoStage;
-      _textFocusNode.canRequestFocus = !_useTwoStage || _isEditing;
+      _textFocusNode.canRequestFocus =
+          !_useTvDialog && (!_useTwoStage || _isEditing);
     }
   }
 
@@ -197,8 +218,16 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
   }
 
   void _onBoxFocusChanged() {
-    if (mounted && _boxFocused != _boxFocusNode.hasFocus) {
-      setState(() => _boxFocused = _boxFocusNode.hasFocus);
+    final hasFocus = _boxFocusNode.hasFocus;
+    if (mounted && _boxFocused != hasFocus) {
+      setState(() => _boxFocused = hasFocus);
+      if (hasFocus && _useTvDialog) {
+        Scrollable.ensureVisible(
+          context,
+          alignment: 0.2,
+          duration: const Duration(milliseconds: 120),
+        );
+      }
     }
   }
 
@@ -358,7 +387,7 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
     _setTextProgrammatically('');
     widget.onChanged?.call('');
     widget.onCleared?.call();
-    if (_useTwoStage) {
+    if (_useTvDialog || _useTwoStage) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _boxFocusNode.requestFocus();
@@ -366,11 +395,47 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
     }
   }
 
+  Future<void> _openTvSearchDialog() async {
+    if (_tvDialogOpen || !mounted) return;
+    _tvDialogOpen = true;
+    final submitted = await showDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dlgCtx) => _TvSearchDialog(
+        initialQuery: _ctrl.text,
+        hintText: widget.hintText,
+        voicePrompt: widget.voicePrompt,
+        voiceService: widget.voiceService,
+      ),
+    );
+    _tvDialogOpen = false;
+    if (!mounted) return;
+
+    if (submitted != null) {
+      _autoSubmitTimer?.cancel();
+      _dictationSessionActive = false;
+      final cleaned = VoiceSearchService.sanitizeDictatedQuery(submitted);
+      _setTextProgrammatically(cleaned);
+      _lastSubmittedText = cleaned;
+      widget.onChanged?.call(cleaned);
+      if (cleaned.isEmpty) {
+        widget.onCleared?.call();
+      } else {
+        widget.onSubmitted?.call(cleaned);
+      }
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _boxFocusNode.requestFocus();
+    });
+  }
+
   Future<void> _triggerVoiceSearch() async {
     if (_listening) return;
     // Windows'ta Win + H diktesi için metin kutusu odaklı olmalı;
     // Android / Google TV'de sistem sesli arama penceresi açılacağı için klavyeyi açma!
-    if (!kIsWeb && Platform.isWindows && !_useTwoStage) {
+    if (!kIsWeb && Platform.isWindows && !_useTwoStage && !_useTvDialog) {
       _textFocusNode.requestFocus();
     }
     setState(() => _listening = true);
@@ -418,6 +483,18 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
 
   KeyEventResult _handleBoxKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (_useTvDialog) {
+      final key = event.logicalKey;
+      if (key == LogicalKeyboardKey.select ||
+          key == LogicalKeyboardKey.enter ||
+          key == LogicalKeyboardKey.numpadEnter ||
+          key == LogicalKeyboardKey.gameButtonA ||
+          key == LogicalKeyboardKey.space) {
+        unawaited(_openTvSearchDialog());
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
     if (!_useTwoStage || _isEditing) return KeyEventResult.ignored;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.select ||
@@ -511,58 +588,136 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
 
   @override
   Widget build(BuildContext context) {
+    final tvDialogMode = _resolveTvDialogMode(context);
+    if (tvDialogMode != _useTvDialog) {
+      _useTvDialog = tvDialogMode;
+    }
     final hasText = _ctrl.text.isNotEmpty;
     final btnSize = widget.dense ? 42.0 : 48.0;
-    final boxCanFocus = _useTwoStage && !_isEditing;
+    final boxCanFocus = _useTvDialog || (_useTwoStage && !_isEditing);
 
-    return Row(
-      children: [
-        Expanded(
-          child: Focus(
-            focusNode: _boxFocusNode,
-            canRequestFocus: boxCanFocus,
-            onKeyEvent: _handleBoxKeyEvent,
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: _enterEditMode,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 120),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(12),
-                  border: _boxFocused && boxCanFocus
-                      ? Border.all(color: AuraColors.accentCyan, width: 2)
-                      : null,
+    final Widget primarySearchSlot;
+    if (_useTvDialog) {
+      primarySearchSlot = Focus(
+        focusNode: _boxFocusNode,
+        onKeyEvent: _handleBoxKeyEvent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: _openTvSearchDialog,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            height: btnSize,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: AuraColors.bgElevated,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _boxFocused
+                    ? AuraColors.accentCyan
+                    : Colors.white.withValues(alpha: 0.14),
+                width: _boxFocused ? 2.5 : 1.0,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.search_rounded,
+                  size: 20,
+                  color: _boxFocused
+                      ? AuraColors.accentCyan
+                      : AuraColors.textSecondary,
                 ),
-                child: Focus(
-                  canRequestFocus: false,
-                  onKeyEvent: _handleTextFieldKeyEvent,
-                  child: IgnorePointer(
-                    ignoring: boxCanFocus,
-                    child: TextField(
-                      controller: _ctrl,
-                      focusNode: _textFocusNode,
-                      canRequestFocus: !boxCanFocus,
-                      readOnly: boxCanFocus,
-                      textInputAction: TextInputAction.search,
-                      onChanged: (raw) {
-                        final forwarded = _dictationSessionActive
-                            ? VoiceSearchService.sanitizeDictatedQuery(raw)
-                            : raw;
-                        widget.onChanged?.call(forwarded);
-                      },
-                      onSubmitted: _handleManualSubmit,
-                      decoration: InputDecoration(
-                        hintText: widget.hintText,
-                        isDense: widget.dense,
-                        prefixIcon: const Icon(Icons.search_rounded),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    hasText ? _ctrl.text : widget.hintText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: widget.dense ? 13.5 : 14.5,
+                      fontWeight: hasText ? FontWeight.w600 : FontWeight.w400,
+                      color: hasText
+                          ? AuraColors.textPrimary
+                          : AuraColors.textSecondary,
+                    ),
+                  ),
+                ),
+                if (_boxFocused) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AuraColors.accentCyan.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text(
+                      'OK',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                        color: AuraColors.accentCyan,
                       ),
                     ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      );
+    } else {
+      primarySearchSlot = Focus(
+        focusNode: _boxFocusNode,
+        canRequestFocus: boxCanFocus,
+        onKeyEvent: _handleBoxKeyEvent,
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTap: _enterEditMode,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: _boxFocused && boxCanFocus
+                  ? Border.all(color: AuraColors.accentCyan, width: 2.5)
+                  : null,
+            ),
+            child: Focus(
+              canRequestFocus: false,
+              onKeyEvent: _handleTextFieldKeyEvent,
+              child: IgnorePointer(
+                ignoring: boxCanFocus,
+                child: TextField(
+                  controller: _ctrl,
+                  focusNode: _textFocusNode,
+                  canRequestFocus: !boxCanFocus,
+                  readOnly: boxCanFocus,
+                  textInputAction: TextInputAction.search,
+                  onChanged: (raw) {
+                    final forwarded = _dictationSessionActive
+                        ? VoiceSearchService.sanitizeDictatedQuery(raw)
+                        : raw;
+                    widget.onChanged?.call(forwarded);
+                  },
+                  onSubmitted: _handleManualSubmit,
+                  decoration: InputDecoration(
+                    hintText: widget.hintText,
+                    isDense: widget.dense,
+                    prefixIcon: const Icon(Icons.search_rounded),
                   ),
                 ),
               ),
             ),
           ),
         ),
+      );
+    }
+
+    return Row(
+      children: [
+        Expanded(child: primarySearchSlot),
         if (hasText) ...[
           const SizedBox(width: 6),
           SizedBox(
@@ -583,7 +738,7 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
                     color: _clearFocused
                         ? AuraColors.accentCyan
                         : AuraColors.accent.withValues(alpha: 0.25),
-                    width: _clearFocused ? 2 : 1,
+                    width: _clearFocused ? 2.5 : 1,
                   ),
                 ),
               ),
@@ -612,7 +767,7 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
                   color: (_listening || _micFocused)
                       ? AuraColors.accentCyan
                       : AuraColors.accent.withValues(alpha: 0.25),
-                  width: _micFocused ? 2 : 1,
+                  width: _micFocused ? 2.5 : 1,
                 ),
               ),
             ),
@@ -626,6 +781,157 @@ class _AuraSearchFieldState extends State<AuraSearchField> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _TvSearchDialog extends StatefulWidget {
+  final String initialQuery;
+  final String hintText;
+  final String voicePrompt;
+  final VoiceSearchService voiceService;
+
+  const _TvSearchDialog({
+    required this.initialQuery,
+    required this.hintText,
+    required this.voicePrompt,
+    required this.voiceService,
+  });
+
+  @override
+  State<_TvSearchDialog> createState() => _TvSearchDialogState();
+}
+
+class _TvSearchDialogState extends State<_TvSearchDialog> {
+  late final TextEditingController _textCtrl;
+  final FocusNode _inputFocus = FocusNode(debugLabel: 'TvSearchDialogInput');
+  bool _listening = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _textCtrl = TextEditingController(text: widget.initialQuery);
+    _textCtrl.selection = TextSelection.collapsed(
+      offset: _textCtrl.text.length,
+    );
+  }
+
+  @override
+  void dispose() {
+    _inputFocus.dispose();
+    _textCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    Navigator.of(context).pop(_textCtrl.text);
+  }
+
+  Future<void> _startVoice() async {
+    if (_listening) return;
+    setState(() => _listening = true);
+    try {
+      final res = await widget.voiceService.startVoiceSearch(
+        prompt: widget.voicePrompt,
+      );
+      if (!mounted) return;
+      if (res.hasText) {
+        Navigator.of(context).pop(res.text!);
+      }
+    } finally {
+      if (mounted) setState(() => _listening = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      canRequestFocus: false,
+      onKeyEvent: (_, event) {
+        if (event is! KeyDownEvent) return KeyEventResult.ignored;
+        final key = event.logicalKey;
+        if (key == LogicalKeyboardKey.escape ||
+            key == LogicalKeyboardKey.goBack) {
+          Navigator.of(context).pop();
+          return KeyEventResult.handled;
+        }
+        // Ekran klavyesi açıkken veya kapalıyken D-Pad yön/OK tuşlarını yutma!
+        return KeyEventResult.ignored;
+      },
+      child: AlertDialog(
+        backgroundColor: AuraColors.bgSurface,
+        title: Row(
+          children: [
+            const Icon(Icons.search_rounded, color: AuraColors.accentCyan),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                widget.hintText,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: 480,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DpadTextFieldEscape(
+                child: TextField(
+                  controller: _textCtrl,
+                  focusNode: _inputFocus,
+                  autofocus: true,
+                  textInputAction: TextInputAction.search,
+                  onChanged: (_) => setState(() {}),
+                  onSubmitted: (_) => _submit(),
+                  decoration: InputDecoration(
+                    hintText: widget.hintText,
+                    prefixIcon: const Icon(Icons.keyboard_alt_outlined),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.end,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _listening ? null : _startVoice,
+                    icon: const Icon(Icons.mic_rounded, size: 18),
+                    label: Text(_listening ? 'Dinleniyor...' : 'Sesli Ara'),
+                  ),
+                  if (_textCtrl.text.isNotEmpty)
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        setState(() => _textCtrl.clear());
+                        _inputFocus.requestFocus();
+                      },
+                      icon: const Icon(Icons.clear_rounded, size: 18),
+                      label: const Text('Temizle'),
+                    ),
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('İptal'),
+                  ),
+                  FilledButton.icon(
+                    onPressed: _submit,
+                    icon: const Icon(Icons.search_rounded, size: 18),
+                    label: const Text('Ara'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

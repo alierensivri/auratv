@@ -1,8 +1,12 @@
 package com.auratv.app.auratv
 
 import android.app.Activity
+import android.app.UiModeManager
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.speech.RecognizerIntent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -26,9 +30,22 @@ class MainActivity : FlutterActivity() {
                     val language = call.argument<String>("language") ?: "tr-TR"
                     startSpeechRecognizer(prompt, language, result)
                 }
+                "isAndroidTv" -> {
+                    result.success(checkIsAndroidTv())
+                }
                 else -> result.notImplemented()
             }
         }
+    }
+
+    private fun checkIsAndroidTv(): Boolean {
+        val uiModeManager =
+            getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        val isTvUiMode =
+            uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        val hasLeanback =
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        return isTvUiMode || hasLeanback
     }
 
     private fun startSpeechRecognizer(

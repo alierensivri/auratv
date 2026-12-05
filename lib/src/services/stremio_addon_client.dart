@@ -345,6 +345,8 @@ class StremioAddonClient {
           genres: CatalogFilterService.parseGenresFromRaw(
             m['genres'] ?? m['genre'],
           ),
+          tmdbId: _asInt(m['moviedb_id'] ?? m['tmdbId'] ?? m['tmdb']),
+          imdbId: _nullableStr(m['imdb_id']),
         ),
       );
     }
@@ -392,6 +394,9 @@ class StremioAddonClient {
           ) ??
           fallbackItem.rating,
       genres: metaGenres.isNotEmpty ? metaGenres : fallbackItem.genres,
+      tmdbId: _asInt(meta['moviedb_id'] ?? meta['tmdbId'] ?? meta['tmdb']) ??
+          fallbackItem.tmdbId,
+      imdbId: _nullableStr(meta['imdb_id']) ?? fallbackItem.imdbId,
     );
 
     if (type.toLowerCase() != 'series' && fallbackItem.kind != MediaKind.series) {

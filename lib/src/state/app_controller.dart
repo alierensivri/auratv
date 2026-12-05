@@ -78,6 +78,8 @@ class AppController extends ChangeNotifier {
 
   String _liveLanguageFilter = 'TR';
   bool _lowResourceMode = true;
+  TvNavigationMode _tvNavigationMode = TvNavigationMode.auto;
+  bool _detectedAndroidTv = false;
 
   bool _initializing = true;
   bool _loadingCatalog = false;
@@ -238,6 +240,13 @@ class AppController extends ChangeNotifier {
 
   String get liveLanguageFilter => _liveLanguageFilter;
   List<String> get availableLiveLanguages => _idxAvailableLangs;
+  TvNavigationMode get tvNavigationMode => _tvNavigationMode;
+  bool get isDetectedAndroidTv => _detectedAndroidTv;
+  bool get isTvMode => switch (_tvNavigationMode) {
+        TvNavigationMode.enabled => true,
+        TvNavigationMode.disabled => false,
+        TvNavigationMode.auto => _detectedAndroidTv,
+      };
 
   List<MediaCategory> get languageFilteredLiveCategories => _idxLangLiveCats;
   List<MediaItem> get languageFilteredLiveStreams => _idxLangLiveStreams;
@@ -574,6 +583,18 @@ class AppController extends ChangeNotifier {
     await vault.writeJsonMap(_kUiPrefsFile, prefs);
   }
 
+  Future<void> setTvNavigationMode(TvNavigationMode mode) async {
+    if (_tvNavigationMode == mode) return;
+    _tvNavigationMode = mode;
+    notifyListeners();
+    final prefs = await vault.readJsonMap(_kUiPrefsFile);
+    prefs['tvNavigationMode'] = mode.name;
+    await vault.writeJsonMap(_kUiPrefsFile, prefs);
+    if (isTvMode) {
+      await ensureTvDefaultLanRemoteReceiver();
+    }
+  }
+
   Future<void> initialize() async {
     _initializing = true;
     notifyListeners();
@@ -593,12 +614,17 @@ class AppController extends ChangeNotifier {
       if (savedLowRes is bool) {
         _lowResourceMode = savedLowRes;
       }
+      _tvNavigationMode =
+          TvNavigationMode.fromName(prefs['tvNavigationMode']?.toString());
+      _detectedAndroidTv = await VoiceSearchService.instance.detectAndroidTv();
+
       final savedRelay = prefs['lanRelayEnabled'];
       if (savedRelay is bool) {
         lanRelay.setRelayEnabledPref(savedRelay);
       }
       final savedRemoteReceiver = prefs['lanRemoteReceiverEnabled'];
-      final defaultRemoteReceiver = !kIsWeb && Platform.isWindows;
+      final defaultRemoteReceiver =
+          !kIsWeb && (Platform.isWindows || isTvMode);
       final startRemoteReceiver = savedRemoteReceiver is bool
           ? savedRemoteReceiver
           : defaultRemoteReceiver;
@@ -1329,8 +1355,10 @@ class AppController extends ChangeNotifier {
       qualityVariants: variants.isNotEmpty ? variants : episode.qualityVariants,
       remoteSubtitles: subs.isNotEmpty ? subs : episode.remoteSubtitles,
     );
-    final warning =
-        variants.isEmpty ? streamRes.warningMessage : null;
+    final warning = variants.isEmpty
+        ? (streamRes.warningMessage ??
+            'Bu bölüm mevcut IPTV kataloğunuzda bulunamadı ve etkin Stremio eklentilerinde doğrudan HTTP akışı yok.')
+        : null;
     return (episode: updated, warning: warning, matchedIptv: matchedIptv);
   }
 
@@ -1420,7 +1448,11 @@ class AppController extends ChangeNotifier {
         final seenUrls = <String>{};
         final mergedHeaders = <String, String>{};
 
-        // 1) Mevcut IPTV VOD kataloğu otomatik eşleştirmesi (tek tıkla oynatma)
+        if (resolved.tmdbId == null) {
+          resolved = await metadataService.enrichWithTmdb(resolved);
+        }
+
+        // 1) Mevcut IPTV VOD kataloğu otomatik eşleştirmesi (TMDB/IMDb + başlık)
         final matchedVod = VodBridgeMatcher.findMatchingVodItem(
           stremioItem: resolved,
           iptvCatalog: _movies,
@@ -1475,8 +1507,10 @@ class AppController extends ChangeNotifier {
           if (seenUrls.add(v.url)) variants.add(v);
         }
 
-        _lastStremioWarning =
-            variants.isEmpty ? streamRes.warningMessage : null;
+        _lastStremioWarning = variants.isEmpty
+            ? (streamRes.warningMessage ??
+                'Bu içerik mevcut IPTV kataloğunuzda bulunamadı ve bağlı Stremio eklentisi yalnızca katalog bilgisi sunuyor.')
+            : null;
         if (variants.isNotEmpty) {
           final first = variants.first;
           resolved = resolved.copyWith(
@@ -1497,25 +1531,27 @@ class AppController extends ChangeNotifier {
       return resolved;
     }
 
+    if (resolved.id.startsWith('tvmaze_') && resolved.kind == MediaKind.movie) {
+      resolved = await metadataService.enrichWithTmdb(resolved);
+      final matchedVod = VodBridgeMatcher.findMatchingVodItem(
+        stremioItem: resolved,
+        iptvCatalog: _movies,
+      );
+      if (matchedVod != null) {
+        _lastStremioMatchedIptv = true;
+        resolved = _credentials != null && !_credentials!.isM3uOnly
+            ? await xtreamClient.fetchVodDetails(_credentials!, matchedVod)
+            : matchedVod;
+      }
+      return resolved;
+    }
+
     if (resolved.id.startsWith('ia_') && resolved.directStreamUrl == null) {
       resolved = await xtreamClient.resolveInternetArchiveStream(resolved);
     } else if (resolved.kind == MediaKind.movie &&
         _credentials != null &&
         !resolved.id.startsWith('ext_')) {
       resolved = await xtreamClient.fetchVodDetails(_credentials!, resolved);
-    }
-    final dlUrl = resolved.directDownloadUrl ?? resolved.directStreamUrl;
-    if (resolved.kind != MediaKind.live &&
-        (resolved.sizeBytes == null || resolved.sizeBytes! <= 0) &&
-        dlUrl != null &&
-        !dlUrl.toLowerCase().contains('.m3u8')) {
-      final probed = await xtreamClient.probeExactRemoteSizeBytes(dlUrl);
-      if (probed != null && probed > 0) {
-        resolved = resolved.copyWith(
-          sizeBytes: probed,
-          isEstimatedSize: false,
-        );
-      }
     }
     resolved = await metadataService.enrichWithTmdb(resolved);
     return resolved;
@@ -1524,6 +1560,26 @@ class AppController extends ChangeNotifier {
   Future<SeriesDetails> loadSeriesDetails(MediaItem seriesItem) async {
     _lastStremioWarning = null;
     _lastStremioMatchedIptv = false;
+
+    if (seriesItem.id.startsWith('tvmaze_')) {
+      final enriched = await metadataService.enrichWithTmdb(seriesItem);
+      final matchedIptv = VodBridgeMatcher.findMatchingVodItem(
+        stremioItem: enriched,
+        iptvCatalog: _series,
+      );
+      if (matchedIptv != null && _credentials != null) {
+        _lastStremioMatchedIptv = true;
+        return xtreamClient.fetchSeriesDetails(
+          _credentials!,
+          matchedIptv,
+          m3uSeriesPool: _series,
+        );
+      }
+      _lastStremioWarning =
+          'Bu dizi mevcut IPTV kataloğunuzda bulunamadı.';
+      return SeriesDetails(series: enriched, seasons: const {});
+    }
+
     if (StremioAddonClient.isStremioItemId(seriesItem.id)) {
       final parsed = StremioAddonClient.parseItemId(seriesItem.id);
       SeriesDetails stremioDetails =
@@ -1558,9 +1614,14 @@ class AppController extends ChangeNotifier {
         }
       }
 
+      var candidateSeries = stremioDetails.series;
+      if (candidateSeries.tmdbId == null) {
+        candidateSeries = await metadataService.enrichWithTmdb(candidateSeries);
+      }
+
       // Mevcut IPTV dizi kataloğunda eşleşen diziyi önceden önbellekle
       final matchedIptv = VodBridgeMatcher.findMatchingVodItem(
-        stremioItem: stremioDetails.series,
+        stremioItem: candidateSeries,
         iptvCatalog: _series,
       );
       if (matchedIptv != null && _credentials != null) {
@@ -1853,6 +1914,7 @@ class AppController extends ChangeNotifier {
             posterUrl: lives[i].posterUrl,
             epgChannelId: lives[i].epgChannelId,
             directStreamUrl: lives[i].directStreamUrl,
+            httpHeaders: lives[i].httpHeaders,
           ),
       ];
     } catch (e) {

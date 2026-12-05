@@ -72,6 +72,18 @@ class VoiceSearchService {
     return !kIsWeb && Platform.isWindows;
   }
 
+  /// Android `UiModeManager` (`UI_MODE_TYPE_TELEVISION`) veya `FEATURE_LEANBACK`
+  /// üzerinden cihazın gerçek bir Android TV / Google TV olup olmadığını sorgular.
+  Future<bool> detectAndroidTv() async {
+    if (!_isAndroid) return false;
+    try {
+      final res = await _channel.invokeMethod<bool>('isAndroidTv');
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<VoiceSearchResult> startVoiceSearch({
     String prompt = 'Film, dizi veya kanal arayın...',
     String language = 'tr-TR',

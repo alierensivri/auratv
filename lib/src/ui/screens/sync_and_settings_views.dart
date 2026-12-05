@@ -810,6 +810,36 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
                   ],
                 ),
                 const SizedBox(height: 8),
+                const Text(
+                  'Google TV / Kumanda Modu (D-Pad Arayüzü)',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Durum: ${widget.controller.isTvMode ? 'TV Modu Aktif (Diyalog tabanlı arama + 2.5px kumanda odağı)' : 'Standart Masaüstü / Dokunmatik Mod'}${widget.controller.isDetectedAndroidTv ? ' • Android TV donanımı algılandı' : ''}',
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: AuraColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: TvNavigationMode.values.map((mode) {
+                    final selected =
+                        widget.controller.tvNavigationMode == mode;
+                    return ChoiceChip(
+                      label: Text(mode.label),
+                      selected: selected,
+                      onSelected: (_) async {
+                        await widget.controller.setTvNavigationMode(mode);
+                        if (mounted) setState(() {});
+                      },
+                    );
+                  }).toList(),
+                ),
+                const Divider(height: 18),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   value: widget.controller.lowResourceMode,
