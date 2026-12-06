@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_models.dart';
@@ -29,8 +30,21 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   static const int _kSettingsTabIndex = 8;
+  static const int _kSidebarTabCount = 9;
+  static const Duration _kTvSidebarFocusDebounce = Duration(milliseconds: 150);
 
   int _tabIndex = 0;
+  final List<FocusNode> _sidebarFocusNodes = List<FocusNode>.generate(
+    _kSidebarTabCount,
+    (i) => FocusNode(debugLabel: 'SidebarTab_$i'),
+  );
+  final FocusNode _contentPaneFocusNode = FocusNode(
+    debugLabel: 'MainContentPaneRoot',
+    skipTraversal: true,
+    canRequestFocus: false,
+  );
+  Timer? _tvSidebarDebounceTimer;
+  int? _pendingTvSidebarIndex;
   String? _selectedLiveCat;
   String? _selectedMovieCat;
   String? _selectedSeriesCat;
@@ -159,7 +173,12 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   void dispose() {
+    _tvSidebarDebounceTimer?.cancel();
     _subRouteCooldownClearTimer?.cancel();
+    for (final fn in _sidebarFocusNodes) {
+      fn.dispose();
+    }
+    _contentPaneFocusNode.dispose();
     AuraPlayerScreen.lastPlayerPopNotifier
         .removeListener(_markReturnedFromSubRoute);
     if (widget.controller.lanRemote.onIncomingPlayRequest ==
@@ -586,8 +605,13 @@ class _HomeShellState extends State<HomeShell> {
                 ),
                 const VerticalDivider(width: 1, color: Colors.white10),
                 Expanded(
-                  child: FocusTraversalGroup(
-                    child: body,
+                  child: Focus(
+                    focusNode: _contentPaneFocusNode,
+                    skipTraversal: true,
+                    canRequestFocus: false,
+                    child: FocusTraversalGroup(
+                      child: body,
+                    ),
                   ),
                 ),
               ],
@@ -676,6 +700,103 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
+  bool _isTvSidebarAutoSwitchActive(BuildContext context) =>
+      AuraTvModeScope.isTvModeOf(context) || widget.controller.isTvMode;
+
+  void _activateSidebarTab(
+    int targetIndex, {
+    required bool preserveSidebarFocus,
+  }) {
+    _tvSidebarDebounceTimer?.cancel();
+    _pendingTvSidebarIndex = null;
+    // Zaten açık olan sekmeye soldan geri dönüldüğünde yenileme veya aktif klasör sıfırlaması yapma.
+    if (targetIndex == _tabIndex) return;
+
+    setState(() {
+      _tabIndex = targetIndex;
+      _catalogFilter = '';
+    });
+
+    if (preserveSidebarFocus &&
+        targetIndex >= 0 &&
+        targetIndex < _sidebarFocusNodes.length) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final anySidebarFocused =
+            _sidebarFocusNodes.any((n) => n.hasPrimaryFocus);
+        if (!anySidebarFocused &&
+            _sidebarFocusNodes[targetIndex].canRequestFocus) {
+          _sidebarFocusNodes[targetIndex].requestFocus();
+        }
+      });
+    }
+  }
+
+  void _handleSidebarTileFocusChange(int index, bool hasFocus) {
+    if (!_isTvSidebarAutoSwitchActive(context)) return;
+    if (!hasFocus) {
+      if (_pendingTvSidebarIndex == index) {
+        _tvSidebarDebounceTimer?.cancel();
+        _pendingTvSidebarIndex = null;
+      }
+      return;
+    }
+    _tvSidebarDebounceTimer?.cancel();
+    if (index == _tabIndex) {
+      _pendingTvSidebarIndex = null;
+      return;
+    }
+    _pendingTvSidebarIndex = index;
+    _tvSidebarDebounceTimer = Timer(_kTvSidebarFocusDebounce, () {
+      if (!mounted) return;
+      _activateSidebarTab(index, preserveSidebarFocus: true);
+    });
+  }
+
+  void _commitSidebarTabAndEnterContent(int index) {
+    _tvSidebarDebounceTimer?.cancel();
+    _pendingTvSidebarIndex = null;
+    if (index != _tabIndex) {
+      setState(() {
+        _tabIndex = index;
+        _catalogFilter = '';
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _moveFocusIntoContentPane();
+      });
+      WidgetsBinding.instance.scheduleFrame();
+      return;
+    }
+    _moveFocusIntoContentPane();
+  }
+
+  void _moveFocusIntoContentPane() {
+    if (!mounted) return;
+    final movedRight =
+        FocusScope.of(context).focusInDirection(TraversalDirection.right);
+    final stillInSidebar = _sidebarFocusNodes.any((n) => n.hasPrimaryFocus);
+    final enteredContent =
+        _contentPaneFocusNode.descendants.any((n) => n.hasPrimaryFocus);
+    if (movedRight && !stillInSidebar && enteredContent) return;
+
+    final candidates = _contentPaneFocusNode.descendants
+        .where(
+          (n) => n.canRequestFocus && !n.skipTraversal && n.context != null,
+        )
+        .toList();
+    if (candidates.isEmpty) return;
+    final ordered = ReadingOrderTraversalPolicy().sortDescendants(
+      candidates,
+      _contentPaneFocusNode,
+    );
+    if (ordered.isNotEmpty) {
+      ordered.first.requestFocus();
+    } else {
+      candidates.first.requestFocus();
+    }
+  }
+
   Widget _buildAlwaysLabeledSidebar() {
     const items = <({IconData icon, IconData activeIcon, String label})>[
       (icon: Icons.home_outlined, activeIcon: Icons.home_rounded, label: 'Keşfet'),
@@ -726,13 +847,16 @@ class _HomeShellState extends State<HomeShell> {
             const SizedBox(height: 16),
             for (var i = 0; i < items.length; i++)
               _SideNavTile(
+                key: ValueKey('sidebar_tab_$i'),
+                focusNode: _sidebarFocusNodes[i],
                 icon: _tabIndex == i ? items[i].activeIcon : items[i].icon,
                 label: items[i].label,
                 selected: _tabIndex == i,
-                onTap: () => setState(() {
-                  _tabIndex = i;
-                  _catalogFilter = '';
-                }),
+                onFocusChanged: (focused) =>
+                    _handleSidebarTileFocusChange(i, focused),
+                onEnterContent: () => _commitSidebarTabAndEnterContent(i),
+                onTap: () =>
+                    _activateSidebarTab(i, preserveSidebarFocus: false),
               ),
           ],
         ),
@@ -3061,15 +3185,22 @@ class _LiveFolderCardState extends State<_LiveFolderCard> {
 }
 
 class _SideNavTile extends StatefulWidget {
+  final FocusNode focusNode;
   final IconData icon;
   final String label;
   final bool selected;
+  final ValueChanged<bool> onFocusChanged;
+  final VoidCallback onEnterContent;
   final VoidCallback onTap;
 
   const _SideNavTile({
+    super.key,
+    required this.focusNode,
     required this.icon,
     required this.label,
     required this.selected,
+    required this.onFocusChanged,
+    required this.onEnterContent,
     required this.onTap,
   });
 
@@ -3081,6 +3212,29 @@ class _SideNavTileState extends State<_SideNavTile> {
   bool _focused = false;
   bool _hovered = false;
 
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final isTv = AuraTvModeScope.isTvModeOf(context);
+    if (key == LogicalKeyboardKey.arrowRight) {
+      widget.onEnterContent();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.gameButtonA ||
+        key == LogicalKeyboardKey.space) {
+      if (isTv) {
+        widget.onEnterContent();
+      } else {
+        widget.onTap();
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   @override
   Widget build(BuildContext context) {
     final active = widget.selected;
@@ -3088,8 +3242,9 @@ class _SideNavTileState extends State<_SideNavTile> {
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
-      child: FocusableActionDetector(
-        onShowFocusHighlight: (v) {
+      child: Focus(
+        focusNode: widget.focusNode,
+        onFocusChange: (v) {
           setState(() => _focused = v);
           if (v) {
             Scrollable.ensureVisible(
@@ -3098,63 +3253,61 @@ class _SideNavTileState extends State<_SideNavTile> {
               duration: const Duration(milliseconds: 100),
             );
           }
+          widget.onFocusChanged(v);
         },
-        onShowHoverHighlight: (v) => setState(() => _hovered = v),
-        actions: <Type, Action<Intent>>{
-          ActivateIntent: CallbackAction<ActivateIntent>(
-            onInvoke: (_) {
-              widget.onTap();
-              return null;
-            },
-          ),
-        },
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 140),
-            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
-            decoration: BoxDecoration(
-              color: active
-                  ? AuraColors.accent.withValues(alpha: 0.22)
-                  : (highlighted
-                      ? Colors.white.withValues(alpha: 0.06)
-                      : Colors.transparent),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: _focused
-                    ? AuraColors.accentCyan
-                    : (active
-                        ? AuraColors.accent.withValues(alpha: 0.6)
+        onKeyEvent: _handleKeyEvent,
+        child: MouseRegion(
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: InkWell(
+            canRequestFocus: false,
+            borderRadius: BorderRadius.circular(12),
+            onTap: widget.onTap,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 140),
+              padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+              decoration: BoxDecoration(
+                color: active
+                    ? AuraColors.accent.withValues(alpha: 0.22)
+                    : (highlighted
+                        ? Colors.white.withValues(alpha: 0.06)
                         : Colors.transparent),
-                width: _focused ? 2.5 : 1,
-              ),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  widget.icon,
-                  size: 24,
-                  color: active
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _focused
                       ? AuraColors.accentCyan
-                      : (highlighted
-                          ? Colors.white
-                          : AuraColors.textSecondary),
+                      : (active
+                          ? AuraColors.accent.withValues(alpha: 0.6)
+                          : Colors.transparent),
+                  width: _focused ? 2.5 : 1,
                 ),
-                const SizedBox(height: 5),
-                Text(
-                  widget.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                    color: active ? Colors.white : AuraColors.textSecondary,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    widget.icon,
+                    size: 24,
+                    color: active
+                        ? AuraColors.accentCyan
+                        : (highlighted
+                            ? Colors.white
+                            : AuraColors.textSecondary),
                   ),
-                ),
-              ],
+                  const SizedBox(height: 5),
+                  Text(
+                    widget.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                      color: active ? Colors.white : AuraColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),

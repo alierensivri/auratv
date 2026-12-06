@@ -4105,4 +4105,236 @@ http://panel.example.com/live/u/p/102.ts
       messenger.setMockStreamHandler(exoEvents, null);
     }
   });
+
+  testWidgets(
+      '46. Google TV sol kenar menüsünde D-Pad odak değişince 150ms debounce ile sekme otomatik açılır, odak menüde kalır, Sağ ok içeriğe geçirir ve aktif klasör korunur',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final vault = SecureVault(supportDirectory: tempDir);
+    final ctrl = AppController(vault: vault);
+    await tester.runAsync(() async {
+      await ctrl.initialize();
+      await ctrl.setTvNavigationMode(TvNavigationMode.enabled);
+      await ctrl.saveAndConnectXtream(
+        const XtreamCredentials(
+          name: 'TV Kenar Menü Test',
+          serverUrl: '',
+          username: '',
+          password: '',
+          m3uUrl: '''#EXTM3U
+#EXTINF:-1 group-title="TR: BEIN SPOR",BEIN SPORTS 1 FHD
+http://panel.example.com/live/u/p/101.ts
+#EXTINF:-1 group-title="TR: AKSİYON FİLMLERİ",Hızlı Aksiyon (2025)
+http://panel.example.com/movie/u/p/201.mkv
+''',
+        ),
+      );
+    });
+
+    await tester.pumpWidget(AuraTvApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    FocusNode sidebarFocusOf(int index) {
+      final tileFinder = find.byKey(ValueKey('sidebar_tab_$index'));
+      final focusFinder = find.descendant(
+        of: tileFinder,
+        matching: find.byWidgetPredicate(
+          (w) => w is Focus && w.focusNode != null,
+        ),
+      );
+      return tester.widget<Focus>(focusFinder.first).focusNode!;
+    }
+
+    // 1) Başlangıçta Keşfet açık; odağı Keşfet'e verip hızlıca Canlı TV üzerinden Filmler'e in (debounce testi)
+    final focus0 = sidebarFocusOf(0);
+    final focus1 = sidebarFocusOf(1);
+    final focus2 = sidebarFocusOf(2);
+    focus0.requestFocus();
+    await tester.pump();
+    expect(focus0.hasPrimaryFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump(const Duration(milliseconds: 40)); // 150ms dolmadan devam et!
+    expect(focus1.hasPrimaryFocus, isTrue);
+    expect(find.text('BEIN SPOR'), findsNothing);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump(const Duration(milliseconds: 40));
+    expect(focus2.hasPrimaryFocus, isTrue);
+
+    // 150ms debounce dolduğunda OK basmadan Filmler sekmesi açılmalı VE odak sol menüde kalmalı
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(find.text('AKSİYON FİLMLERİ'), findsOneWidget);
+    expect(focus2.hasPrimaryFocus, isTrue);
+
+    // 2) Yukarı ok ile Canlı TV'ye çık -> 150ms sonra otomatik açılsın, odak hâlâ sol menüde kalsın
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(find.text('BEIN SPOR'), findsOneWidget);
+    expect(focus1.hasPrimaryFocus, isTrue);
+
+    // 3) Sağ ok tuşu odağı sol menüden sağ içerik alanına geçirmeli
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    expect(focus1.hasPrimaryFocus, isFalse);
+
+    // 4) BEIN SPOR klasörünün içine gir, sonra odağı tekrar sol menüdeki aktif Canlı TV sekmesine döndür:
+    // aynı sekmeye dönüşte aktif klasör sıfırlanmamalı!
+    await tester.tap(find.text('BEIN SPOR'));
+    await tester.pumpAndSettle();
+    expect(find.text('BEIN SPOR (1)'), findsOneWidget);
+
+    focus1.requestFocus();
+    await tester.pump(const Duration(milliseconds: 220));
+    await tester.pumpAndSettle();
+    expect(focus1.hasPrimaryFocus, isTrue);
+    expect(find.text('BEIN SPOR (1)'), findsOneWidget);
+
+    // 5) Masaüstü (TV modu kapalı) modunda odak değişimi otomatik sekme değiştirmemeli
+    await tester.runAsync(
+      () => ctrl.setTvNavigationMode(TvNavigationMode.disabled),
+    );
+    await tester.pumpAndSettle();
+    focus2.requestFocus();
+    await tester.pump(const Duration(milliseconds: 220));
+    await tester.pumpAndSettle();
+    expect(find.text('BEIN SPOR (1)'), findsOneWidget);
+  });
+
+  testWidgets(
+      '47. AuraPrecisionSeekBar dış yatay boşluklardan etkilenmeden yerel koordinatla hesaplar, sürüklerken ara seekTo atmaz, önizleme balonu + dikey ince sarma uygular ve bırakınca tek 1 kez seekTo çağırır',
+      (tester) async {
+    expect(
+      AuraPrecisionSeekBar.computeLocalRatio(localDx: 200, trackWidth: 400),
+      closeTo(0.5, 1e-6),
+    );
+    expect(
+      AuraPrecisionSeekBar.computeLocalRatio(localDx: -35, trackWidth: 400),
+      0.0,
+    );
+    expect(
+      AuraPrecisionSeekBar.computeLocalRatio(localDx: 520, trackWidth: 400),
+      1.0,
+    );
+    expect(AuraPrecisionSeekBar.fineScrubMultiplierForDy(0), 1.0);
+    expect(AuraPrecisionSeekBar.fineScrubMultiplierForDy(-40), 0.50);
+    expect(AuraPrecisionSeekBar.fineScrubMultiplierForDy(-120), 0.25);
+    expect(AuraPrecisionSeekBar.fineScrubMultiplierForDy(-190), 0.10);
+    expect(
+      AuraPrecisionSeekBar.formatScrubBubble(
+        const Duration(minutes: 42, seconds: 15),
+        const Duration(minutes: 40, seconds: 55),
+      ),
+      '00:42:15 • +01:20',
+    );
+
+    var scrubStarts = 0;
+    final scrubUpdates = <Duration>[];
+    final committedSeeks = <Duration>[];
+    var simulatedStreamPosition = const Duration(minutes: 10);
+    late StateSetter outerSetState;
+
+    // Yatay SafeArea çentiği + sol/sağ süre etiketlerini simüle eden asimetrik dış boşluklar:
+    // Sol boşluk 110px, sağ boşluk 90px, toplam genişlik 600px -> SeekBar'ın gerçek trackWidth'i tam 400px!
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 600,
+              height: 260,
+              child: StatefulBuilder(
+                builder: (context, setState) {
+                  outerSetState = setState;
+                  return Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 110, right: 90),
+                      child: AuraPrecisionSeekBar(
+                        key: const ValueKey('test_precision_seek_bar'),
+                        currentPosition: simulatedStreamPosition,
+                        duration: const Duration(minutes: 60),
+                        onScrubStart: () => scrubStarts++,
+                        onScrubUpdate: scrubUpdates.add,
+                        onScrubCommit: committedSeeks.add,
+                        onScrubCancel: () {},
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final barFinder = find.byKey(const ValueKey('test_precision_seek_bar'));
+    final barRect = tester.getRect(barFinder);
+    expect(barRect.width, 400.0);
+
+    // 1) Çubuğun tam ortasına (localDx = 200px, globalDx != 300px) dokunulduğunda
+    // asimetrik sol boşluktan etkilenmeden tam %50 = 30:00'a tek 1 kez seek etmeli!
+    await tester.tapAt(Offset(barRect.left + 200, barRect.center.dy));
+    await tester.pump();
+    expect(committedSeeks.length, 1);
+    expect(committedSeeks.single.inSeconds, 1800);
+
+    committedSeeks.clear();
+    scrubUpdates.clear();
+    scrubStarts = 0;
+
+    // 2) Çubuğun %25 noktasından (15:00 -> localDx = 100px) sürüklemeyi başlatıp %75'e (45:00 -> localDx = 300px) çek:
+    // Sürükleme boyunca 0 adet seekTo gitmeli, önizleme balonu görünmeli ve dış stream güncellemeleri thumb'ı geri çekmemeli!
+    final gesture = await tester.startGesture(
+      Offset(barRect.left + 100, barRect.center.dy),
+    );
+    await tester.pump();
+    await gesture.moveBy(const Offset(200, 0));
+    await tester.pump();
+
+    expect(scrubStarts, greaterThanOrEqualTo(1));
+    expect(committedSeeks, isEmpty);
+    expect(scrubUpdates.last.inSeconds, 2700); // 45:00
+    expect(
+      find.byKey(const ValueKey('seek_bar_scrub_bubble')),
+      findsOneWidget,
+    );
+    expect(find.text('00:45:00 • +35:00'), findsOneWidget);
+
+    // Oynatıcıdan eski konum akışı (10:05) gelse bile sürükleme konumu (45:00) geri zıplamamalı
+    outerSetState(() {
+      simulatedStreamPosition = const Duration(minutes: 10, seconds: 5);
+    });
+    await tester.pump();
+    expect(find.text('00:45:00 • +35:00'), findsOneWidget);
+    expect(committedSeeks, isEmpty);
+
+    // 3) Parmağı çubuktan dikey 120px yukarı kaldırarak (%25 ince sarma hızı) yatay +80px sürükle:
+    // Normalde +80px / 400px = +%20 (+12 dk) ilerleyecekken 0.25x ince sarmayla yalnızca +%5 (+3 dk -> 48:00) ilerlemeli!
+    await gesture.moveBy(const Offset(0, -120));
+    await tester.pump();
+    await gesture.moveBy(const Offset(80, 0));
+    await tester.pump();
+
+    expect(find.text('İnce Sarma (25%)'), findsOneWidget);
+    expect(scrubUpdates.last.inSeconds, 2880); // 48:00
+    expect(committedSeeks, isEmpty);
+
+    // 4) Parmağı bırakınca tek 1 kez onScrubCommit(48:00) çağrılmalı ve balon kapanmalı
+    await gesture.up();
+    await tester.pump();
+
+    expect(committedSeeks.length, 1);
+    expect(committedSeeks.single.inSeconds, 2880);
+    expect(find.byKey(const ValueKey('seek_bar_scrub_bubble')), findsNothing);
+  });
 }

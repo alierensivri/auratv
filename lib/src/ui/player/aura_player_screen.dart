@@ -104,6 +104,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   bool _awaitingInitialPlaybackState = false;
   bool _userExplicitlyPaused = false;
   bool _keepScreenOnSent = false;
+  bool _isScrubbingBar = false;
+  Duration? _barScrubPosition;
   Duration? _optimisticSeekPosition;
   bool _nextEpisodePromptVisible = false;
   bool _nextEpisodePromptDismissed = false;
@@ -1526,6 +1528,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     _activeStreamUrl = cleanTarget;
     _hasRenderedVideoFrame = false;
+    _isScrubbingBar = false;
+    _barScrubPosition = null;
     _optimisticSeekPosition = null;
     _scrubController.cancelWithoutCommit();
     _userExplicitlyPaused = false;
@@ -1677,11 +1681,14 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   void _scheduleControlsAutoHide() {
     _hideControlsTimer?.cancel();
-    if (_isScreenLocked || _scrubController.isScrubbing) return;
+    if (_isScreenLocked || _scrubController.isScrubbing || _isScrubbingBar) {
+      return;
+    }
     _hideControlsTimer = Timer(const Duration(seconds: 4), () {
       if (mounted &&
           !_isScreenLocked &&
           !_scrubController.isScrubbing &&
+          !_isScrubbingBar &&
           _activeIsPlaying &&
           !_channelDrawerOpen) {
         setState(() => _controlsVisible = false);
@@ -1701,6 +1708,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   }
 
   void _engageScreenLock() {
+    _isScrubbingBar = false;
+    _barScrubPosition = null;
     _scrubController.cancelWithoutCommit();
     _hideControlsTimer?.cancel();
     _lockIconHideTimer?.cancel();
@@ -1896,6 +1905,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   void _handleBackRequest() {
     if (_isPopping || !mounted) return;
+    _isScrubbingBar = false;
+    _barScrubPosition = null;
     _scrubController.cancelWithoutCommit();
     if (_isScreenLocked) {
       _revealLockedIconTemporarily();
@@ -2284,6 +2295,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onDoubleTap: () {
+              if (_isScrubbingBar) return;
               if (_isScreenLocked) {
                 _revealLockedIconTemporarily();
                 return;
@@ -2291,6 +2303,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
               _toggleFullscreen();
             },
             onTap: () {
+              if (_isScrubbingBar) return;
               if (_isScreenLocked) {
                 _revealLockedIconTemporarily();
                 return;
@@ -2816,19 +2829,21 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                         final rawPos = _optimisticSeekPosition ??
                             snapshot.data ??
                             _activePosition;
-                        final isScrubbing = _scrubController.isScrubbing &&
+                        final isDpadScrubbing = _scrubController.isScrubbing &&
                             _scrubController.targetPosition != null;
-                        final effectivePos = isScrubbing
-                            ? _scrubController.targetPosition!
-                            : rawPos;
+                        final isBarScrubbing =
+                            _isScrubbingBar && _barScrubPosition != null;
+                        final isAnyScrubbing =
+                            isBarScrubbing || isDpadScrubbing;
+                        final effectivePos = isBarScrubbing
+                            ? _barScrubPosition!
+                            : (isDpadScrubbing
+                                ? _scrubController.targetPosition!
+                                : rawPos);
                         final dur = _activeDuration;
-                        final maxSec =
-                            dur.inSeconds > 0 ? dur.inSeconds.toDouble() : 1.0;
-                        final curSec =
-                            effectivePos.inSeconds.toDouble().clamp(0.0, maxSec);
                         final isSeriesContent = _currentEpisode != null ||
                             _currentItem.kind == MediaKind.series;
-                        final showFloatingIntroSkip = !isScrubbing &&
+                        final showFloatingIntroSkip = !isAnyScrubbing &&
                             isSeriesContent &&
                             dur.inSeconds > 180 &&
                             rawPos.inSeconds >= 3 &&
@@ -2836,7 +2851,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                         return Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (isScrubbing &&
+                            if (isDpadScrubbing &&
+                                !isBarScrubbing &&
                                 _scrubController.originPosition != null)
                               Padding(
                                 padding: const EdgeInsets.only(bottom: 8),
@@ -2932,33 +2948,65 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                                   _fmtDuration(effectivePos),
                                   style: TextStyle(
                                     fontSize: 12.5,
-                                    fontWeight: isScrubbing
+                                    fontWeight: isAnyScrubbing
                                         ? FontWeight.w800
                                         : FontWeight.w400,
-                                    color: isScrubbing
+                                    color: isAnyScrubbing
                                         ? AuraColors.accentCyan
                                         : Colors.white,
                                   ),
                                 ),
+                                const SizedBox(width: 12),
                                 Expanded(
-                                  child: Slider(
+                                  child: AuraPrecisionSeekBar(
+                                    key: const ValueKey(
+                                      'aura_precision_seek_bar',
+                                    ),
                                     focusNode: _timelineSliderFocus,
-                                    value: curSec,
-                                    max: maxSec,
-                                    activeColor: isScrubbing
-                                        ? AuraColors.accentCyan
-                                        : AuraColors.accent,
-                                    inactiveColor:
-                                        Colors.white.withValues(alpha: 0.24),
-                                    onChanged: (v) {
-                                      final target =
-                                          Duration(seconds: v.round());
-                                      _optimisticSeekPosition = target;
-                                      _activeSeek(target);
-                                      _showControlsTemporarily();
+                                    currentPosition: rawPos,
+                                    duration: dur,
+                                    externalPreviewPosition: isDpadScrubbing
+                                        ? _scrubController.targetPosition
+                                        : null,
+                                    onScrubStart: () {
+                                      _hideControlsTimer?.cancel();
+                                      if (!_isScrubbingBar) {
+                                        setState(() {
+                                          _isScrubbingBar = true;
+                                          _controlsVisible = true;
+                                        });
+                                      }
+                                    },
+                                    onScrubUpdate: (previewPos) {
+                                      _hideControlsTimer?.cancel();
+                                      setState(() {
+                                        _isScrubbingBar = true;
+                                        _barScrubPosition = previewPos;
+                                        _controlsVisible = true;
+                                      });
+                                    },
+                                    onScrubCommit: (targetPos) {
+                                      setState(() {
+                                        _isScrubbingBar = false;
+                                        _barScrubPosition = null;
+                                        _optimisticSeekPosition = targetPos;
+                                      });
+                                      _activeSeek(targetPos);
+                                      _scheduleControlsAutoHide();
+                                    },
+                                    onScrubCancel: () {
+                                      if (_isScrubbingBar ||
+                                          _barScrubPosition != null) {
+                                        setState(() {
+                                          _isScrubbingBar = false;
+                                          _barScrubPosition = null;
+                                        });
+                                      }
+                                      _scheduleControlsAutoHide();
                                     },
                                   ),
                                 ),
+                                const SizedBox(width: 12),
                                 Text(
                                   _fmtDuration(dur),
                                   style: const TextStyle(fontSize: 12.5),
@@ -3293,5 +3341,356 @@ class VodHoldScrubController {
   void dispose() {
     _releaseTimer?.cancel();
     _releaseTimer = null;
+  }
+}
+
+/// Mobil (dokunmatik), masaüstü (fare) ve Google TV (D-Pad odak) uyumlu,
+/// yalnızca kendi yerel ray genişliğini (`trackWidth` / `localPosition.dx`) baz
+/// alan hassas VOD ilerleme çubuğu.
+///
+/// - Süre metinleri, kenar boşlukları ve yatay `SafeArea` çentik payı bu bileşenin
+///   dışındadır; `ratio = (localDx / trackWidth).clamp(0.0, 1.0)` her zaman %100
+///   yerel ray koordinatıyla hesaplanır.
+/// - Sürükleme boyunca ara `seekTo` yollamaz; yalnızca önizleme konumunu ve
+///   parmağın üstündeki hedef + fark balonunu (`00:42:15 • +01:20`) günceller.
+/// - Parmağı çubuktan dikey yukarı uzaklaştırarak sürüklerken ince ayar
+///   (fine-scrubbing: `0.5x` -> `0.25x` -> `0.10x`) uygular.
+/// - Parmak bırakıldığında (`onHorizontalDragEnd` / `onHorizontalDragCancel` /
+///   `onTapUp`) tek seferde `onScrubCommit` çağrılır.
+class AuraPrecisionSeekBar extends StatefulWidget {
+  final FocusNode? focusNode;
+  final Duration currentPosition;
+  final Duration duration;
+  final Duration? externalPreviewPosition;
+  final VoidCallback onScrubStart;
+  final ValueChanged<Duration> onScrubUpdate;
+  final ValueChanged<Duration> onScrubCommit;
+  final VoidCallback onScrubCancel;
+
+  const AuraPrecisionSeekBar({
+    super.key,
+    this.focusNode,
+    required this.currentPosition,
+    required this.duration,
+    this.externalPreviewPosition,
+    required this.onScrubStart,
+    required this.onScrubUpdate,
+    required this.onScrubCommit,
+    required this.onScrubCancel,
+  });
+
+  /// Rayın kendi yerel koordinatından (`localDx` / `trackWidth`) [0.0, 1.0] oranı hesaplar.
+  static double computeLocalRatio({
+    required double localDx,
+    required double trackWidth,
+  }) {
+    if (trackWidth <= 0) return 0.0;
+    return (localDx / trackWidth).clamp(0.0, 1.0);
+  }
+
+  /// Parmak çubuktan dikey olarak yukarı uzaklaştıkça (`localDy < 0`) sarma hızını düşürür.
+  static double fineScrubMultiplierForDy(double localDy) {
+    if (localDy <= -160.0) return 0.10;
+    if (localDy <= -90.0) return 0.25;
+    if (localDy < -24.0) return 0.50;
+    return 1.0;
+  }
+
+  /// Sürükleme önizleme balonu metnini biçimler (ör. `00:42:15 • +01:20`).
+  static String formatScrubBubble(Duration target, Duration origin) {
+    final targetSec = target.inSeconds < 0 ? 0 : target.inSeconds;
+    final th = (targetSec ~/ 3600).toString().padLeft(2, '0');
+    final tm = ((targetSec % 3600) ~/ 60).toString().padLeft(2, '0');
+    final ts = (targetSec % 60).toString().padLeft(2, '0');
+
+    final diffSec = targetSec - origin.inSeconds;
+    final sign = diffSec >= 0 ? '+' : '-';
+    final absDiff = diffSec.abs();
+    final dh = absDiff ~/ 3600;
+    final dm = ((absDiff % 3600) ~/ 60).toString().padLeft(2, '0');
+    final ds = (absDiff % 60).toString().padLeft(2, '0');
+    final deltaStr = dh > 0
+        ? '$sign${dh.toString().padLeft(2, '0')}:$dm:$ds'
+        : '$sign$dm:$ds';
+
+    return '$th:$tm:$ts • $deltaStr';
+  }
+
+  @override
+  State<AuraPrecisionSeekBar> createState() => _AuraPrecisionSeekBarState();
+}
+
+class _AuraPrecisionSeekBarState extends State<AuraPrecisionSeekBar> {
+  bool _isDragging = false;
+  bool _isTapDown = false;
+  bool _usedFineScrubInDrag = false;
+  bool _focused = false;
+  double _scrubRatio = 0.0;
+  double _lastLocalDx = 0.0;
+  double _fineMultiplier = 1.0;
+  Duration _gestureOriginPosition = Duration.zero;
+
+  Duration _positionForRatio(double ratio) {
+    final totalMs = widget.duration.inMilliseconds;
+    if (totalMs <= 0) return Duration.zero;
+    return Duration(milliseconds: (totalMs * ratio.clamp(0.0, 1.0)).round());
+  }
+
+  void _handleTapDown(TapDownDetails details, double trackWidth) {
+    if (widget.duration <= Duration.zero || trackWidth <= 0) return;
+    _isTapDown = true;
+    _gestureOriginPosition = widget.currentPosition;
+    _scrubRatio = AuraPrecisionSeekBar.computeLocalRatio(
+      localDx: details.localPosition.dx,
+      trackWidth: trackWidth,
+    );
+    widget.onScrubStart();
+    widget.onScrubUpdate(_positionForRatio(_scrubRatio));
+    setState(() {});
+  }
+
+  void _handleTapUp(TapUpDetails details, double trackWidth) {
+    if (widget.duration <= Duration.zero || trackWidth <= 0) return;
+    _isTapDown = false;
+    _scrubRatio = AuraPrecisionSeekBar.computeLocalRatio(
+      localDx: details.localPosition.dx,
+      trackWidth: trackWidth,
+    );
+    final target = _positionForRatio(_scrubRatio);
+    setState(() {});
+    widget.onScrubCommit(target);
+  }
+
+  void _handleTapCancel() {
+    _isTapDown = false;
+    if (!_isDragging) {
+      setState(() {});
+      widget.onScrubCancel();
+    }
+  }
+
+  void _handleDragStart(DragStartDetails details, double trackWidth) {
+    if (widget.duration <= Duration.zero || trackWidth <= 0) return;
+    if (!_isTapDown) {
+      _gestureOriginPosition = widget.currentPosition;
+    }
+    _isTapDown = false;
+    _isDragging = true;
+    _usedFineScrubInDrag = false;
+    _fineMultiplier = 1.0;
+    _lastLocalDx = details.localPosition.dx;
+    _scrubRatio = AuraPrecisionSeekBar.computeLocalRatio(
+      localDx: details.localPosition.dx,
+      trackWidth: trackWidth,
+    );
+    widget.onScrubStart();
+    widget.onScrubUpdate(_positionForRatio(_scrubRatio));
+    setState(() {});
+  }
+
+  void _handleDragUpdate(DragUpdateDetails details, double trackWidth) {
+    if (!_isDragging || widget.duration <= Duration.zero || trackWidth <= 0) {
+      return;
+    }
+    final mult = AuraPrecisionSeekBar.fineScrubMultiplierForDy(
+      details.localPosition.dy,
+    );
+    final deltaDx = details.localPosition.dx - _lastLocalDx;
+    _lastLocalDx = details.localPosition.dx;
+    _fineMultiplier = mult;
+
+    if (mult < 1.0) {
+      _usedFineScrubInDrag = true;
+    }
+
+    if (!_usedFineScrubInDrag && mult == 1.0) {
+      _scrubRatio = AuraPrecisionSeekBar.computeLocalRatio(
+        localDx: details.localPosition.dx,
+        trackWidth: trackWidth,
+      );
+    } else {
+      _scrubRatio =
+          (_scrubRatio + (deltaDx / trackWidth) * mult).clamp(0.0, 1.0);
+    }
+
+    widget.onScrubUpdate(_positionForRatio(_scrubRatio));
+    setState(() {});
+  }
+
+  void _finishDrag() {
+    if (!_isDragging) return;
+    _isDragging = false;
+    _usedFineScrubInDrag = false;
+    _fineMultiplier = 1.0;
+    final target = _positionForRatio(_scrubRatio);
+    setState(() {});
+    widget.onScrubCommit(target);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final totalMs = widget.duration.inMilliseconds;
+    final activeInteractive = _isDragging || _isTapDown;
+    final displayedPos = activeInteractive
+        ? _positionForRatio(_scrubRatio)
+        : (widget.externalPreviewPosition ?? widget.currentPosition);
+    final double effectiveRatio = activeInteractive
+        ? _scrubRatio.clamp(0.0, 1.0)
+        : (totalMs > 0
+            ? (displayedPos.inMilliseconds / totalMs).clamp(0.0, 1.0)
+            : 0.0);
+
+    final highlighted =
+        activeInteractive || _focused || widget.externalPreviewPosition != null;
+    final trackHeight = activeInteractive ? 6.5 : (_focused ? 6.0 : 4.5);
+    final thumbSize = activeInteractive ? 18.0 : (_focused ? 16.0 : 13.0);
+
+    return Focus(
+      focusNode: widget.focusNode,
+      onFocusChange: (v) => setState(() => _focused = v),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final trackWidth = constraints.maxWidth.isFinite
+              ? constraints.maxWidth
+              : 0.0;
+          final thumbCenterDx = (effectiveRatio * trackWidth).clamp(
+            0.0,
+            trackWidth,
+          );
+          const bubbleWidth = 148.0;
+          final maxBubbleLeft =
+              trackWidth > bubbleWidth ? trackWidth - bubbleWidth : 0.0;
+          final bubbleLeft =
+              (thumbCenterDx - bubbleWidth / 2).clamp(0.0, maxBubbleLeft);
+
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (d) => _handleTapDown(d, trackWidth),
+            onTapUp: (d) => _handleTapUp(d, trackWidth),
+            onTapCancel: _handleTapCancel,
+            onHorizontalDragStart: (d) => _handleDragStart(d, trackWidth),
+            onHorizontalDragUpdate: (d) => _handleDragUpdate(d, trackWidth),
+            onHorizontalDragEnd: (_) => _finishDrag(),
+            onHorizontalDragCancel: _finishDrag,
+            child: SizedBox(
+              width: double.infinity,
+              height: 44,
+              child: Stack(
+                clipBehavior: Clip.none,
+                alignment: Alignment.centerLeft,
+                children: [
+                  // Arka ray (tam trackWidth genişliğinde, sıfır yatay iç boşluk)
+                  Container(
+                    width: trackWidth,
+                    height: trackHeight,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.24),
+                      borderRadius: BorderRadius.circular(999),
+                      border: _focused
+                          ? Border.all(
+                              color: AuraColors.accentCyan,
+                              width: 1.4,
+                            )
+                          : null,
+                    ),
+                  ),
+                  // Dolu ilerleme rayı
+                  Container(
+                    width: thumbCenterDx,
+                    height: trackHeight,
+                    decoration: BoxDecoration(
+                      color: highlighted
+                          ? AuraColors.accentCyan
+                          : AuraColors.accent,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                  // Başparmak (Thumb)
+                  Positioned(
+                    left: thumbCenterDx - (thumbSize / 2),
+                    child: Container(
+                      width: thumbSize,
+                      height: thumbSize,
+                      decoration: BoxDecoration(
+                        color: highlighted ? AuraColors.accentCyan : Colors.white,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: _focused ? Colors.white : Colors.black26,
+                          width: _focused ? 2.0 : 1.0,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: (highlighted
+                                    ? AuraColors.accentCyan
+                                    : AuraColors.accent)
+                                .withValues(alpha: 0.55),
+                            blurRadius: activeInteractive ? 10 : 6,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  // Parmağın üstünde hedef dakika + fark önizleme balonu
+                  if (activeInteractive)
+                    Positioned(
+                      left: bubbleLeft,
+                      bottom: 46,
+                      child: IgnorePointer(
+                        child: Container(
+                          key: const ValueKey('seek_bar_scrub_bubble'),
+                          width: bubbleWidth,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.88),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: AuraColors.accentCyan
+                                  .withValues(alpha: 0.78),
+                              width: 1.2,
+                            ),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                AuraPrecisionSeekBar.formatScrubBubble(
+                                  displayedPos,
+                                  _gestureOriginPosition,
+                                ),
+                                maxLines: 1,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.white,
+                                ),
+                              ),
+                              if (_fineMultiplier < 1.0)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: Text(
+                                    'İnce Sarma (${(_fineMultiplier * 100).round()}%)',
+                                    style: const TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w600,
+                                      color: AuraColors.accentCyan,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 }

@@ -279,8 +279,8 @@ jobs:
       - name: Update Latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.1
-          name: "AuraTV v1.4.1 (Google TV Ekran Uyanık Tutma, D-Pad Basılı Tutarak Sarma, Tekil Geri Tuşu & TV Form Düzeltmesi • PC + Telefon + Google TV)"
+          tag_name: v1.4.2
+          name: "AuraTV v1.4.2 (Google TV Otomatik Sol Menü Sekme Geçişi & Mobil Hassas İlerleme Çubuğu • PC + Telefon + Google TV)"
           make_latest: true
           files: |
             apk_dist/AuraTV-Phone-and-GoogleTV.apk
