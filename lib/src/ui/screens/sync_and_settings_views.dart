@@ -168,7 +168,7 @@ class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
         ),
         const SizedBox(height: 6),
         const Text(
-          'PC, Android Telefon ve Google TV kutusu arasında kaldığınız yeri, favorilerinizi ve dilerseniz IPTV hesabınızı üçüncü parti sunuculara vermeden eşitleyin.',
+          'PC, Android Telefon ve Google TV kutusu arasında kaldığınız yeri, favorilerinizi, Stremio eklentilerinizi ve dilerseniz IPTV hesabınızı üçüncü parti sunuculara vermeden eşitleyin.',
           style: TextStyle(color: AuraColors.textSecondary),
         ),
         const SizedBox(height: 22),
@@ -1061,6 +1061,7 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
     };
 
     return ListView(
+      scrollCacheExtent: const ScrollCacheExtent.pixels(900),
       padding: EdgeInsets.all(isCompact ? 14 : 24),
       children: [
         Text(

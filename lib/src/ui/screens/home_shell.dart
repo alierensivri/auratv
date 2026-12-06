@@ -975,6 +975,13 @@ class _HomeShellState extends State<HomeShell> {
             items: favList,
           ),
 
+        for (final shelf in ctrl.stremioCatalogShelves)
+          if (shelf.items.isNotEmpty)
+            _buildHorizontalSection(
+              title: shelf.title,
+              items: shelf.items,
+            ),
+
         if (ctrl.languageFilteredMovies.isNotEmpty)
           _buildHorizontalSection(
             title: 'Son Eklenen Filmler',

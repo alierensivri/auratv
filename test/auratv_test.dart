@@ -12,9 +12,11 @@ import 'package:auratv/src/services/lan_remote_control_service.dart';
 import 'package:auratv/src/services/lan_stream_relay_service.dart';
 import 'package:auratv/src/services/playback_watchdog.dart';
 import 'package:auratv/src/services/stremio_addon_client.dart';
+import 'package:auratv/src/services/stremio_addon_hub_service.dart';
 import 'package:auratv/src/services/sync_and_profile_service.dart';
 import 'package:auratv/src/services/torrserver_client.dart';
 import 'package:auratv/src/services/trakt_sync_service.dart';
+import 'package:auratv/src/services/unified_vod_source_service.dart';
 import 'package:auratv/src/services/vod_bridge_matcher.dart';
 import 'package:auratv/src/services/voice_search_service.dart';
 import 'package:auratv/src/services/webdav_client.dart';
@@ -4630,6 +4632,401 @@ http://panel.example.com/movie/u/p/201.mkv
       await exo.disposeController();
       messenger.setMockMethodCallHandler(testChannel, null);
       messenger.setMockStreamHandler(testEvents, null);
+    }
+  });
+
+  test(
+      '50. Stremio Addon Hub stremio:// -> https:// normalizasyonu, manifest yetenek rozetleri, öncelik sırası ve şifreli eşitleme paketini doğrular',
+      () async {
+    expect(
+      StremioAddonClient.normalizeManifestUrl(
+        'stremio://v3-cinemeta.strem.io/manifest.json',
+      ),
+      'https://v3-cinemeta.strem.io/manifest.json',
+    );
+    expect(
+      StremioAddonClient.normalizeManifestUrl(
+        'stremio://custom-addon.example.com/cfg123?lang=tr',
+      ),
+      'https://custom-addon.example.com/cfg123/manifest.json?lang=tr',
+    );
+
+    final parsed = StremioAddonClient.parseManifestResponse(
+      <String, dynamic>{
+        'id': 'org.auratv.allinone',
+        'name': 'Aura All-in-One',
+        'version': '2.4.1',
+        'description': 'Birleşik katalog, akış ve altyazı eklentisi',
+        'types': ['movie', 'series'],
+        'resources': [
+          'catalog',
+          {'name': 'meta', 'types': ['movie', 'series']},
+          {'name': 'stream', 'types': ['movie', 'series']},
+          'subtitles',
+        ],
+        'catalogs': [
+          {'type': 'movie', 'id': 'top', 'name': 'Popüler'},
+        ],
+      },
+      manifestUrl: 'https://addon.example.com/manifest.json',
+    );
+    expect(parsed.version, '2.4.1');
+    expect(parsed.description, 'Birleşik katalog, akış ve altyazı eklentisi');
+    expect(
+      StremioAddonHubService.extractCapabilityBadges(parsed),
+      ['Katalog', 'Akış', 'Altyazı', 'Meta'],
+    );
+
+    // Resmi hazır eklentiler (Cinemeta & OpenSubtitles v3)
+    expect(
+      StremioAddonHubService.officialPresets.map((p) => p.id).toList(),
+      [
+        StremioAddonHubService.cinemetaId,
+        StremioAddonHubService.openSubtitlesV3Id,
+      ],
+    );
+
+    // Öncelik sırası yukarı/aşağı taşıma
+    final initialOrder = <StremioAddonConfig>[
+      StremioAddonHubService.builtInCinemetaConfig,
+      StremioAddonHubService.builtInOpenSubtitlesV3Config,
+      parsed,
+    ];
+    final movedUp = StremioAddonHubService.reorderAddon(
+      initialOrder,
+      parsed.id,
+      -1,
+    );
+    expect(movedUp.map((a) => a.id).toList(), [
+      StremioAddonHubService.cinemetaId,
+      parsed.id,
+      StremioAddonHubService.openSubtitlesV3Id,
+    ]);
+
+    // Şifreli LAN / Bulut eşitleme payload'ında eklenti listesi ve sırasının taşınması
+    final dirA = Directory('${tempDir.path}${Platform.pathSeparator}sync_a');
+    final dirB = Directory('${tempDir.path}${Platform.pathSeparator}sync_b');
+    await dirA.create(recursive: true);
+    await dirB.create(recursive: true);
+    final vaultA = SecureVault(supportDirectory: dirA);
+    final vaultB = SecureVault(supportDirectory: dirB);
+    await vaultA.writeJsonMap('stremio_addons_v1.json', {
+      'addons': movedUp.map((a) => a.toJson()).toList(),
+    });
+
+    final syncA = SyncAndProfileService(vault: vaultA);
+    final syncB = SyncAndProfileService(vault: vaultB);
+    await syncA.initialize();
+    await syncB.initialize();
+
+    final sealed = await syncA.exportSyncBundle(
+      encryptionPassphrase: 'ev-grup-sifresi',
+    );
+    await syncB.mergeSyncBundle(
+      sealed,
+      encryptionPassphrase: 'ev-grup-sifresi',
+    );
+
+    final syncedAddonsMap = await vaultB.readJsonMap('stremio_addons_v1.json');
+    final syncedRaw = syncedAddonsMap['addons'] as List;
+    final syncedIds = syncedRaw
+        .whereType<Map>()
+        .map((m) => m['id']?.toString() ?? '')
+        .toList();
+    expect(syncedIds, [
+      StremioAddonHubService.cinemetaId,
+      parsed.id,
+      StremioAddonHubService.openSubtitlesV3Id,
+    ]);
+  });
+
+  test(
+      '51. UnifiedVodSourceService farklı klasör/ön ekli IPTV VOD kopyalarını normalize başlık ve yıl/IMDb ile tek yerde birleştirir',
+      () {
+    expect(
+      UnifiedVodSourceService.normalizeDuplicateTitle(
+        'TR | 4K | Dune: Part Two (2024) HEVC (Dublaj)',
+      ),
+      'dune part two',
+    );
+    expect(
+      UnifiedVodSourceService.normalizeDuplicateTitle(
+        'EN | FHD | Dune Part Two [2024] (Altyazılı)',
+      ),
+      'dune part two',
+    );
+    expect(
+      UnifiedVodSourceService.normalizeDuplicateTitle(
+        'NF | Breaking Bad (TR Dublaj) 1080p',
+      ),
+      'breaking bad',
+    );
+
+    const catalogTarget = MediaItem(
+      id: 'stremio::com.linvo.cinemeta|movie|tt15239678',
+      title: 'Dune: Part Two',
+      kind: MediaKind.movie,
+      categoryId: 'stremio_cinemeta',
+      year: '2024',
+    );
+
+    const iptvMovies = <MediaItem>[
+      MediaItem(
+        id: 'm_4k_dub',
+        title: 'TR | 4K | Dune: Part Two (2024) HEVC (Dublaj)',
+        kind: MediaKind.movie,
+        categoryId: 'c1',
+        categoryName: 'TR: 4K FİLMLER',
+        directStreamUrl: 'http://panel.example.com/movie/u/p/1001.mkv',
+      ),
+      MediaItem(
+        id: 'm_fhd_sub',
+        title: 'EN | FHD | Dune Part Two (Altyazılı)',
+        kind: MediaKind.movie,
+        categoryId: 'c2',
+        categoryName: 'TR: ALTYAZILI FİLMLER',
+        directStreamUrl: 'http://panel.example.com/movie/u/p/1002.mkv',
+      ),
+      MediaItem(
+        id: 'm_old_1984',
+        title: 'TR | Dune (1984) FHD Dublaj',
+        kind: MediaKind.movie,
+        categoryId: 'c3',
+        categoryName: 'TR: KLASİKLER',
+        directStreamUrl: 'http://panel.example.com/movie/u/p/1003.mkv',
+      ),
+    ];
+
+    final duplicates = UnifiedVodSourceService.findIptvDuplicates(
+      target: catalogTarget,
+      iptvCatalog: iptvMovies,
+    );
+    expect(duplicates.map((m) => m.id).toList(), ['m_4k_dub', 'm_fhd_sub']);
+  });
+
+  test(
+      '52. Çoklu kaynak toplama paralel çalışır, yavaş eklentiyi zaman aşımıyla atlar, zengin rozetleri ayrıştırır ve 1080p/HEVC + TR kaynakları öne sıralar',
+      () async {
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    HttpServer? fastAddonServer;
+    HttpServer? slowAddonServer;
+
+    try {
+      String? requestedStreamPath;
+      fastAddonServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      fastAddonServer.listen((req) async {
+        requestedStreamPath = Uri.decodeFull(req.uri.path);
+        if (req.uri.path.contains('/catalog/series/top/search=')) {
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            jsonEncode({
+              'metas': [
+                {
+                  'id': 'tt0903747',
+                  'type': 'series',
+                  'name': 'Breaking Bad',
+                  'releaseInfo': '2008-2013',
+                },
+              ],
+            }),
+          );
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path.contains('/stream/series/')) {
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            jsonEncode({
+              'streams': [
+                {
+                  'name': '4K HDR English',
+                  'title': 'Breaking.Bad.S01E02.2160p.WEB-DL.HDR.mkv',
+                  'url': 'http://cdn.example.com/bb_s01e02_4k.mkv',
+                },
+                {
+                  'name': '1080p HEVC TR Altyazılı',
+                  'title': 'Breaking.Bad.S01E02.1080p.HEVC.TR.Sub.mkv',
+                  'url': 'http://cdn.example.com/bb_s01e02_1080p_hevc_tr.mkv',
+                },
+              ],
+            }),
+          );
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      // Yavaş/asılı kalan eklenti (timeout ile ekranı dondurmadan atlanmalı)
+      slowAddonServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      slowAddonServer.listen((req) async {
+        await Future<void>.delayed(const Duration(seconds: 3));
+        try {
+          req.response.statusCode = 504;
+          await req.response.close();
+        } catch (_) {}
+      });
+
+      final fastBase =
+          'http://${fastAddonServer.address.address}:${fastAddonServer.port}';
+      final slowBase =
+          'http://${slowAddonServer.address.address}:${slowAddonServer.port}';
+
+      final addons = <StremioAddonConfig>[
+        StremioAddonConfig(
+          id: 'test.catalog.imdb',
+          name: 'Local Cinemeta',
+          manifestUrl: '$fastBase/manifest.json',
+          enabled: true,
+          supportedTypes: const ['series', 'movie'],
+          supportedResources: const ['catalog', 'meta'],
+          catalogs: const [
+            StremioCatalogRef(
+              type: 'series',
+              id: 'top',
+              name: 'Top',
+              supportsSearch: true,
+            ),
+          ],
+        ),
+        StremioAddonConfig(
+          id: 'test.fast.streams',
+          name: 'Hızlı Eklenti',
+          manifestUrl: '$fastBase/manifest.json',
+          enabled: true,
+          supportedTypes: const ['series'],
+          supportedResources: const ['stream'],
+        ),
+        StremioAddonConfig(
+          id: 'test.slow.streams',
+          name: 'Yavaş Eklenti',
+          manifestUrl: '$slowBase/manifest.json',
+          enabled: true,
+          supportedTypes: const ['series'],
+          supportedResources: const ['stream'],
+        ),
+      ];
+
+      const iptvSeriesDub = MediaItem(
+        id: 'srv_bb_dub',
+        title: 'TR | FHD | Breaking Bad (2008) HEVC (Dublaj)',
+        kind: MediaKind.series,
+        categoryId: 's1',
+        categoryName: 'TR: DUBLAJ DİZİLER',
+      );
+      const iptvSeries4k = MediaItem(
+        id: 'srv_bb_4k',
+        title: 'EN | 4K | Breaking Bad (Orijinal)',
+        kind: MediaKind.series,
+        categoryId: 's2',
+        categoryName: 'EN: 4K SERIES',
+      );
+      const epTarget = EpisodeItem(
+        id: 'ep_1_2',
+        seasonNumber: 1,
+        episodeNumber: 2,
+        title: '2. Bölüm',
+        directUrl: 'http://panel.example.com/series/u/p/bb_dub_s1e2.mkv',
+        containerExtension: 'mkv',
+      );
+
+      final client = StremioAddonClient();
+      final hub = StremioAddonHubService(
+        client: client,
+        perRequestTimeout: const Duration(milliseconds: 350),
+      );
+
+      final sw = Stopwatch()..start();
+      final result = await UnifiedVodSourceService.collectUnifiedSources(
+        item: iptvSeriesDub,
+        episode: epTarget,
+        iptvMovies: const [],
+        iptvSeries: const [iptvSeriesDub, iptvSeries4k],
+        addons: addons,
+        stremioClient: client,
+        addonHub: hub,
+        resolveIptvMovieDetail: (m) async => m,
+        resolveIptvSeriesDetail: (s) async {
+          final url = s.id == 'srv_bb_dub'
+              ? 'http://panel.example.com/series/u/p/bb_dub_s1e2.mkv'
+              : 'http://panel.example.com/series/u/p/bb_4k_s1e2.mkv';
+          return SeriesDetails(
+            series: s,
+            seasons: {
+              1: [
+                EpisodeItem(
+                  id: '${s.id}_1_2',
+                  seasonNumber: 1,
+                  episodeNumber: 2,
+                  title: '2. Bölüm',
+                  directUrl: url,
+                  containerExtension: 'mkv',
+                ),
+              ],
+            },
+          );
+        },
+        buildTorrServerVariants: (_) async => (
+          variants: const <DownloadQualityOption>[],
+          headers: const <String, String>{},
+        ),
+        perAddonTimeout: const Duration(milliseconds: 350),
+      );
+      sw.stop();
+
+      // Yavaş eklenti 3 sn beklese de 350 ms timeout ile kesilmeli, IMDb tt0903747:1:2 çözülmeli
+      expect(sw.elapsedMilliseconds, lessThan(2200));
+      expect(result.resolvedImdbId, 'tt0903747');
+      expect(requestedStreamPath, contains('tt0903747:1:2.json'));
+      expect(result.mergedIptvCopyCount, 2);
+      expect(result.sources.length, 4);
+
+      // Varsayılan akıllı sıralama: 1. sırada IPTV 1080p HEVC TR Dublaj, 2. sırada Eklenti 1080p HEVC TR Altyazı!
+      final first = result.sources[0];
+      expect(first.providerName, 'IPTV');
+      expect(first.videoBadges, containsAll(['1080p', 'HEVC']));
+      expect(first.languageBadges, contains('TR Dublaj'));
+
+      final second = result.sources[1];
+      expect(second.providerName, 'Hızlı Eklenti');
+      expect(second.videoBadges, containsAll(['1080p', 'HEVC']));
+      expect(second.languageBadges, contains('TR Altyazı'));
+
+      // Hızlı filtre çipleri doğrulaması
+      expect(
+        UnifiedVodSourceService.filterSources(
+          result.sources,
+          UnifiedSourceFilter.fhdOrHevc,
+        ).length,
+        2,
+      );
+      expect(
+        UnifiedVodSourceService.filterSources(
+          result.sources,
+          UnifiedSourceFilter.turkish,
+        ).length,
+        2,
+      );
+      expect(
+        UnifiedVodSourceService.filterSources(
+          result.sources,
+          UnifiedSourceFilter.iptv,
+        ).length,
+        2,
+      );
+      expect(
+        UnifiedVodSourceService.filterSources(
+          result.sources,
+          UnifiedSourceFilter.addons,
+        ).length,
+        2,
+      );
+    } finally {
+      await fastAddonServer?.close(force: true);
+      await slowAddonServer?.close(force: true);
+      HttpOverrides.global = prevHttpOverrides;
     }
   });
 }

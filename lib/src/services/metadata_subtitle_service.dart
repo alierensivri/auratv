@@ -74,6 +74,11 @@ class MetadataSubtitleService {
       final vote = double.tryParse('${detail['vote_average'] ?? ''}');
       final releaseStr =
           (detail['release_date'] ?? detail['first_air_date'])?.toString();
+      final rawImdb = detail['imdb_id']?.toString().trim();
+      final validImdb = (rawImdb != null &&
+              RegExp(r'^tt\d{5,10}$', caseSensitive: false).hasMatch(rawImdb))
+          ? rawImdb.toLowerCase()
+          : null;
 
       return item.copyWith(
         posterUrl: (posterPath != null && posterPath.isNotEmpty)
@@ -90,10 +95,49 @@ class MetadataSubtitleService {
             ? releaseStr.substring(0, 4)
             : item.year,
         tmdbId: int.tryParse('${detail['id'] ?? ''}') ?? item.tmdbId,
+        imdbId: validImdb ?? item.imdbId,
       );
     } catch (_) {
       return item;
     }
+  }
+
+  /// TMDB API anahtarı yapılandırılmışsa film veya dizi için `tt...` IMDb kimliğini çözümler.
+  Future<String?> resolveImdbIdViaTmdb(
+    MediaItem item, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final existing = item.resolvedImdbId;
+    if (existing != null && existing.isNotEmpty) return existing;
+    final apiKey = await _vault.loadTmdbApiKey();
+    if (apiKey == null || apiKey.isEmpty || item.kind == MediaKind.live) {
+      return null;
+    }
+    try {
+      final enriched = await enrichWithTmdb(item).timeout(timeout);
+      if (enriched.resolvedImdbId != null &&
+          enriched.resolvedImdbId!.isNotEmpty) {
+        return enriched.resolvedImdbId;
+      }
+      final tid = enriched.tmdbId;
+      if (tid == null || tid <= 0) return null;
+      final endpoint = enriched.kind == MediaKind.series
+          ? '/3/tv/$tid/external_ids'
+          : '/3/movie/$tid/external_ids';
+      final res = await _dio
+          .getUri<dynamic>(
+            Uri.https('api.themoviedb.org', endpoint, {'api_key': apiKey}),
+            options: Options(sendTimeout: timeout, receiveTimeout: timeout),
+          )
+          .timeout(timeout);
+      if (res.data is Map) {
+        final imdb = (res.data as Map)['imdb_id']?.toString().trim() ?? '';
+        if (RegExp(r'^tt\d{5,10}$', caseSensitive: false).hasMatch(imdb)) {
+          return imdb.toLowerCase();
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<List<SubtitleSearchResult>> searchOpenSubtitles({

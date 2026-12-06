@@ -174,22 +174,34 @@ class StremioAddonClient {
         !u.toLowerCase().startsWith('https://')) {
       u = 'https://$u';
     }
-    while (u.endsWith('/')) {
-      u = u.substring(0, u.length - 1);
+    final qIdx = u.indexOf('?');
+    var pathPart = qIdx >= 0 ? u.substring(0, qIdx) : u;
+    final queryPart = qIdx >= 0 ? u.substring(qIdx) : '';
+    while (pathPart.endsWith('/')) {
+      pathPart = pathPart.substring(0, pathPart.length - 1);
     }
-    if (!u.toLowerCase().endsWith('/manifest.json')) {
-      u = '$u/manifest.json';
+    if (!pathPart.toLowerCase().endsWith('/manifest.json')) {
+      pathPart = '$pathPart/manifest.json';
     }
-    return u;
+    return '$pathPart$queryPart';
   }
 
   /// `/manifest.json` adresini doğrular ve `StremioAddonConfig` oluşturur.
-  Future<StremioAddonConfig> fetchManifest(String rawManifestUrl) async {
+  Future<StremioAddonConfig> fetchManifest(
+    String rawManifestUrl, {
+    Duration? timeout,
+  }) async {
     final normalized = normalizeManifestUrl(rawManifestUrl);
     if (normalized.isEmpty) {
       throw const FormatException('Geçerli bir manifest.json adresi girin.');
     }
-    final res = await _dio.get<dynamic>(normalized);
+    final req = _dio.get<dynamic>(
+      normalized,
+      options: timeout != null
+          ? Options(sendTimeout: timeout, receiveTimeout: timeout)
+          : null,
+    );
+    final res = timeout != null ? await req.timeout(timeout) : await req;
     return parseManifestResponse(res.data, manifestUrl: normalized);
   }
 
@@ -269,10 +281,17 @@ class StremioAddonClient {
       }
     }
 
+    if (catalogs.isNotEmpty &&
+        !resources.any((r) => r.toLowerCase() == 'catalog')) {
+      resources.insert(0, 'catalog');
+    }
+
     return StremioAddonConfig(
       id: id,
       name: name,
       manifestUrl: manifestUrl,
+      version: _nullableStr(map['version']),
+      description: _nullableStr(map['description']),
       enabled: true,
       supportedTypes: types,
       supportedResources: resources,
@@ -286,6 +305,7 @@ class StremioAddonClient {
     required StremioCatalogRef catalog,
     String? searchQuery,
     CancelToken? cancelToken,
+    Duration? timeout,
   }) async {
     final base = addon.baseUrl;
     final encType = Uri.encodeComponent(catalog.type);
@@ -295,7 +315,14 @@ class StremioAddonClient {
         ? '$base/catalog/$encType/$encId.json'
         : '$base/catalog/$encType/$encId/search=${Uri.encodeComponent(q)}.json';
 
-    final res = await _dio.get<dynamic>(url, cancelToken: cancelToken);
+    final req = _dio.get<dynamic>(
+      url,
+      cancelToken: cancelToken,
+      options: timeout != null
+          ? Options(sendTimeout: timeout, receiveTimeout: timeout)
+          : null,
+    );
+    final res = timeout != null ? await req.timeout(timeout) : await req;
     return parseCatalogResponse(
       res.data,
       addon: addon,
@@ -359,10 +386,17 @@ class StremioAddonClient {
     required String type,
     required String stremioId,
     required MediaItem fallbackItem,
+    Duration? timeout,
   }) async {
     final url =
         '${addon.baseUrl}/meta/${Uri.encodeComponent(type)}/${Uri.encodeComponent(stremioId)}.json';
-    final res = await _dio.get<dynamic>(url);
+    final req = _dio.get<dynamic>(
+      url,
+      options: timeout != null
+          ? Options(sendTimeout: timeout, receiveTimeout: timeout)
+          : null,
+    );
+    final res = timeout != null ? await req.timeout(timeout) : await req;
     return parseMetaResponse(
       res.data,
       type: type,
@@ -466,11 +500,66 @@ class StremioAddonClient {
     required StremioAddonConfig addon,
     required String type,
     required String stremioId,
+    Duration? timeout,
   }) async {
-    final url =
+    final opts = timeout != null
+        ? Options(sendTimeout: timeout, receiveTimeout: timeout)
+        : null;
+    final encodedUrl =
         '${addon.baseUrl}/stream/${Uri.encodeComponent(type)}/${Uri.encodeComponent(stremioId)}.json';
-    final res = await _dio.get<dynamic>(url);
-    return parseStreamsResponse(res.data, addonName: addon.name);
+    try {
+      final req = _dio.get<dynamic>(encodedUrl, options: opts);
+      final res = timeout != null ? await req.timeout(timeout) : await req;
+      return parseStreamsResponse(res.data, addonName: addon.name);
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404 && stremioId.contains(':')) {
+        final rawColonUrl =
+            '${addon.baseUrl}/stream/${Uri.encodeComponent(type)}/$stremioId.json';
+        final req2 = _dio.get<dynamic>(rawColonUrl, options: opts);
+        final res2 = timeout != null ? await req2.timeout(timeout) : await req2;
+        return parseStreamsResponse(res2.data, addonName: addon.name);
+      }
+      rethrow;
+    }
+  }
+
+  /// Etkin `stream` destekli her Stremio eklentisini paralel (`Future.wait`) ve bireysel zaman
+  /// aşımıyla (`perAddonTimeout`, varsayılan 6 sn) sorgulayıp eklenti adıyla birlikte döndürür.
+  Future<List<({StremioAddonConfig addon, StremioStreamResolution resolution})>>
+      fetchStreamsPerAddon(
+    List<StremioAddonConfig> addons, {
+    required String type,
+    required String stremioId,
+    Duration perAddonTimeout = const Duration(seconds: 6),
+  }) async {
+    final eligible = addons
+        .where(
+          (a) =>
+              a.enabled &&
+              a.supportsResource('stream') &&
+              a.supportsType(type),
+        )
+        .toList();
+    if (eligible.isEmpty) return const [];
+
+    return Future.wait(
+      eligible.map((addon) async {
+        try {
+          final res = await fetchStreams(
+            addon: addon,
+            type: type,
+            stremioId: stremioId,
+            timeout: perAddonTimeout,
+          );
+          return (addon: addon, resolution: res);
+        } catch (_) {
+          return (
+            addon: addon,
+            resolution: const StremioStreamResolution(),
+          );
+        }
+      }),
+    );
   }
 
   /// Tüm etkin Stremio eklentilerinden akışları güvenli şekilde birleştirir.
@@ -478,13 +567,15 @@ class StremioAddonClient {
     List<StremioAddonConfig> addons, {
     required String type,
     required String stremioId,
+    Duration perAddonTimeout = const Duration(seconds: 6),
   }) async {
-    final eligible = addons
-        .where(
-          (a) => a.enabled && a.supportsResource('stream') && a.supportsType(type),
-        )
-        .toList();
-    if (eligible.isEmpty) return const StremioStreamResolution();
+    final perAddon = await fetchStreamsPerAddon(
+      addons,
+      type: type,
+      stremioId: stremioId,
+      perAddonTimeout: perAddonTimeout,
+    );
+    if (perAddon.isEmpty) return const StremioStreamResolution();
 
     final variants = <DownloadQualityOption>[];
     final headersByUrl = <String, Map<String, String>>{};
@@ -494,21 +585,8 @@ class StremioAddonClient {
     Map<String, String>? primaryHeaders;
     var p2pCount = 0;
 
-    final results = await Future.wait(
-      eligible.map((addon) async {
-        try {
-          return await fetchStreams(
-            addon: addon,
-            type: type,
-            stremioId: stremioId,
-          );
-        } catch (_) {
-          return const StremioStreamResolution();
-        }
-      }),
-    );
-
-    for (final res in results) {
+    for (final entry in perAddon) {
+      final res = entry.resolution;
       p2pCount += res.filteredP2pCount;
       for (final cand in res.p2pCandidates) {
         final key = '${cand.infoHash.toLowerCase()}|${cand.fileIdx ?? 0}';
@@ -648,17 +726,34 @@ class StremioAddonClient {
     required StremioAddonConfig addon,
     required String type,
     required String stremioId,
+    Duration? timeout,
   }) async {
+    final opts = timeout != null
+        ? Options(sendTimeout: timeout, receiveTimeout: timeout)
+        : null;
     final url =
         '${addon.baseUrl}/subtitles/${Uri.encodeComponent(type)}/${Uri.encodeComponent(stremioId)}.json';
-    final res = await _dio.get<dynamic>(url);
-    return parseSubtitlesResponse(res.data, addonName: addon.name);
+    try {
+      final req = _dio.get<dynamic>(url, options: opts);
+      final res = timeout != null ? await req.timeout(timeout) : await req;
+      return parseSubtitlesResponse(res.data, addonName: addon.name);
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404 && stremioId.contains(':')) {
+        final rawColonUrl =
+            '${addon.baseUrl}/subtitles/${Uri.encodeComponent(type)}/$stremioId.json';
+        final req2 = _dio.get<dynamic>(rawColonUrl, options: opts);
+        final res2 = timeout != null ? await req2.timeout(timeout) : await req2;
+        return parseSubtitlesResponse(res2.data, addonName: addon.name);
+      }
+      rethrow;
+    }
   }
 
   Future<List<SubtitleSearchResult>> fetchAggregatedSubtitles(
     List<StremioAddonConfig> addons, {
     required String type,
     required String stremioId,
+    Duration perAddonTimeout = const Duration(seconds: 6),
   }) async {
     final eligible = addons
         .where(
@@ -679,6 +774,7 @@ class StremioAddonClient {
             addon: addon,
             type: type,
             stremioId: stremioId,
+            timeout: perAddonTimeout,
           );
         } catch (_) {
           return const <SubtitleSearchResult>[];

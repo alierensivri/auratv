@@ -8,6 +8,7 @@ import 'package:dio/dio.dart';
 
 import '../models/media_models.dart';
 import '../storage/secure_vault.dart';
+import 'stremio_addon_hub_service.dart';
 
 /// Çoklu Cihaz Eşitleme (PC <-> Android Telefon <-> Google TV) ve Profil Yönetimi.
 ///
@@ -20,6 +21,7 @@ import '../storage/secure_vault.dart';
 ///    kullanıcının kendi `syncGroupKey` parolasıyla şifrelenmiş veri taşır.
 class SyncAndProfileService {
   static const _kStateFile = 'user_state_v1.json';
+  static const _kStremioAddonsFile = 'stremio_addons_v1.json';
   static const int _kMaxRecentLiveChannels = 20;
 
   final SecureVault _vault;
@@ -296,6 +298,17 @@ class SyncAndProfileService {
     if (includeCredentials) {
       creds = await _vault.loadXtreamCredentials();
     }
+    final addonsMap = await _vault.readJsonMap(_kStremioAddonsFile);
+    final rawAddons = addonsMap['addons'];
+    final addonsList = rawAddons is List
+        ? rawAddons
+            .whereType<Map>()
+            .map((m) => StremioAddonConfig.fromJson(Map<String, dynamic>.from(m)))
+            .where((a) => a.id.isNotEmpty && a.manifestUrl.isNotEmpty)
+            .map((a) => a.toJson())
+            .toList()
+        : const <Map<String, dynamic>>[];
+
     final payload = <String, dynamic>{
       'schema': 1,
       'exportedAt': DateTime.now().toUtc().toIso8601String(),
@@ -312,6 +325,7 @@ class SyncAndProfileService {
           inner.map((k, v) => MapEntry(k, v.toJson())),
         ),
       ),
+      if (addonsList.isNotEmpty) 'stremioAddons': addonsList,
       if (creds != null) 'xtreamCredentials': creds.toJson(),
     };
 
@@ -387,6 +401,37 @@ class SyncAndProfileService {
             }
           }
         }
+      }
+    }
+
+    // Stremio eklenti listesi ve öncelik sırası aktarımı / birleştirilmesi
+    final incAddonsRaw = incoming['stremioAddons'];
+    if (incAddonsRaw is List && incAddonsRaw.isNotEmpty) {
+      final incomingAddons = incAddonsRaw
+          .whereType<Map>()
+          .map((m) => StremioAddonConfig.fromJson(Map<String, dynamic>.from(m)))
+          .where((a) => a.id.isNotEmpty && a.manifestUrl.isNotEmpty)
+          .toList();
+      if (incomingAddons.isNotEmpty) {
+        final localMap = await _vault.readJsonMap(_kStremioAddonsFile);
+        final localRaw = localMap['addons'];
+        final localAddons = localRaw is List
+            ? localRaw
+                .whereType<Map>()
+                .map(
+                  (m) =>
+                      StremioAddonConfig.fromJson(Map<String, dynamic>.from(m)),
+                )
+                .where((a) => a.id.isNotEmpty && a.manifestUrl.isNotEmpty)
+                .toList()
+            : const <StremioAddonConfig>[];
+        final mergedAddons = StremioAddonHubService.mergeSyncedAddons(
+          localAddons,
+          incomingAddons,
+        );
+        await _vault.writeJsonMap(_kStremioAddonsFile, {
+          'addons': mergedAddons.map((a) => a.toJson()).toList(),
+        });
       }
     }
 

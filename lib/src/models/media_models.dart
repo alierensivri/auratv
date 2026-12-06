@@ -1154,6 +1154,8 @@ class StremioAddonConfig {
   final String id;
   final String name;
   final String manifestUrl;
+  final String? version;
+  final String? description;
   final bool enabled;
   final List<String> supportedTypes;
   final List<String> supportedResources;
@@ -1163,6 +1165,8 @@ class StremioAddonConfig {
     required this.id,
     required this.name,
     required this.manifestUrl,
+    this.version,
+    this.description,
     this.enabled = true,
     this.supportedTypes = const [],
     this.supportedResources = const [],
@@ -1172,7 +1176,7 @@ class StremioAddonConfig {
   /// `/manifest.json` son eki temizlenmiş temel sunucu URL'si.
   String get baseUrl {
     var u = manifestUrl.trim();
-    if (u.startsWith('stremio://')) {
+    if (u.toLowerCase().startsWith('stremio://')) {
       u = 'https://${u.substring('stremio://'.length)}';
     }
     if (u.toLowerCase().endsWith('/manifest.json')) {
@@ -1184,8 +1188,11 @@ class StremioAddonConfig {
     return u;
   }
 
-  bool supportsResource(String resource) =>
-      supportedResources.any((r) => r.toLowerCase() == resource.toLowerCase());
+  bool supportsResource(String resource) {
+    final lower = resource.toLowerCase();
+    if (lower == 'catalog' && catalogs.isNotEmpty) return true;
+    return supportedResources.any((r) => r.toLowerCase() == lower);
+  }
 
   bool supportsType(String type) =>
       supportedTypes.isEmpty ||
@@ -1194,6 +1201,8 @@ class StremioAddonConfig {
   StremioAddonConfig copyWith({
     String? name,
     String? manifestUrl,
+    String? version,
+    String? description,
     bool? enabled,
     List<String>? supportedTypes,
     List<String>? supportedResources,
@@ -1203,6 +1212,8 @@ class StremioAddonConfig {
       id: id,
       name: name ?? this.name,
       manifestUrl: manifestUrl ?? this.manifestUrl,
+      version: version ?? this.version,
+      description: description ?? this.description,
       enabled: enabled ?? this.enabled,
       supportedTypes: supportedTypes ?? this.supportedTypes,
       supportedResources: supportedResources ?? this.supportedResources,
@@ -1214,6 +1225,9 @@ class StremioAddonConfig {
         'id': id,
         'name': name,
         'manifestUrl': manifestUrl,
+        if (version != null && version!.isNotEmpty) 'version': version,
+        if (description != null && description!.isNotEmpty)
+          'description': description,
         'enabled': enabled,
         'supportedTypes': supportedTypes,
         'supportedResources': supportedResources,
@@ -1229,6 +1243,8 @@ class StremioAddonConfig {
       id: _asString(json['id']),
       name: _asString(json['name'], fallback: 'Stremio Eklentisi'),
       manifestUrl: _asString(json['manifestUrl']),
+      version: _asNullableString(json['version']),
+      description: _asNullableString(json['description']),
       enabled: json['enabled'] != false,
       supportedTypes: rawTypes is List
           ? rawTypes.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()

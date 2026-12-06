@@ -3,10 +3,12 @@ import 'package:material_ui/material_ui.dart';
 import '../../models/media_models.dart';
 import '../../services/download_manager.dart';
 import '../../services/stremio_addon_client.dart';
+import '../../services/unified_vod_source_service.dart';
 import '../../state/app_controller.dart';
 import '../player/aura_player_screen.dart';
 import '../theme/aura_theme.dart';
 import 'lan_remote_sheet.dart';
+import 'unified_source_picker_sheet.dart';
 
 class MediaDetailScreen extends StatefulWidget {
   final AppController controller;
@@ -34,6 +36,8 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
   final Set<String> _selectedEpisodeIds = <String>{};
   bool _loading = true;
   bool _matchedIptvVod = false;
+  int _mergedIptvCount = 0;
+  UnifiedSourceCollectionResult? _movieUnifiedSources;
   String? _error;
 
   @override
@@ -52,10 +56,17 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
       if (_item.kind == MediaKind.series) {
         final details = await widget.controller.loadSeriesDetails(_item);
         if (!mounted) return;
+        final seriesDups = UnifiedVodSourceService.findIptvDuplicates(
+          target: details.series,
+          iptvCatalog: widget.controller.series,
+        );
         setState(() {
           _seriesDetails = details;
           _item = details.series;
-          _matchedIptvVod = widget.controller.lastStremioMatchedIptv;
+          _mergedIptvCount = seriesDups.length;
+          _matchedIptvVod = widget.controller.lastStremioMatchedIptv ||
+              (StremioAddonClient.isStremioItemId(_item.id) &&
+                  seriesDups.isNotEmpty);
           if (details.seasons.isNotEmpty) {
             final wanted = widget.initialSeason;
             _selectedSeason =
@@ -65,12 +76,64 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
           }
         });
       } else {
-        final resolved = await widget.controller.resolvePlayableItem(_item);
+        var resolved = await widget.controller.resolvePlayableItem(_item);
+        UnifiedSourceCollectionResult? unified;
+        if (resolved.kind != MediaKind.live) {
+          final movieDups = UnifiedVodSourceService.findIptvDuplicates(
+            target: resolved,
+            iptvCatalog: widget.controller.movies,
+          );
+          final hasActiveStreamOrSubAddon = widget.controller.stremioAddons.any(
+            (a) =>
+                a.enabled &&
+                (a.supportsResource('stream') ||
+                    a.supportsResource('subtitles')),
+          );
+          if (StremioAddonClient.isStremioItemId(resolved.id) ||
+              movieDups.length > 1 ||
+              hasActiveStreamOrSubAddon) {
+            unified = await widget.controller.collectUnifiedVodSources(resolved);
+            if (unified.sources.isNotEmpty) {
+              final allVariants = unified.sources
+                  .map((s) => s.toDownloadQualityOption())
+                  .toList(growable: false);
+              final first = unified.sources.first;
+              resolved = resolved.copyWith(
+                imdbId: unified.resolvedImdbId ?? resolved.imdbId,
+                directStreamUrl: resolved.directStreamUrl ?? first.url,
+                directDownloadUrl: resolved.directDownloadUrl ?? first.url,
+                httpHeaders: first.httpHeaders ?? resolved.httpHeaders,
+                qualityVariants: allVariants,
+                remoteSubtitles: unified.subtitles.isNotEmpty
+                    ? unified.subtitles
+                    : resolved.remoteSubtitles,
+              );
+            }
+          } else if (resolved.directStreamUrl != null &&
+              resolved.directStreamUrl!.isNotEmpty) {
+            unified = UnifiedSourceCollectionResult(
+              sources: [
+                UnifiedVodSourceService.buildIptvSource(
+                  iptvItem: resolved,
+                  streamUrl: resolved.directStreamUrl!,
+                ),
+              ],
+              mergedIptvCopyCount: movieDups.length,
+            );
+          }
+        }
         if (!mounted) return;
         setState(() {
           _item = resolved;
-          _matchedIptvVod = widget.controller.lastStremioMatchedIptv;
-          _error = widget.controller.lastStremioWarning;
+          _movieUnifiedSources = unified;
+          _mergedIptvCount = unified?.mergedIptvCopyCount ?? 0;
+          _matchedIptvVod = widget.controller.lastStremioMatchedIptv ||
+              (StremioAddonClient.isStremioItemId(resolved.id) &&
+                  (unified?.mergedIptvCopyCount ?? 0) > 0);
+          _error = (resolved.directStreamUrl != null &&
+                  resolved.directStreamUrl!.isNotEmpty)
+              ? null
+              : widget.controller.lastStremioWarning;
         });
       }
     } catch (e) {
@@ -121,6 +184,76 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
         );
       }
     }
+  }
+
+  void _playSelectedUnifiedMovieSource(
+    UnifiedStreamSource chosen,
+    UnifiedSourceCollectionResult all, {
+    int startSeconds = 0,
+  }) {
+    final variants =
+        all.sources.map((s) => s.toDownloadQualityOption()).toList();
+    setState(() {
+      _item = _item.copyWith(
+        imdbId: all.resolvedImdbId ?? _item.imdbId,
+        httpHeaders: chosen.httpHeaders ?? _item.httpHeaders,
+        qualityVariants: variants.isNotEmpty ? variants : _item.qualityVariants,
+        remoteSubtitles:
+            all.subtitles.isNotEmpty ? all.subtitles : _item.remoteSubtitles,
+      );
+    });
+    _openPlayer(
+      streamUrl: chosen.url,
+      startSeconds: startSeconds,
+    );
+  }
+
+  Future<void> _openUnifiedPickerForMovie(int startSeconds) async {
+    final picked = await showUnifiedSourcePickerSheet(
+      context: context,
+      controller: widget.controller,
+      item: _item,
+    );
+    if (picked == null || !mounted) return;
+    _playSelectedUnifiedMovieSource(
+      picked.chosen,
+      picked.all,
+      startSeconds: startSeconds,
+    );
+  }
+
+  Future<void> _openUnifiedPickerForEpisode(
+    EpisodeItem ep,
+    List<EpisodeItem> episodes,
+    int startSeconds,
+  ) async {
+    final picked = await showUnifiedSourcePickerSheet(
+      context: context,
+      controller: widget.controller,
+      item: _item,
+      episode: ep,
+    );
+    if (picked == null || !mounted) return;
+    final variants =
+        picked.all.sources.map((s) => s.toDownloadQualityOption()).toList();
+    if (picked.all.mergedIptvCopyCount > 0 && !_matchedIptvVod) {
+      setState(() => _matchedIptvVod = true);
+    }
+    final enrichedEp = ep.copyWith(
+      directUrl: picked.chosen.url,
+      containerExtension: picked.chosen.extension,
+      httpHeaders: picked.chosen.httpHeaders ?? ep.httpHeaders,
+      qualityVariants: variants.isNotEmpty ? variants : ep.qualityVariants,
+      remoteSubtitles: picked.all.subtitles.isNotEmpty
+          ? picked.all.subtitles
+          : ep.remoteSubtitles,
+    );
+    _openPlayer(
+      streamUrl: picked.chosen.url,
+      episode: enrichedEp,
+      seasonEpisodes: episodes,
+      startSeconds: startSeconds,
+    );
   }
 
   void _openPlayer({
@@ -255,6 +388,17 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                               ),
                               label: const Text('IPTV VOD ile eşleşti'),
                             ),
+                          if (_mergedIptvCount > 1)
+                            Chip(
+                              avatar: const Icon(
+                                Icons.merge_type_rounded,
+                                size: 16,
+                                color: AuraColors.accentCyan,
+                              ),
+                              label: Text(
+                                '$_mergedIptvCount IPTV Kopyası Birleştirildi',
+                              ),
+                            ),
                           if (_item.qualityVariants != null &&
                               _item.qualityVariants!.length > 1)
                             Chip(
@@ -305,6 +449,32 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                               fontSize: 15,
                               height: 1.5,
                               color: AuraColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                        if (_item.kind != MediaKind.live &&
+                            _item.kind != MediaKind.series &&
+                            _movieUnifiedSources != null &&
+                            (_movieUnifiedSources!.sources.length > 1 ||
+                                StremioAddonClient.isStremioItemId(
+                                  _item.id,
+                                ))) ...[
+                          const SizedBox(height: 24),
+                          const Text(
+                            'Birleşik Kaynaklar (IPTV Kopyaları & Eklentiler)',
+                            style: TextStyle(
+                              fontSize: 19,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          UnifiedSourcesBrowser(
+                            result: _movieUnifiedSources!,
+                            onSelectSource: (chosen) =>
+                                _playSelectedUnifiedMovieSource(
+                              chosen,
+                              _movieUnifiedSources!,
+                              startSeconds: savedProg?.positionSeconds ?? 0,
                             ),
                           ),
                         ],
@@ -376,6 +546,22 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
             icon: const Icon(Icons.play_arrow_rounded),
             label: Text(
               _item.kind == MediaKind.live ? 'Canlı Yayını Aç' : 'Hemen İzle',
+            ),
+          ),
+        if (_item.kind != MediaKind.live && _item.kind != MediaKind.series)
+          OutlinedButton.icon(
+            key: const ValueKey('detail_movie_unified_sources_btn'),
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+            ),
+            onPressed: () =>
+                _openUnifiedPickerForMovie(savedProg?.positionSeconds ?? 0),
+            icon: const Icon(Icons.layers_rounded),
+            label: Text(
+              (_movieUnifiedSources != null &&
+                      _movieUnifiedSources!.sources.length > 1)
+                  ? 'Kaynak Seç (${_movieUnifiedSources!.sources.length})'
+                  : 'Kaynak Seç (IPTV + Eklenti)',
             ),
           ),
         if (canDownload)
@@ -726,15 +912,39 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                   ),
                 ),
               if (ep.directUrl != null ||
-                  StremioAddonClient.isStremioItemId(_item.id))
+                  StremioAddonClient.isStremioItemId(_item.id)) ...[
+                OutlinedButton.icon(
+                  key: ValueKey('episode_sources_btn_${ep.id}'),
+                  onPressed: () => _openUnifiedPickerForEpisode(
+                    ep,
+                    episodes,
+                    epProg?.positionSeconds ?? 0,
+                  ),
+                  icon: const Icon(Icons.layers_rounded, size: 17),
+                  label: const Text(
+                    'Kaynaklar',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                ),
                 FilledButton.icon(
                   onPressed: () {
                     if (StremioAddonClient.isStremioItemId(_item.id)) {
-                      _playStremioEpisode(
-                        ep,
-                        episodes,
-                        epProg?.positionSeconds ?? 0,
-                      );
+                      if (_mergedIptvCount > 1 ||
+                          widget.controller.stremioAddons.any(
+                            (a) => a.enabled && a.supportsResource('stream'),
+                          )) {
+                        _openUnifiedPickerForEpisode(
+                          ep,
+                          episodes,
+                          epProg?.positionSeconds ?? 0,
+                        );
+                      } else {
+                        _playStremioEpisode(
+                          ep,
+                          episodes,
+                          epProg?.positionSeconds ?? 0,
+                        );
+                      }
                     } else {
                       _openPlayer(
                         streamUrl: ep.directUrl!,
@@ -747,6 +957,7 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                   icon: const Icon(Icons.play_arrow_rounded, size: 18),
                   label: const Text('Oynat'),
                 ),
+              ],
             ],
           );
 
@@ -837,7 +1048,8 @@ class _MediaDetailScreenState extends State<MediaDetailScreen> {
                               Expanded(child: infoColumn),
                             ],
                           ),
-                          if (ep.directUrl != null) ...[
+                          if (ep.directUrl != null ||
+                              StremioAddonClient.isStremioItemId(_item.id)) ...[
                             const SizedBox(height: 10),
                             Align(
                               alignment: Alignment.centerRight,
