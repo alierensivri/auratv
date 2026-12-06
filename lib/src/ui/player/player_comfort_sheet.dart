@@ -472,7 +472,9 @@ class _PlayerComfortSheetBodyState extends State<_PlayerComfortSheetBody> {
                       children: LiveBufferProfile.values.map((profile) {
                         return ChoiceChip(
                           label: Text(
-                            '${profile.label} (${profile.cacheSecs} sn)',
+                            profile == LiveBufferProfile.adaptive
+                                ? profile.label
+                                : '${profile.label} (${profile.cacheSecs} sn)',
                           ),
                           tooltip: profile.description,
                           selected: _prefs.liveBufferProfile == profile,

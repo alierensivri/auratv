@@ -62,19 +62,30 @@ enum LiveStreamFormat {
   });
 }
 
-/// Canlı yayın bellek tamponu profilleri (`SecureVault` üzerinden kalıcı).
+/// Canlı yayın bellek tamponu profilleri (`SecureVault` üzerinden kalıcı; varsayılan `Otomatik (Adaptif)`).
 enum LiveBufferProfile {
+  adaptive(
+    label: 'Otomatik (Adaptif)',
+    description:
+        'Hızlı açılış (3 sn); takılma algılanırsa tamponu kapatmadan otomatik büyütür',
+    cacheSecs: '3',
+    readaheadSecs: '1.5',
+    demuxerMaxBytes: '12MiB',
+    demuxerMaxBackBytes: '2MiB',
+  ),
   lowLatency(
     label: 'Düşük Gecikme',
     description: 'Hızlı kanal geçişi (2 sn • 8 MiB)',
     cacheSecs: '2',
+    readaheadSecs: '1.5',
     demuxerMaxBytes: '8MiB',
     demuxerMaxBackBytes: '1MiB',
   ),
   stable(
-    label: 'Kararlı Mod',
+    label: 'Büyük Tampon',
     description: 'Donmaya karşı geniş tampon (12 sn • 32 MiB)',
     cacheSecs: '12',
+    readaheadSecs: '8.0',
     demuxerMaxBytes: '32MiB',
     demuxerMaxBackBytes: '4MiB',
   );
@@ -82,6 +93,7 @@ enum LiveBufferProfile {
   final String label;
   final String description;
   final String cacheSecs;
+  final String readaheadSecs;
   final String demuxerMaxBytes;
   final String demuxerMaxBackBytes;
 
@@ -89,6 +101,7 @@ enum LiveBufferProfile {
     required this.label,
     required this.description,
     required this.cacheSecs,
+    required this.readaheadSecs,
     required this.demuxerMaxBytes,
     required this.demuxerMaxBackBytes,
   });
@@ -147,9 +160,9 @@ class PlayerComfortPrefs {
   static const _kPrefsFile = 'player_prefs_v1.json';
   static const int _maxRememberedChannels = 500;
 
-  /// FHD / UHD (HEVC 50fps) canlı yayınların ilk IDR anahtar karesini kesmemek için geniş yoklama sınırları.
-  static const String liveProbeSizeBytes = '16000000';
-  static const String liveAnalyzeDurationSecs = '6.0';
+  /// Hızlı ilk kare için dengeli canlı yayın yoklama sınırları ve VOD yoklama sınırları.
+  static const String liveProbeSizeBytes = '5000000';
+  static const String liveAnalyzeDurationSecs = '2.5';
   static const String vodProbeSizeBytes = '20000000';
   static const String vodAnalyzeDurationSecs = '8.0';
 
@@ -168,7 +181,7 @@ class PlayerComfortPrefs {
     this.androidPlayerEngine = AndroidPlayerEngine.exoPlayer,
     this.liveStreamFormat = LiveStreamFormat.ts,
     this.channelFormatMemory = const <String, LiveStreamFormat>{},
-    this.liveBufferProfile = LiveBufferProfile.lowLatency,
+    this.liveBufferProfile = LiveBufferProfile.adaptive,
     this.subtitleFontSize = 38.0,
     this.subtitlePos = 95,
     this.subtitleBackgroundBox = true,
@@ -287,10 +300,12 @@ class PlayerComfortPrefs {
       }
     }
     final bufName = json['liveBufferProfile']?.toString() ?? '';
-    final buf = LiveBufferProfile.values.firstWhere(
-      (p) => p.name == bufName,
-      orElse: () => LiveBufferProfile.lowLatency,
-    );
+    final buf = bufName == 'largeBuffer'
+        ? LiveBufferProfile.stable
+        : LiveBufferProfile.values.firstWhere(
+            (p) => p.name == bufName,
+            orElse: () => LiveBufferProfile.adaptive,
+          );
     final aspectName = json['aspectMode']?.toString() ?? '';
     final aspect = VideoAspectMode.values.firstWhere(
       (a) => a.name == aspectName,
@@ -385,6 +400,7 @@ class PlayerComfortPrefs {
   Future<void> applyLiveBufferProfile(
     Player player, {
     required bool isLive,
+    int adaptiveTier = 0,
   }) async {
     if (!isLive) {
       await _safeSetMpvProp(
@@ -398,6 +414,7 @@ class PlayerComfortPrefs {
         vodAnalyzeDurationSecs,
       );
       await _safeSetMpvProp(player, 'cache-secs', '30');
+      await _safeSetMpvProp(player, 'demuxer-readahead-secs', '10.0');
       await _safeSetMpvProp(player, 'demuxer-max-bytes', '32MiB');
       await _safeSetMpvProp(player, 'demuxer-max-back-bytes', '8MiB');
       return;
@@ -412,7 +429,16 @@ class PlayerComfortPrefs {
       'demuxer-lavf-analyzeduration',
       liveAnalyzeDurationSecs,
     );
+    if (liveBufferProfile == LiveBufferProfile.adaptive) {
+      await applyMpvAdaptiveLiveTier(player, adaptiveTier);
+      return;
+    }
     await _safeSetMpvProp(player, 'cache-secs', liveBufferProfile.cacheSecs);
+    await _safeSetMpvProp(
+      player,
+      'demuxer-readahead-secs',
+      liveBufferProfile.readaheadSecs,
+    );
     await _safeSetMpvProp(
       player,
       'demuxer-max-bytes',
@@ -423,6 +449,20 @@ class PlayerComfortPrefs {
       'demuxer-max-back-bytes',
       liveBufferProfile.demuxerMaxBackBytes,
     );
+  }
+
+  /// Çalışma anında oynatıcıyı kapatmadan `libmpv` canlı yayın tampon kademesini günceller.
+  static Future<void> applyMpvAdaptiveLiveTier(Player player, int tier) async {
+    final clamped = tier.clamp(0, 2);
+    final (cacheSecs, readaheadSecs, maxBytes, maxBackBytes) = switch (clamped) {
+      0 => ('3', '1.5', '12MiB', '2MiB'),
+      1 => ('8', '5.0', '24MiB', '4MiB'),
+      _ => ('16', '10.0', '40MiB', '6MiB'),
+    };
+    await _safeSetMpvProp(player, 'cache-secs', cacheSecs);
+    await _safeSetMpvProp(player, 'demuxer-readahead-secs', readaheadSecs);
+    await _safeSetMpvProp(player, 'demuxer-max-bytes', maxBytes);
+    await _safeSetMpvProp(player, 'demuxer-max-back-bytes', maxBackBytes);
   }
 
   Future<void> applySubtitleAppearance(Player player) async {
@@ -1003,6 +1043,10 @@ class PlaybackWatchdog extends ChangeNotifier {
       'cache-on-disk': 'no',
       'network-timeout': '15',
       'hls-bitrate': 'max',
+      if (isLive) ...<String, String>{
+        'cache-secs': '3',
+        'demuxer-readahead-secs': '1.5',
+      },
       'demuxer-lavf-probesize': isLive
           ? PlayerComfortPrefs.liveProbeSizeBytes
           : PlayerComfortPrefs.vodProbeSizeBytes,
@@ -1624,5 +1668,385 @@ class PlaybackWatchdog extends ChangeNotifier {
         ? 'no'
         : trackId;
     return PlayerComfortPrefs._safeSetMpvProp(player, 'secondary-sid', val);
+  }
+
+  /// Aynı canlı kanalın aktif katalogdaki alternatif/yedek kalite akışlarını
+  /// (`UHD`, `4K`, `FHD`, `HEVC`, `HD`, `SD`, `Yedek` ve `BEIN`/`BIEN` gibi ufak yazım farkları dahil)
+  /// kanal numarası ve alt kuşağını (`1` vs `2`, `MAX`, `HABER`) karıştırmadan bulur.
+  static List<LiveChannelAlternative> findChannelQualityAlternatives(
+    MediaItem current,
+    List<MediaItem> pool, {
+    int maxResults = 8,
+  }) {
+    if (pool.isEmpty) return const [];
+    final targetSig = _parseLiveChannelSignature(current.title);
+    if (targetSig.rootCompact.isEmpty) return const [];
+
+    final seenIds = <String>{current.id};
+    final seenUrls = <String>{
+      if (current.directStreamUrl != null &&
+          current.directStreamUrl!.trim().isNotEmpty)
+        sanitizeStreamUrl(current.directStreamUrl!),
+    };
+
+    final matches = <LiveChannelAlternative>[];
+    for (final cand in pool) {
+      if (cand.kind != MediaKind.live) continue;
+      if (!seenIds.add(cand.id)) continue;
+      final url = cand.directStreamUrl?.trim() ?? '';
+      if (url.isEmpty) continue;
+      final cleanUrl = sanitizeStreamUrl(url);
+      if (!seenUrls.add(cleanUrl)) continue;
+
+      final candSig = _parseLiveChannelSignature(cand.title);
+      if (candSig.rootCompact.isEmpty) continue;
+
+      // Kanal numarası (1 vs 2) ve alt kuşak (MAX, HABER, YILDIZ vb.) birebir eşleşmeli!
+      if (candSig.numbersKey != targetSig.numbersKey) continue;
+      if (candSig.qualifiersKey != targetSig.qualifiersKey) continue;
+
+      var matchedRoot = candSig.rootCompact == targetSig.rootCompact;
+      if (!matchedRoot &&
+          candSig.rootCompact.length >= 5 &&
+          targetSig.rootCompact.length >= 5 &&
+          (candSig.rootCompact.length - targetSig.rootCompact.length).abs() <=
+              1) {
+        matchedRoot =
+            _editDistanceAtMostOne(candSig.rootCompact, targetSig.rootCompact);
+      }
+      if (!matchedRoot) continue;
+
+      final qualityInfo = extractLiveQualityTag(
+        cand.title,
+        isSecondaryOpen: cand.id.startsWith('sec_'),
+      );
+      matches.add(
+        LiveChannelAlternative(
+          item: cand,
+          qualityBadge: qualityInfo.badge,
+          rankOrder: qualityInfo.rankOrder,
+        ),
+      );
+    }
+
+    matches.sort((a, b) {
+      final rCmp = a.rankOrder.compareTo(b.rankOrder);
+      if (rCmp != 0) return rCmp;
+      return a.item.title.compareTo(b.item.title);
+    });
+
+    return matches.length > maxResults
+        ? matches.sublist(0, maxResults)
+        : matches;
+  }
+
+  /// Kanal başlığından okunabilir kalite/yedek rozeti (`4K UHD`, `FHD HEVC`, `FHD`, `HD`, `SD`, `Yedek`) çıkarır.
+  static ({String badge, int rankOrder}) extractLiveQualityTag(
+    String rawTitle, {
+    bool isSecondaryOpen = false,
+  }) {
+    final upper = rawTitle.toUpperCase();
+    final isHevc = upper.contains('HEVC') || upper.contains('H265') || upper.contains('H.265');
+    final isRaw = upper.contains('RAW') || upper.contains('50FPS') || upper.contains('60FPS');
+    final isBackup = upper.contains('YEDEK') ||
+        upper.contains('BACKUP') ||
+        RegExp(r'\b(BCK|ALT)\b').hasMatch(upper);
+
+    String base;
+    int rank;
+    if (upper.contains('UHD') || upper.contains('4K') || upper.contains('2160')) {
+      base = '4K UHD';
+      rank = 1;
+    } else if (upper.contains('FHD') || upper.contains('1080')) {
+      base = isHevc ? 'FHD HEVC' : (isRaw ? 'FHD RAW' : 'FHD');
+      rank = isHevc ? 2 : 3;
+    } else if (RegExp(r'\bHD\b').hasMatch(upper) || upper.contains('720')) {
+      base = isHevc ? 'HD HEVC' : 'HD';
+      rank = 4;
+    } else if (RegExp(r'\bSD\b').hasMatch(upper) || upper.contains('480')) {
+      base = 'SD';
+      rank = 6;
+    } else {
+      base = isHevc ? 'HEVC' : 'Standart';
+      rank = 5;
+    }
+
+    if (isSecondaryOpen) {
+      return (badge: '$base • Açık Yayın', rankOrder: rank + 10);
+    }
+    if (isBackup) {
+      return (
+        badge: base == 'Standart' ? 'Yedek' : '$base • Yedek',
+        rankOrder: rank + 5,
+      );
+    }
+    return (badge: base, rankOrder: rank);
+  }
+
+  static ({
+    String rootCompact,
+    String numbersKey,
+    String qualifiersKey,
+  }) _parseLiveChannelSignature(String raw) {
+    const trFold = {
+      'İ': 'i',
+      'I': 'i',
+      'ı': 'i',
+      'Ğ': 'g',
+      'ğ': 'g',
+      'Ü': 'u',
+      'ü': 'u',
+      'Ş': 's',
+      'ş': 's',
+      'Ö': 'o',
+      'ö': 'o',
+      'Ç': 'c',
+      'ç': 'c',
+    };
+    var s = raw;
+    trFold.forEach((k, v) => s = s.replaceAll(k, v));
+    s = s.toLowerCase().replaceAll('\u0307', '');
+    // Ülke / kategori ön ekini temizle ("tr:", "tr |", "[tr]", "vip |")
+    s = s.replaceFirst(
+      RegExp(r'^[\[\(]?\s*(tr|tur|uk|us|de|fr|nl|ar|az|vip|spor)\s*[\]\)|:\-]+\s*'),
+      '',
+    );
+    // Çözünürlük tokenlarını sayı ayrıştırmasından önce kaldır ki 1080p / 4k kanal numarası sanılmasın
+    s = s.replaceAll(
+      RegExp(
+        r'\b(2160p|1080p|1080i|720p|576p|480p|4k|uhd|fhd|hd|sd|hevc|h265|h264|x265|x264|50fps|60fps|25fps|raw)\b',
+      ),
+      ' ',
+    );
+    // Yaygın sağlayıcı yazım varyasyonlarını birleştir (BIEN / BEIN SPORT -> beinsports vb.)
+    s = s
+        .replaceAll(RegExp(r'\b(bien|be[i1]n)\s*sport(s)?\b'), 'beinsports')
+        .replaceAll(RegExp(r'\bbe[i1]nsport(s)?\b'), 'beinsports')
+        .replaceAll(RegExp(r'\bs\s+sport(s)?\b'), 'ssport')
+        .replaceAll(RegExp(r'\bssports\b'), 'ssport')
+        .replaceAll(RegExp(r'\ba\s+spor\b'), 'aspor')
+        .replaceAll(RegExp(r'\btrt\s+spor\b'), 'trtspor')
+        .replaceAll(RegExp(r'\bexxen\s+spor\b'), 'exxenspor')
+        .replaceAll(RegExp(r'\btabii\s+spor\b'), 'tabiispor')
+        .replaceAll(RegExp(r'\btivibu\s+spor\b'), 'tivibuspor')
+        .replaceAll(RegExp(r'\bsmart\s+spor\b'), 'smartspor')
+        .replaceAll(RegExp(r'\beuro\s+sport\b'), 'eurosport');
+
+    // Bitişik numara ayrımı: "beinsports1" -> "beinsports 1"
+    s = s.replaceAllMapped(
+      RegExp(r'([a-z])(\d+)\b'),
+      (m) => '${m.group(1)} ${m.group(2)}',
+    );
+    s = s.replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+
+    const ignoredNoise = {
+      'tr',
+      'tur',
+      'turkey',
+      'turkiye',
+      'vip',
+      'yedek',
+      'backup',
+      'bck',
+      'alt',
+      'alternatif',
+      'canli',
+      'live',
+      'acik',
+      'yayin',
+      'org',
+      'orjinal',
+      'loca',
+    };
+    const genericCarrierWords = {'tv', 'kanal', 'channel'};
+    const subChannelQualifiers = {
+      'max',
+      'haber',
+      'yildiz',
+      'belgesel',
+      'cocuk',
+      'avrupa',
+      'turk',
+      'world',
+      'extra',
+      'plus',
+      'iz',
+      'gurme',
+      'movies',
+      'series',
+      'premiere',
+      'family',
+      'action',
+      'hits',
+      'int',
+    };
+
+    final numbers = <String>[];
+    final qualifiers = <String>{};
+    final rootTokens = <String>[];
+
+    for (final token in s.split(RegExp(r'\s+'))) {
+      if (token.isEmpty || ignoredNoise.contains(token)) continue;
+      if (RegExp(r'^\d+$').hasMatch(token)) {
+        numbers.add(int.parse(token).toString());
+      } else if (subChannelQualifiers.contains(token)) {
+        qualifiers.add(token);
+      } else {
+        rootTokens.add(token);
+      }
+    }
+
+    final nonGenericRoots =
+        rootTokens.where((w) => !genericCarrierWords.contains(w)).toList();
+    final effectiveRoots =
+        nonGenericRoots.isNotEmpty ? nonGenericRoots : rootTokens;
+
+    final sortedQuals = qualifiers.toList()..sort();
+    return (
+      rootCompact: effectiveRoots.join(),
+      numbersKey: numbers.join(','),
+      qualifiersKey: sortedQuals.join(','),
+    );
+  }
+
+  static bool _editDistanceAtMostOne(String a, String b) {
+    if (a == b) return true;
+    final lenA = a.length;
+    final lenB = b.length;
+    if ((lenA - lenB).abs() > 1) return false;
+    var i = 0;
+    var j = 0;
+    var edits = 0;
+    while (i < lenA && j < lenB) {
+      if (a.codeUnitAt(i) == b.codeUnitAt(j)) {
+        i++;
+        j++;
+      } else {
+        edits++;
+        if (edits > 1) return false;
+        if (lenA > lenB) {
+          i++;
+        } else if (lenB > lenA) {
+          j++;
+        } else {
+          i++;
+          j++;
+        }
+      }
+    }
+    if (i < lenA || j < lenB) edits++;
+    return edits <= 1;
+  }
+}
+
+/// Aynı canlı kanalın farklı kalite/yedek akış adayı.
+class LiveChannelAlternative {
+  final MediaItem item;
+  final String qualityBadge;
+  final int rankOrder;
+
+  const LiveChannelAlternative({
+    required this.item,
+    required this.qualityBadge,
+    required this.rankOrder,
+  });
+}
+
+/// Canlı yayınlarda son 60 sn içinde 2+ `buffering` takılması olduğunda tampon kademesini
+/// oynatıcıyı kapatmadan büyüten (`Koruma Aktif`) ve 3 dk kesintisiz akışta geri düşüren izleyici.
+class AdaptiveLiveBufferTracker extends ChangeNotifier {
+  final Duration stallWindow;
+  final Duration smoothStepDownInterval;
+  final DateTime Function() _now;
+  final Future<void> Function(int tier)? onApplyTier;
+
+  Timer? _stepDownTimer;
+  final List<DateTime> _recentStalls = <DateTime>[];
+  bool _enabled = false;
+  bool _hasRenderedFirstFrame = false;
+  bool _wasBuffering = false;
+  int _tier = 0;
+  bool _disposed = false;
+
+  AdaptiveLiveBufferTracker({
+    this.stallWindow = const Duration(seconds: 60),
+    this.smoothStepDownInterval = const Duration(minutes: 3),
+    this.onApplyTier,
+    DateTime Function()? clock,
+  }) : _now = clock ?? DateTime.now;
+
+  bool get enabled => _enabled;
+  int get currentTier => _tier;
+  bool get isProtectionActive => _enabled && _tier > 0;
+
+  void reset({required bool enabled}) {
+    if (_disposed) return;
+    _stepDownTimer?.cancel();
+    _stepDownTimer = null;
+    _recentStalls.clear();
+    _enabled = enabled;
+    _hasRenderedFirstFrame = false;
+    _wasBuffering = false;
+    final prevTier = _tier;
+    _tier = 0;
+    if (prevTier != 0) {
+      notifyListeners();
+    }
+  }
+
+  void onFirstFrameRendered() {
+    if (_disposed) return;
+    _hasRenderedFirstFrame = true;
+  }
+
+  void onBufferingChanged(bool buffering) {
+    if (_disposed || !_enabled) return;
+    if (buffering && !_wasBuffering && _hasRenderedFirstFrame) {
+      final now = _now();
+      _recentStalls.removeWhere((t) => now.difference(t) > stallWindow);
+      _recentStalls.add(now);
+
+      if (_recentStalls.length >= 2 && _tier < 2) {
+        _tier = (_tier + 1).clamp(0, 2);
+        _recentStalls.clear();
+        final cb = onApplyTier;
+        if (cb != null) {
+          unawaited(cb(_tier));
+        }
+        notifyListeners();
+      }
+      if (_tier > 0) {
+        _armStepDownTimer();
+      }
+    }
+    _wasBuffering = buffering;
+  }
+
+  void _armStepDownTimer() {
+    _stepDownTimer?.cancel();
+    if (_disposed || !_enabled || _tier <= 0) return;
+    _stepDownTimer = Timer(smoothStepDownInterval, () {
+      if (_disposed || !_enabled || _tier <= 0) return;
+      if (_wasBuffering) {
+        _armStepDownTimer();
+        return;
+      }
+      _tier = (_tier - 1).clamp(0, 2);
+      final cb = onApplyTier;
+      if (cb != null) {
+        unawaited(cb(_tier));
+      }
+      notifyListeners();
+      if (_tier > 0) {
+        _armStepDownTimer();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _stepDownTimer?.cancel();
+    super.dispose();
   }
 }

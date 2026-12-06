@@ -133,6 +133,8 @@ class AndroidExoPlayerController extends ChangeNotifier {
       StreamController<int?>.broadcast();
   final StreamController<int?> _heightCtrl =
       StreamController<int?>.broadcast();
+  final StreamController<bool> _bufferProtectionCtrl =
+      StreamController<bool>.broadcast();
   final StreamController<String> _errorCtrl =
       StreamController<String>.broadcast();
 
@@ -140,6 +142,8 @@ class AndroidExoPlayerController extends ChangeNotifier {
   bool _playing = false;
   bool _buffering = false;
   bool _completed = false;
+  bool _bufferProtectionActive = false;
+  int _bufferProtectionTier = 0;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   int? _width;
@@ -160,6 +164,8 @@ class AndroidExoPlayerController extends ChangeNotifier {
   bool get playing => _playing;
   bool get buffering => _buffering;
   bool get completed => _completed;
+  bool get bufferProtectionActive => _bufferProtectionActive;
+  int get bufferProtectionTier => _bufferProtectionTier;
   Duration get position => _position;
   Duration get duration => _duration;
   int? get width => _width;
@@ -172,6 +178,7 @@ class AndroidExoPlayerController extends ChangeNotifier {
 
   Stream<bool> get playingStream => _playingCtrl.stream;
   Stream<bool> get bufferingStream => _bufferingCtrl.stream;
+  Stream<bool> get bufferProtectionStream => _bufferProtectionCtrl.stream;
   Stream<Duration> get positionStream => _positionCtrl.stream;
   Stream<double> get volumeStream => _volumeCtrl.stream;
   Stream<int?> get widthStream => _widthCtrl.stream;
@@ -180,7 +187,8 @@ class AndroidExoPlayerController extends ChangeNotifier {
 
   Future<int?> initialize({
     required bool isLive,
-    required bool stableBuffer,
+    bool stableBuffer = false,
+    String? bufferProfile,
   }) async {
     if (_disposed) return null;
     await _eventSub?.cancel();
@@ -197,6 +205,8 @@ class AndroidExoPlayerController extends ChangeNotifier {
       <String, dynamic>{
         'isLive': isLive,
         'stableBuffer': stableBuffer,
+        'bufferProfile':
+            bufferProfile ?? (stableBuffer ? 'stable' : 'adaptive'),
       },
     );
     final rawId = res?['textureId'];
@@ -209,6 +219,7 @@ class AndroidExoPlayerController extends ChangeNotifier {
     required String url,
     Map<String, String>? headers,
     required bool isLive,
+    String? bufferProfile,
     int startPositionMs = 0,
     String? externalSubtitleUri,
     String? externalSubtitleLang,
@@ -218,15 +229,26 @@ class AndroidExoPlayerController extends ChangeNotifier {
     _height = null;
     _activeCueText = '';
     _completed = false;
+    _bufferProtectionActive = false;
+    _bufferProtectionTier = 0;
     await _methodChannel.invokeMethod<void>('open', <String, dynamic>{
       'url': url,
       'headers': headers,
       'isLive': isLive,
+      'bufferProfile': ?bufferProfile,
       'startPositionMs': startPositionMs,
       'externalSubtitleUri': ?externalSubtitleUri,
       'externalSubtitleLang': ?externalSubtitleLang,
     });
     if (!_disposed) notifyListeners();
+  }
+
+  Future<void> setBufferProfile(String bufferProfile) async {
+    if (_disposed) return;
+    await _methodChannel
+        .invokeMethod<void>('setBufferProfile', <String, dynamic>{
+      'bufferProfile': bufferProfile,
+    });
   }
 
   Future<void> play() async {
@@ -379,6 +401,20 @@ class AndroidExoPlayerController extends ChangeNotifier {
           notifyListeners();
         }
         break;
+      case 'bufferProtection':
+        final nextActive = raw['active'] == true;
+        final nextTier = (raw['tier'] as num?)?.toInt() ?? 0;
+        final changed = nextActive != _bufferProtectionActive ||
+            nextTier != _bufferProtectionTier;
+        _bufferProtectionActive = nextActive;
+        _bufferProtectionTier = nextTier;
+        if (changed) {
+          if (!_bufferProtectionCtrl.isClosed) {
+            _bufferProtectionCtrl.add(nextActive);
+          }
+          notifyListeners();
+        }
+        break;
       case 'error':
         final msg = '${raw['message'] ?? raw['codeName'] ?? 'ExoPlayer hatası'}';
         if (!_errorCtrl.isClosed) _errorCtrl.add(msg);
@@ -404,6 +440,7 @@ class AndroidExoPlayerController extends ChangeNotifier {
     await _volumeCtrl.close();
     await _widthCtrl.close();
     await _heightCtrl.close();
+    await _bufferProtectionCtrl.close();
     await _errorCtrl.close();
     super.dispose();
   }

@@ -15,6 +15,7 @@ import '../../services/playback_watchdog.dart';
 import '../../state/app_controller.dart';
 import '../screens/lan_remote_sheet.dart';
 import '../theme/aura_theme.dart';
+import 'live_quick_zap_drawer.dart';
 import 'next_episode_overlay.dart';
 import 'player_comfort_sheet.dart';
 import 'player_quality_sheet.dart';
@@ -52,6 +53,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   VideoController? _videoController;
   AndroidExoPlayerController? _exoController;
   late final PlaybackWatchdog _watchdog;
+  late final AdaptiveLiveBufferTracker _mpvAdaptiveBuffer;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
 
   StreamSubscription<Duration>? _posSub;
@@ -64,10 +66,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   StreamSubscription<Duration>? _exoPosSub;
   StreamSubscription<bool>? _exoPlayingSub;
   StreamSubscription<bool>? _exoBufferingSub;
+  StreamSubscription<bool>? _exoBufferProtSub;
   StreamSubscription<String>? _exoErrSub;
   StreamSubscription<int?>? _exoWidthSub;
   StreamSubscription<int?>? _exoHeightSub;
   Timer? _hideControlsTimer;
+  Timer? _lockIconHideTimer;
   Timer? _progressSaveTimer;
   Timer? _relayFollowTimer;
   Timer? _blackScreenTimer;
@@ -77,6 +81,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   final TextEditingController _channelSearchCtrl = TextEditingController();
 
   bool _controlsVisible = true;
+  bool _isScreenLocked = false;
+  bool _lockUnlockIconVisible = false;
   bool _isFullscreen = false;
   bool _channelDrawerOpen = false;
   bool _nextEpisodePromptVisible = false;
@@ -116,8 +122,42 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   String? _lastErrorDetail;
   String? _lastLogError;
   String? _playbackExhaustedError;
+  String _cachedAltChannelId = '';
+  int _cachedAltPoolSize = -1;
+  List<LiveChannelAlternative> _cachedAlternatives = const [];
 
   bool get _isAndroidPlatform => !kIsWeb && Platform.isAndroid;
+
+  bool get _isBufferProtectionActive =>
+      _currentItem.kind == MediaKind.live &&
+      (_isExoActive
+          ? (_exoController?.bufferProtectionActive ?? false)
+          : _mpvAdaptiveBuffer.isProtectionActive);
+
+  List<LiveChannelAlternative> get _liveChannelAlternatives {
+    if (_currentItem.kind != MediaKind.live) return const [];
+    final primaryPool = widget.controller.liveStreams;
+    final secondaryPool = widget.controller.secondaryLiveStreams;
+    final playlistPool = widget.livePlaylist ?? const <MediaItem>[];
+    final totalSize =
+        primaryPool.length + secondaryPool.length + playlistPool.length;
+    if (_cachedAltChannelId == _currentItem.id &&
+        _cachedAltPoolSize == totalSize) {
+      return _cachedAlternatives;
+    }
+    final combined = <MediaItem>[
+      ...primaryPool,
+      ...secondaryPool,
+      if (primaryPool.isEmpty) ...playlistPool,
+    ];
+    _cachedAltChannelId = _currentItem.id;
+    _cachedAltPoolSize = totalSize;
+    _cachedAlternatives = PlaybackWatchdog.findChannelQualityAlternatives(
+      _currentItem,
+      combined,
+    );
+    return _cachedAlternatives;
+  }
 
   bool get _shouldUseExoEngine =>
       _isAndroidPlatform &&
@@ -262,6 +302,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     final isLiveInitial = _currentItem.kind == MediaKind.live;
 
+    _mpvAdaptiveBuffer = AdaptiveLiveBufferTracker(
+      onApplyTier: (tier) async {
+        final mpv = _mpvPlayer;
+        if (mpv != null &&
+            !_isExoActive &&
+            _currentItem.kind == MediaKind.live) {
+          await PlayerComfortPrefs.applyMpvAdaptiveLiveTier(mpv, tier);
+        }
+        if (mounted) setState(() {});
+      },
+    );
+
     _watchdog = PlaybackWatchdog(
       stallThreshold: const Duration(seconds: 12),
       onReconnectUrl: (url) =>
@@ -326,8 +378,10 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _videoController = vc;
 
     _playingSub = player.stream.playing.listen(_handlePlayingChanged);
-    _bufferingSub =
-        player.stream.buffering.listen(_watchdog.onBufferingChanged);
+    _bufferingSub = player.stream.buffering.listen((buffering) {
+      _watchdog.onBufferingChanged(buffering);
+      _mpvAdaptiveBuffer.onBufferingChanged(buffering);
+    });
     _posSub = player.stream.position.listen(_handlePositionUpdate);
     _errSub = player.stream.error.listen(_handlePlayerError);
     _logSub = player.stream.log.listen(_handlePlayerLog);
@@ -346,6 +400,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _exoPlayingSub = exo.playingStream.listen(_handlePlayingChanged);
     _exoBufferingSub =
         exo.bufferingStream.listen(_watchdog.onBufferingChanged);
+    _exoBufferProtSub = exo.bufferProtectionStream.listen((_) {
+      if (mounted) setState(() {});
+    });
     _exoPosSub = exo.positionStream.listen(_handlePositionUpdate);
     _exoErrSub = exo.errorStream.listen(_handlePlayerError);
     _exoWidthSub = exo.widthStream.listen(_handleVideoWidthChanged);
@@ -353,6 +410,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await exo.initialize(
       isLive: isLive,
       stableBuffer: _comfortPrefs.liveBufferProfile == LiveBufferProfile.stable,
+      bufferProfile: _comfortPrefs.liveBufferProfile.name,
     );
     if (mounted) setState(() {});
   }
@@ -361,12 +419,14 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await _exoPosSub?.cancel();
     await _exoPlayingSub?.cancel();
     await _exoBufferingSub?.cancel();
+    await _exoBufferProtSub?.cancel();
     await _exoErrSub?.cancel();
     await _exoWidthSub?.cancel();
     await _exoHeightSub?.cancel();
     _exoPosSub = null;
     _exoPlayingSub = null;
     _exoBufferingSub = null;
+    _exoBufferProtSub = null;
     _exoErrSub = null;
     _exoWidthSub = null;
     _exoHeightSub = null;
@@ -485,6 +545,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   void _handleVideoWidthChanged(int? width) {
     if (width != null && width > 0) {
       _hasRenderedVideoFrame = true;
+      _mpvAdaptiveBuffer.onFirstFrameRendered();
       _liveFormatSwapTimer?.cancel();
       _blackScreenTimer?.cancel();
       if (mounted) {
@@ -798,6 +859,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         _isAndroidPlatform &&
             next.androidPlayerEngine != _comfortPrefs.androidPlayerEngine;
     final decoderChanged = next.decoderMode != _comfortPrefs.decoderMode;
+    final bufferProfileChanged =
+        next.liveBufferProfile != _comfortPrefs.liveBufferProfile;
     final liveFormatChanged =
         next.liveStreamFormat != _comfortPrefs.liveStreamFormat;
     final updated = (liveFormatChanged && _currentItem.kind == MediaKind.live)
@@ -853,14 +916,27 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       return;
     }
 
+    if (_isExoActive && bufferProfileChanged) {
+      await _exoController?.setBufferProfile(updated.liveBufferProfile.name);
+    }
+
     if (_mpvPlayer != null) {
+      final isLive = _currentItem.kind == MediaKind.live;
+      if (bufferProfileChanged) {
+        _mpvAdaptiveBuffer.reset(
+          enabled: isLive &&
+              !_isExoActive &&
+              updated.liveBufferProfile == LiveBufferProfile.adaptive,
+        );
+      }
       await updated.applyDecoderMode(
         _mpvPlayer!,
         overrideMode: _effectiveDecoderMode,
       );
       await updated.applyLiveBufferProfile(
         _mpvPlayer!,
-        isLive: _currentItem.kind == MediaKind.live,
+        isLive: isLive,
+        adaptiveTier: _mpvAdaptiveBuffer.currentTier,
       );
       await updated.applySubtitleAppearance(_mpvPlayer!);
       await updated.applyNightModeAudio(_mpvPlayer!);
@@ -1396,10 +1472,12 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           _pendingSeekSeconds = 0;
         }
         _hasOpenedAnyMedia = true;
+        _mpvAdaptiveBuffer.reset(enabled: false);
         await exo.open(
           url: cleanTarget,
           headers: mergedHeaders,
           isLive: isLive,
+          bufferProfile: _comfortPrefs.liveBufferProfile.name,
           startPositionMs: seekMs,
           externalSubtitleUri: initialSidecarUri,
           externalSubtitleLang: 'tr',
@@ -1423,6 +1501,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     _ensureMpvEngineCreated(isLiveInitial: isLive);
     final mpv = _mpvPlayer!;
+    _mpvAdaptiveBuffer.reset(
+      enabled: isLive &&
+          !isLocal &&
+          _comfortPrefs.liveBufferProfile == LiveBufferProfile.adaptive,
+    );
     await PlaybackWatchdog.applyNativeMpvNetworkProperties(
       mpv,
       mergedHeaders: mergedHeaders,
@@ -1430,7 +1513,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       isLive: isLive,
       userAgentOverride: _userAgentOverride,
     );
-    await _comfortPrefs.applyLiveBufferProfile(mpv, isLive: isLive);
+    await _comfortPrefs.applyLiveBufferProfile(
+      mpv,
+      isLive: isLive,
+      adaptiveTier: _mpvAdaptiveBuffer.currentTier,
+    );
 
     final extraHeaders = mpv.platform is NativePlayer
         ? PlaybackWatchdog.stripUserAgentHeader(mergedHeaders)
@@ -1481,17 +1568,65 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   void _scheduleControlsAutoHide() {
     _hideControlsTimer?.cancel();
+    if (_isScreenLocked) return;
     _hideControlsTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _activeIsPlaying && !_channelDrawerOpen) {
+      if (mounted &&
+          !_isScreenLocked &&
+          _activeIsPlaying &&
+          !_channelDrawerOpen) {
         setState(() => _controlsVisible = false);
       }
     });
   }
 
   void _showControlsTemporarily() {
+    if (_isScreenLocked) {
+      _revealLockedIconTemporarily();
+      return;
+    }
     if (!_controlsVisible) {
       setState(() => _controlsVisible = true);
     }
+    _scheduleControlsAutoHide();
+  }
+
+  void _engageScreenLock() {
+    _hideControlsTimer?.cancel();
+    _lockIconHideTimer?.cancel();
+    setState(() {
+      _isScreenLocked = true;
+      _controlsVisible = false;
+      _channelDrawerOpen = false;
+      _lockUnlockIconVisible = true;
+    });
+    _scheduleLockIconAutoHide();
+  }
+
+  void _revealLockedIconTemporarily() {
+    if (!_isScreenLocked) return;
+    _lockIconHideTimer?.cancel();
+    if (!_lockUnlockIconVisible) {
+      setState(() => _lockUnlockIconVisible = true);
+    }
+    _scheduleLockIconAutoHide();
+  }
+
+  void _scheduleLockIconAutoHide() {
+    _lockIconHideTimer?.cancel();
+    _lockIconHideTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (mounted && _isScreenLocked && _lockUnlockIconVisible) {
+        setState(() => _lockUnlockIconVisible = false);
+      }
+    });
+  }
+
+  void _unlockScreen() {
+    _lockIconHideTimer?.cancel();
+    setState(() {
+      _isScreenLocked = false;
+      _lockUnlockIconVisible = false;
+      _controlsVisible = true;
+    });
     _scheduleControlsAutoHide();
   }
 
@@ -1661,6 +1796,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       return KeyEventResult.ignored;
     }
 
+    if (_isScreenLocked) {
+      if (_lockUnlockIconVisible &&
+          (key == LogicalKeyboardKey.select ||
+              key == LogicalKeyboardKey.enter ||
+              key == LogicalKeyboardKey.numpadEnter ||
+              key == LogicalKeyboardKey.gameButtonA)) {
+        return KeyEventResult.ignored;
+      }
+      _revealLockedIconTemporarily();
+      return KeyEventResult.handled;
+    }
+
     _showControlsTemporarily();
 
     if (key == LogicalKeyboardKey.space ||
@@ -1759,6 +1906,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     widget.controller.lanRelay.stopHostingRelay();
     _persistCurrentProgress();
     _hideControlsTimer?.cancel();
+    _lockIconHideTimer?.cancel();
     _progressSaveTimer?.cancel();
     _relayFollowTimer?.cancel();
     _blackScreenTimer?.cancel();
@@ -1773,9 +1921,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _exoPosSub?.cancel();
     _exoPlayingSub?.cancel();
     _exoBufferingSub?.cancel();
+    _exoBufferProtSub?.cancel();
     _exoErrSub?.cancel();
     _exoWidthSub?.cancel();
     _exoHeightSub?.cancel();
+    _mpvAdaptiveBuffer.dispose();
     _watchdog.dispose();
     _channelSearchFocus.dispose();
     _channelSearchCtrl.dispose();
@@ -1894,11 +2044,23 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         autofocus: true,
         onKeyEvent: _handleKeyEvent,
         child: MouseRegion(
-          onHover: (_) => _showControlsTemporarily(),
+          onHover: (_) {
+            if (!_isScreenLocked) _showControlsTemporarily();
+          },
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onDoubleTap: _toggleFullscreen,
+            onDoubleTap: () {
+              if (_isScreenLocked) {
+                _revealLockedIconTemporarily();
+                return;
+              }
+              _toggleFullscreen();
+            },
             onTap: () {
+              if (_isScreenLocked) {
+                _revealLockedIconTemporarily();
+                return;
+              }
               setState(() => _controlsVisible = !_controlsVisible);
               if (_controlsVisible) _scheduleControlsAutoHide();
             },
@@ -1909,7 +2071,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                 ListenableBuilder(
                   listenable: _watchdog,
                   builder: (context, _) {
-                    if (!_watchdog.isReconnecting) {
+                    if (!_watchdog.isReconnecting || _isScreenLocked) {
                       return const SizedBox.shrink();
                     }
                     return ReconnectingStatusBadge(
@@ -1918,10 +2080,16 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                     );
                   },
                 ),
-                if (_controlsVisible) _buildOverlayHud(titleText),
+                if (_controlsVisible && !_isScreenLocked)
+                  _buildOverlayHud(titleText),
+                if (_isScreenLocked &&
+                    _lockUnlockIconVisible &&
+                    _playbackExhaustedError == null)
+                  ScreenUnlockCornerButton(onUnlock: _unlockScreen),
                 if (_playbackExhaustedError != null)
                   _buildPlaybackErrorOverlay(_playbackExhaustedError!),
-                if (_nextEpisodePromptVisible &&
+                if (!_isScreenLocked &&
+                    _nextEpisodePromptVisible &&
                     _nextEpisode != null &&
                     _currentItem.kind != MediaKind.live)
                   NextEpisodeCountdownOverlay(
@@ -1934,7 +2102,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                       });
                     },
                   ),
-                if (_channelDrawerOpen && _currentItem.kind == MediaKind.live)
+                if (!_isScreenLocked &&
+                    _channelDrawerOpen &&
+                    _currentItem.kind == MediaKind.live)
                   _buildLiveChannelDrawer(),
               ],
             ),
@@ -2070,6 +2240,34 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                     ),
                   ],
                 ),
+                if (_currentItem.kind == MediaKind.live &&
+                    _liveChannelAlternatives.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  const Text(
+                    'Aynı Kanalın Alternatif / Yedek Kaliteleri:',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: AuraColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: _liveChannelAlternatives.take(4).map((alt) {
+                      return ActionChip(
+                        avatar: const Icon(
+                          Icons.layers_rounded,
+                          size: 15,
+                          color: AuraColors.accentCyan,
+                        ),
+                        label: Text('${alt.qualityBadge} • ${alt.item.title}'),
+                        onPressed: () => _switchLiveChannel(alt.item),
+                      );
+                    }).toList(),
+                  ),
+                ],
               ],
             ),
           ),
@@ -2164,6 +2362,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                                   ),
                                 ),
                               ),
+                              if (_isBufferProtectionActive)
+                                const BufferProtectionBadge(),
                             ],
                           ),
                       ],
@@ -2290,13 +2490,6 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                       size: isNarrow ? 22 : 25,
                     ),
                   ),
-                  if (!isNarrow)
-                    IconButton(
-                      tooltip:
-                          'Ekran Oranı: ${_comfortPrefs.aspectMode.label} (A)',
-                      onPressed: _cycleAspectMode,
-                      icon: const Icon(Icons.aspect_ratio_rounded, size: 24),
-                    ),
                   IconButton(
                     visualDensity:
                         isNarrow ? VisualDensity.compact : VisualDensity.standard,
@@ -2307,24 +2500,45 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                       size: isNarrow ? 23 : 26,
                     ),
                   ),
-                  IconButton(
-                    visualDensity:
-                        isNarrow ? VisualDensity.compact : VisualDensity.standard,
-                    tooltip: _isFullscreen
-                        ? 'Tam Ekrandan Çık (Esc / F)'
-                        : 'Tam Ekran (F / Çift Tık)',
-                    onPressed: _toggleFullscreen,
-                    icon: Icon(
-                      _isFullscreen
-                          ? Icons.fullscreen_exit_rounded
-                          : Icons.fullscreen_rounded,
-                      size: isNarrow ? 24 : 28,
-                    ),
-                  ),
                 ],
               ),
             ),
-            const Spacer(),
+            // Merkez Oynatıcı Kontrol Grubu (Büyük yarı saydam dairesel butonlar)
+            Expanded(
+              child: Center(
+                child: _playbackExhaustedError == null
+                    ? PlayerCenterControlCluster(
+                        isLive: isLive,
+                        playingStream: _activePlayingStream,
+                        initialPlaying: _activeIsPlaying,
+                        onPlayPause: () {
+                          _activePlayOrPause();
+                          _showControlsTemporarily();
+                        },
+                        onSecondaryLeft: () {
+                          if (isLive) {
+                            _stepLiveChannel(-1);
+                          } else {
+                            _activeSeek(
+                              _activePosition - const Duration(seconds: 10),
+                            );
+                            _showControlsTemporarily();
+                          }
+                        },
+                        onSecondaryRight: () {
+                          if (isLive) {
+                            _stepLiveChannel(1);
+                          } else {
+                            _activeSeek(
+                              _activePosition + const Duration(seconds: 10),
+                            );
+                            _showControlsTemporarily();
+                          }
+                        },
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ),
             // Canlı TV EPG Kartı
             if (isLive && _liveEpg.isNotEmpty)
               Padding(
@@ -2348,9 +2562,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                   ),
                 ),
               ),
-            // Alt Oynatıcı Kontrolleri
+            // Sade Alt Oynatıcı Kontrolleri & Dizi Açılışlarında Yüzen İntro Atla
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 14),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -2364,138 +2578,139 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                             dur.inSeconds > 0 ? dur.inSeconds.toDouble() : 1.0;
                         final curSec =
                             pos.inSeconds.toDouble().clamp(0.0, maxSec);
-                        return Row(
+                        final isSeriesContent = _currentEpisode != null ||
+                            _currentItem.kind == MediaKind.series;
+                        final showFloatingIntroSkip = isSeriesContent &&
+                            dur.inSeconds > 180 &&
+                            pos.inSeconds >= 3 &&
+                            pos.inSeconds <= 210;
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            Text(
-                              _fmtDuration(pos),
-                              style: const TextStyle(fontSize: 12.5),
-                            ),
-                            Expanded(
-                              child: Slider(
-                                value: curSec,
-                                max: maxSec,
-                                activeColor: AuraColors.accent,
-                                inactiveColor:
-                                    Colors.white.withValues(alpha: 0.24),
-                                onChanged: (v) {
-                                  _activeSeek(Duration(seconds: v.round()));
-                                  _showControlsTemporarily();
-                                },
+                            if (showFloatingIntroSkip)
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(
+                                    bottom: 4,
+                                    right: 4,
+                                  ),
+                                  child: FilledButton.tonalIcon(
+                                    key: const ValueKey(
+                                      'player_floating_skip_intro_btn',
+                                    ),
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor:
+                                          Colors.black.withValues(alpha: 0.72),
+                                      side: BorderSide(
+                                        color: AuraColors.accentCyan
+                                            .withValues(alpha: 0.65),
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 6,
+                                      ),
+                                    ),
+                                    onPressed: _skipIntro,
+                                    icon: const Icon(
+                                      Icons.fast_forward_rounded,
+                                      size: 17,
+                                      color: AuraColors.accentCyan,
+                                    ),
+                                    label: const Text(
+                                      'İntro Atla (+85 sn)',
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ),
-                            ),
-                            Text(
-                              _fmtDuration(dur),
-                              style: const TextStyle(fontSize: 12.5),
+                            Row(
+                              children: [
+                                Text(
+                                  _fmtDuration(pos),
+                                  style: const TextStyle(fontSize: 12.5),
+                                ),
+                                Expanded(
+                                  child: Slider(
+                                    value: curSec,
+                                    max: maxSec,
+                                    activeColor: AuraColors.accent,
+                                    inactiveColor:
+                                        Colors.white.withValues(alpha: 0.24),
+                                    onChanged: (v) {
+                                      _activeSeek(Duration(seconds: v.round()));
+                                      _showControlsTemporarily();
+                                    },
+                                  ),
+                                ),
+                                Text(
+                                  _fmtDuration(dur),
+                                  style: const TextStyle(fontSize: 12.5),
+                                ),
+                              ],
                             ),
                           ],
                         );
                       },
                     ),
-                  Wrap(
-                    alignment: WrapAlignment.center,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 8,
-                    runSpacing: 8,
+                  Row(
                     children: [
                       if (isLive)
-                        FilledButton.tonalIcon(
-                          onPressed: () => _stepLiveChannel(-1),
-                          icon: const Icon(Icons.skip_previous_rounded),
-                          label: const Text('Önceki Kanal'),
+                        Expanded(
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              OutlinedButton.icon(
+                                onPressed: () {
+                                  setState(
+                                    () =>
+                                        _channelDrawerOpen = !_channelDrawerOpen,
+                                  );
+                                },
+                                icon: const Icon(
+                                  Icons.format_list_bulleted_rounded,
+                                  size: 17,
+                                ),
+                                label: const Text(
+                                  'Kanal Listesi',
+                                  style: TextStyle(fontSize: 12.5),
+                                ),
+                              ),
+                              if (_joinedRelay == null)
+                                OutlinedButton.icon(
+                                  onPressed: () {
+                                    final nextFmt =
+                                        _currentOpenedLiveFormat ==
+                                                LiveStreamFormat.ts
+                                            ? LiveStreamFormat.m3u8
+                                            : LiveStreamFormat.ts;
+                                    _selectManualLiveFormat(nextFmt);
+                                  },
+                                  icon: const Icon(
+                                    Icons.swap_horiz_rounded,
+                                    size: 17,
+                                  ),
+                                  label: Text(
+                                    'Format: ${_currentOpenedLiveFormat.shortLabel}',
+                                    style: const TextStyle(fontSize: 12.5),
+                                  ),
+                                ),
+                              if (_liveChannelAlternatives.isNotEmpty)
+                                ChannelAlternativesMenuButton(
+                                  alternatives: _liveChannelAlternatives,
+                                  onSelectAlternative: _switchLiveChannel,
+                                ),
+                            ],
+                          ),
                         )
                       else
-                        IconButton(
-                          iconSize: 32,
-                          tooltip: '10 sn geri',
-                          onPressed: () {
-                            _activeSeek(
-                              _activePosition - const Duration(seconds: 10),
-                            );
-                          },
-                          icon: const Icon(Icons.replay_10_rounded),
-                        ),
-                      const SizedBox(width: 8),
-                      StreamBuilder<bool>(
-                        stream: _activePlayingStream,
-                        builder: (context, snap) {
-                          final playing = snap.data ?? _activeIsPlaying;
-                          return FilledButton(
-                            style: FilledButton.styleFrom(
-                              shape: const CircleBorder(),
-                              padding: const EdgeInsets.all(14),
-                              backgroundColor: AuraColors.accent,
-                            ),
-                            onPressed: _activePlayOrPause,
-                            child: Icon(
-                              playing
-                                  ? Icons.pause_rounded
-                                  : Icons.play_arrow_rounded,
-                              size: 34,
-                              color: Colors.white,
-                            ),
-                          );
-                        },
-                      ),
-                      const SizedBox(width: 8),
-                      if (isLive) ...[
-                        FilledButton.tonalIcon(
-                          onPressed: () => _stepLiveChannel(1),
-                          icon: const Icon(Icons.skip_next_rounded),
-                          label: const Text('Sonraki Kanal'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: () {
-                            setState(
-                              () => _channelDrawerOpen = !_channelDrawerOpen,
-                            );
-                          },
-                          icon: const Icon(
-                            Icons.format_list_bulleted_rounded,
-                            size: 18,
-                          ),
-                          label: const Text('Kanal Listesi'),
-                        ),
-                        if (_joinedRelay == null)
-                          OutlinedButton.icon(
-                            onPressed: () {
-                              final nextFmt =
-                                  _currentOpenedLiveFormat ==
-                                          LiveStreamFormat.ts
-                                      ? LiveStreamFormat.m3u8
-                                      : LiveStreamFormat.ts;
-                              _selectManualLiveFormat(nextFmt);
-                            },
-                            icon: const Icon(
-                              Icons.swap_horiz_rounded,
-                              size: 18,
-                            ),
-                            label: Text(
-                              'Format: ${_currentOpenedLiveFormat.shortLabel}',
-                            ),
-                          ),
-                      ] else ...[
-                        IconButton(
-                          iconSize: 32,
-                          tooltip: '10 sn ileri',
-                          onPressed: () {
-                            _activeSeek(
-                              _activePosition + const Duration(seconds: 10),
-                            );
-                          },
-                          icon: const Icon(Icons.forward_10_rounded),
-                        ),
-                        FilledButton.tonalIcon(
-                          onPressed: _skipIntro,
-                          icon: const Icon(
-                            Icons.fast_forward_rounded,
-                            size: 18,
-                          ),
-                          label: Text(
-                            isNarrow ? '+85 sn' : 'İntro Atla (+85 sn)',
-                          ),
-                        ),
-                      ],
-                      const SizedBox(width: 24),
+                        const Spacer(),
                       StreamBuilder<double>(
                         stream: _activeVolumeStream,
                         builder: (context, snap) {
@@ -2504,50 +2719,62 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: vol <= 0.5 ? 'Sesi Aç' : 'Sessize Al',
                                 icon: Icon(
                                   vol <= 0.5
                                       ? Icons.volume_off_rounded
                                       : Icons.volume_up_rounded,
+                                  size: 22,
                                 ),
                                 onPressed: () {
                                   _activeSetVolume(vol > 0 ? 0.0 : 100.0);
                                 },
                               ),
-                              SizedBox(
-                                width: 100,
-                                child: Slider(
-                                  value: vol.clamp(0.0, 100.0),
-                                  max: 100.0,
-                                  onChanged: _activeSetVolume,
+                              if (!isNarrow)
+                                SizedBox(
+                                  width: 92,
+                                  child: Slider(
+                                    value: vol.clamp(0.0, 100.0),
+                                    max: 100.0,
+                                    onChanged: _activeSetVolume,
+                                  ),
                                 ),
-                              ),
                             ],
                           );
                         },
                       ),
-                          const SizedBox(width: 8),
-                          OutlinedButton.icon(
-                            onPressed: _cycleAspectMode,
-                            icon: const Icon(
-                              Icons.aspect_ratio_rounded,
-                              size: 18,
-                            ),
-                            label: Text(_comfortPrefs.aspectMode.label),
-                          ),
-                          const SizedBox(width: 4),
-                          FilledButton.tonalIcon(
-                            onPressed: _toggleFullscreen,
-                            icon: Icon(
-                              _isFullscreen
-                                  ? Icons.fullscreen_exit_rounded
-                                  : Icons.fullscreen_rounded,
-                            ),
-                            label: Text(
-                              _isFullscreen ? 'Pencereye Dön' : 'Tam Ekran',
-                            ),
-                          ),
-                        ],
+                      IconButton(
+                        key: const ValueKey('player_aspect_icon_btn'),
+                        visualDensity: VisualDensity.compact,
+                        tooltip:
+                            'Ekran Oranı: ${_comfortPrefs.aspectMode.label} (A)',
+                        onPressed: _cycleAspectMode,
+                        icon: const Icon(Icons.aspect_ratio_rounded, size: 22),
                       ),
+                      IconButton(
+                        key: const ValueKey('player_screen_lock_btn'),
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Ekranı Kilitle',
+                        onPressed: _engageScreenLock,
+                        icon: const Icon(Icons.lock_outline_rounded, size: 22),
+                      ),
+                      IconButton(
+                        key: const ValueKey('player_fullscreen_icon_btn'),
+                        visualDensity: VisualDensity.compact,
+                        tooltip: _isFullscreen
+                            ? 'Tam Ekrandan Çık (Esc / F)'
+                            : 'Tam Ekran (F / Çift Tık)',
+                        onPressed: _toggleFullscreen,
+                        icon: Icon(
+                          _isFullscreen
+                              ? Icons.fullscreen_exit_rounded
+                              : Icons.fullscreen_rounded,
+                          size: 24,
+                        ),
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -2571,269 +2798,22 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
             )
             .toList();
 
-    final validCatValues = <String>{
-      '__CURRENT__',
-      '__ALL__',
-      for (final f in folders) f.id,
-    };
-    final dropdownVal = validCatValues.contains(_drawerCategoryId)
-        ? _drawerCategoryId
-        : '__CURRENT__';
-
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    final panelWidth = screenWidth < 460 ? screenWidth * 0.88 : 380.0;
-
-    return Align(
-      alignment: Alignment.centerRight,
-      child: GestureDetector(
-        onTap: () {}, // Arka plan tıklamasının paneli yanlışlıkla kapatmasını önler
-        child: Container(
-          width: panelWidth,
-          height: double.infinity,
-          decoration: BoxDecoration(
-            color: AuraColors.bgSurface.withValues(alpha: 0.95),
-            border: const Border(
-              left: BorderSide(color: Colors.white12, width: 1),
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.65),
-                blurRadius: 24,
-              ),
-            ],
-          ),
-          child: SafeArea(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 10, 8),
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.live_tv_rounded,
-                        color: AuraColors.accentCyan,
-                        size: 22,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'Hızlı Kanal Değiştir (${filtered.length})',
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Listeyi Kapat (Esc)',
-                        onPressed: () =>
-                            setState(() => _channelDrawerOpen = false),
-                        icon: const Icon(Icons.close_rounded),
-                      ),
-                    ],
-                  ),
-                ),
-                if (folders.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      decoration: BoxDecoration(
-                        color: AuraColors.bgElevated,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: DropdownButtonHideUnderline(
-                        child: DropdownButton<String>(
-                          value: dropdownVal,
-                          isExpanded: true,
-                          dropdownColor: AuraColors.bgElevated,
-                          items: [
-                            const DropdownMenuItem(
-                              value: '__CURRENT__',
-                              child: Text(
-                                'Klasör: Aktif Klasör',
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            const DropdownMenuItem(
-                              value: '__ALL__',
-                              child: Text(
-                                'Klasör: Tüm Kanallar',
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            ...folders.map(
-                              (f) => DropdownMenuItem(
-                                value: f.id,
-                                child: Text(
-                                  f.cleanFolderName,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 13.5),
-                                ),
-                              ),
-                            ),
-                          ],
-                          onChanged: (val) {
-                            if (val == null) return;
-                            setState(() => _drawerCategoryId = val);
-                          },
-                        ),
-                      ),
-                    ),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
-                  child: SizedBox(
-                    height: 40,
-                    child: TextField(
-                      controller: _channelSearchCtrl,
-                      focusNode: _channelSearchFocus,
-                      decoration: InputDecoration(
-                        prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                        hintText: 'Kanal ara...',
-                        contentPadding:
-                            const EdgeInsets.symmetric(horizontal: 10),
-                        suffixIcon: _channelSearchQuery.isNotEmpty
-                            ? IconButton(
-                                icon: const Icon(Icons.clear_rounded, size: 16),
-                                onPressed: () {
-                                  _channelSearchCtrl.clear();
-                                  setState(() => _channelSearchQuery = '');
-                                },
-                              )
-                            : null,
-                      ),
-                      onChanged: (v) => setState(() => _channelSearchQuery = v),
-                    ),
-                  ),
-                ),
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-                  child: Text(
-                    'İpucu: Yukarı/Aşağı ok veya Kanal +/- tuşlarıyla da anında kanal değiştirebilirsiniz.',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: AuraColors.textSecondary,
-                    ),
-                  ),
-                ),
-                const Divider(height: 12, color: Colors.white10),
-                Expanded(
-                  child: filtered.isEmpty
-                      ? const Center(
-                          child: Text(
-                            'Eşleşen kanal bulunamadı.',
-                            style: TextStyle(color: AuraColors.textSecondary),
-                          ),
-                        )
-                      : ListView.builder(
-                          itemCount: filtered.length,
-                          itemBuilder: (context, idx) {
-                            final ch = filtered[idx];
-                            final isCurrent = ch.id == _currentItem.id;
-                            return InkWell(
-                              onTap: () => _switchLiveChannel(ch),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 10,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: isCurrent
-                                      ? AuraColors.accent
-                                          .withValues(alpha: 0.22)
-                                      : Colors.transparent,
-                                  border: Border(
-                                    left: BorderSide(
-                                      color: isCurrent
-                                          ? AuraColors.accentCyan
-                                          : Colors.transparent,
-                                      width: 3.5,
-                                    ),
-                                  ),
-                                ),
-                                child: Row(
-                                  children: [
-                                    SizedBox(
-                                      width: 30,
-                                      child: Text(
-                                        '${idx + 1}',
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w700,
-                                          color: isCurrent
-                                              ? AuraColors.accentCyan
-                                              : AuraColors.textSecondary,
-                                        ),
-                                      ),
-                                    ),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            ch.title,
-                                            maxLines: 2,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 13.5,
-                                              fontWeight: isCurrent
-                                                  ? FontWeight.w800
-                                                  : FontWeight.w500,
-                                              color: isCurrent
-                                                  ? Colors.white
-                                                  : AuraColors.textPrimary,
-                                            ),
-                                          ),
-                                          if (ch.categoryName.isNotEmpty)
-                                            Text(
-                                              ch.categoryName,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontSize: 11,
-                                                color: AuraColors.textSecondary,
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                    if (isCurrent)
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 7,
-                                          vertical: 3,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: AuraColors.danger,
-                                          borderRadius:
-                                              BorderRadius.circular(6),
-                                        ),
-                                        child: const Text(
-                                          'AÇIK',
-                                          style: TextStyle(
-                                            fontSize: 10,
-                                            fontWeight: FontWeight.w800,
-                                            color: Colors.white,
-                                          ),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
+    return LiveQuickZapDrawer(
+      folders: folders,
+      filteredChannels: filtered,
+      currentChannelId: _currentItem.id,
+      selectedCategoryId: _drawerCategoryId,
+      searchController: _channelSearchCtrl,
+      searchFocusNode: _channelSearchFocus,
+      searchQuery: _channelSearchQuery,
+      onCategoryChanged: (val) => setState(() => _drawerCategoryId = val),
+      onSearchChanged: (v) => setState(() => _channelSearchQuery = v),
+      onClearSearch: () {
+        _channelSearchCtrl.clear();
+        setState(() => _channelSearchQuery = '');
+      },
+      onSelectChannel: _switchLiveChannel,
+      onClose: () => setState(() => _channelDrawerOpen = false),
     );
   }
 

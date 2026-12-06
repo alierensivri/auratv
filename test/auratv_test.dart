@@ -21,6 +21,7 @@ import 'package:auratv/src/services/webdav_client.dart';
 import 'package:auratv/src/services/xtream_client.dart';
 import 'package:auratv/src/state/app_controller.dart';
 import 'package:auratv/src/storage/secure_vault.dart';
+import 'package:auratv/src/ui/player/live_quick_zap_drawer.dart';
 import 'package:auratv/src/ui/player/next_episode_overlay.dart';
 import 'package:auratv/src/ui/theme/aura_theme.dart';
 import 'package:auratv/src/ui/widgets/aura_search_field.dart';
@@ -3169,8 +3170,10 @@ http://panel.example.com:8080/movie/ali/sifre/999.mkv
       isWindowsOverride: true,
     );
     expect(winProps['hls-bitrate'], 'max');
-    expect(winProps['demuxer-lavf-probesize'], '16000000');
-    expect(winProps['demuxer-lavf-analyzeduration'], '6.0');
+    expect(winProps['cache-secs'], '3');
+    expect(winProps['demuxer-readahead-secs'], '1.5');
+    expect(winProps['demuxer-lavf-probesize'], '5000000');
+    expect(winProps['demuxer-lavf-analyzeduration'], '2.5');
     expect(winProps['hwdec'], 'auto-safe');
     expect(winProps['deinterlace'], 'auto');
     expect(winProps['scale'], 'spline36');
@@ -3359,5 +3362,226 @@ http://panel.example.com:8080/movie/ali/sifre/999.mkv
       messenger.setMockStreamHandler(exoEvents, null);
     }
     expect(recordedCalls.last.method, 'dispose');
+  });
+
+  test(
+      'Adaptif canlı yayın tamponu (Koruma Aktif + kademeli düşüş) ve kanal alternatifleri eşleştiricisi doğru çalışır',
+      () async {
+    // 1) Varsayılan canlı tampon profili Otomatik (Adaptif) olmalı
+    final vault = SecureVault(supportDirectory: tempDir);
+    final defPrefs = await PlayerComfortPrefs.load(vault);
+    expect(defPrefs.liveBufferProfile, LiveBufferProfile.adaptive);
+    expect(LiveBufferProfile.adaptive.label, 'Otomatik (Adaptif)');
+    expect(LiveBufferProfile.stable.label, 'Büyük Tampon');
+
+    // 2) AdaptiveLiveBufferTracker: 60 sn içinde 2+ buffering -> Koruma Aktif (kademe artışı),
+    // kesintisiz akışta kademeli geri düşüş -> Koruma kapanır
+    var now = DateTime.utc(2026, 12, 6, 13, 0, 0);
+    final appliedTiers = <int>[];
+    final tracker = AdaptiveLiveBufferTracker(
+      stallWindow: const Duration(seconds: 60),
+      smoothStepDownInterval: const Duration(milliseconds: 35),
+      clock: () => now,
+      onApplyTier: (tier) async => appliedTiers.add(tier),
+    );
+    try {
+      tracker.reset(enabled: true);
+      expect(tracker.isProtectionActive, isFalse);
+
+      // İlk kare gelmeden önceki başlangıç tamponlaması kademe yükseltmemeli
+      tracker.onBufferingChanged(true);
+      tracker.onBufferingChanged(false);
+      expect(tracker.currentTier, 0);
+
+      tracker.onFirstFrameRendered();
+      tracker.onBufferingChanged(true);
+      tracker.onBufferingChanged(false);
+      expect(tracker.isProtectionActive, isFalse);
+
+      now = now.add(const Duration(seconds: 15));
+      tracker.onBufferingChanged(true);
+      tracker.onBufferingChanged(false);
+      expect(tracker.currentTier, 1);
+      expect(tracker.isProtectionActive, isTrue);
+      expect(appliedTiers, [1]);
+
+      // Kesintisiz akış süresi dolunca kademe 0'a inmeli ve Koruma Aktif kapanmalı
+      await Future<void>.delayed(const Duration(milliseconds: 65));
+      expect(tracker.currentTier, 0);
+      expect(tracker.isProtectionActive, isFalse);
+      expect(appliedTiers, [1, 0]);
+    } finally {
+      tracker.dispose();
+    }
+
+    // 3) Aynı kanalın alternatif/yedek kaliteleri (BEIN / BIEN yazım farkı dahil; kanal no ve alt kuşak karışmadan)
+    const currentUhd = MediaItem(
+      id: '101',
+      title: 'TR: BEIN SPORTS 1 UHD 4K',
+      kind: MediaKind.live,
+      categoryId: '1',
+      directStreamUrl: 'http://panel.example.com:8080/live/u/p/101.ts',
+    );
+    const pool = [
+      currentUhd,
+      MediaItem(
+        id: '102',
+        title: 'TR: BIEN SPORTS 1 FHD HEVC',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/102.ts',
+      ),
+      MediaItem(
+        id: '103',
+        title: 'TR: BEIN SPORT 1 HD',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/103.ts',
+      ),
+      MediaItem(
+        id: '104',
+        title: 'TR: BEIN SPORTS 1 YEDEK',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/104.ts',
+      ),
+      MediaItem(
+        id: '201',
+        title: 'TR: BEIN SPORTS 2 FHD',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/201.ts',
+      ),
+      MediaItem(
+        id: '202',
+        title: 'TR: BEIN SPORTS MAX 1 HD',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/202.ts',
+      ),
+      MediaItem(
+        id: '203',
+        title: 'TR: BEIN SPORTS HABER HD',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/203.ts',
+      ),
+    ];
+
+    final alts =
+        PlaybackWatchdog.findChannelQualityAlternatives(currentUhd, pool);
+    expect(alts.map((a) => a.item.id).toList(), ['102', '103', '104']);
+    expect(alts.first.qualityBadge, 'FHD HEVC');
+    expect(alts.last.qualityBadge, contains('Yedek'));
+  });
+
+  testWidgets(
+      'LiveQuickZapDrawer kaydırınca üst başlık/arama bloğunu gizler; merkez kontroller, Koruma Aktif ve Kilit Aç çalışır',
+      (tester) async {
+    final searchCtrl = TextEditingController();
+    final searchFocus = FocusNode();
+    var unlocked = false;
+    var playPaused = false;
+    MediaItem? selectedChannel;
+
+    final channels = List<MediaItem>.generate(
+      30,
+      (i) => MediaItem(
+        id: 'ch_${i + 1}',
+        title: 'KANAL ${i + 1} FHD',
+        kind: MediaKind.live,
+        categoryId: 'cat_1',
+        categoryName: 'TR: ULUSAL',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/${i + 1}.ts',
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Stack(
+            children: [
+              const Align(
+                alignment: Alignment.topLeft,
+                child: BufferProtectionBadge(),
+              ),
+              Center(
+                child: PlayerCenterControlCluster(
+                  isLive: true,
+                  playingStream: const Stream<bool>.empty(),
+                  initialPlaying: true,
+                  onPlayPause: () => playPaused = true,
+                  onSecondaryLeft: () {},
+                  onSecondaryRight: () {},
+                ),
+              ),
+              ScreenUnlockCornerButton(
+                onUnlock: () => unlocked = true,
+              ),
+              LiveQuickZapDrawer(
+                folders: const [
+                  MediaCategory(
+                    id: 'cat_1',
+                    name: 'TR: ULUSAL',
+                    kind: MediaKind.live,
+                  ),
+                ],
+                filteredChannels: channels,
+                currentChannelId: 'ch_1',
+                selectedCategoryId: '__CURRENT__',
+                searchController: searchCtrl,
+                searchFocusNode: searchFocus,
+                searchQuery: '',
+                onCategoryChanged: (_) {},
+                onSearchChanged: (_) {},
+                onClearSearch: () {},
+                onSelectChannel: (ch) => selectedChannel = ch,
+                onClose: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Koruma Aktif'), findsOneWidget);
+    expect(find.text('Kilit Aç'), findsOneWidget);
+    expect(find.text('Hızlı Kanal Değiştir (30)'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('quick_zap_custom_scroll_view')),
+      findsOneWidget,
+    );
+
+    // Kaydırma öncesi üst başlık görünür olmalı; CustomScrollView aşağı kaydırıldığında
+    // SliverToBoxAdapter içindeki başlık ve arama kutusu yukarı çıkıp ekrandan kaybolmalı!
+    await tester.drag(
+      find.byKey(const ValueKey('quick_zap_custom_scroll_view')),
+      const Offset(0, -520),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Hızlı Kanal Değiştir (30)'), findsNothing);
+    expect(find.text('KANAL 15 FHD'), findsOneWidget);
+
+    await tester.tap(find.text('KANAL 15 FHD'));
+    await tester.pump();
+    expect(selectedChannel?.id, 'ch_15');
+
+    // Tekrar yukarı kaydırıldığında üst başlık geri gelmeli
+    await tester.drag(
+      find.byKey(const ValueKey('quick_zap_custom_scroll_view')),
+      const Offset(0, 600),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Hızlı Kanal Değiştir (30)'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('player_center_play_pause_btn')));
+    await tester.tap(find.byKey(const ValueKey('player_screen_unlock_btn')));
+    await tester.pump();
+    expect(playPaused, isTrue);
+    expect(unlocked, isTrue);
+
+    searchFocus.dispose();
+    searchCtrl.dispose();
   });
 }
