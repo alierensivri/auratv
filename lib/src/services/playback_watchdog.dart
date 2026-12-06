@@ -506,11 +506,16 @@ class PlayerComfortPrefs {
   }
 }
 
-/// Canlı yayın ve ağ akışları için donma bekçisi, kademeli yeniden bağlanma (`2s`, `4s`, `8s`)
-/// ve yedek M3U (`sec_N`) otomatik kanal geçişi yöneticisi.
+/// Canlı yayın ve ağ akışları için donma bekçisi, hızlı sessiz yeniden bağlanma
+/// (`500 ms -> 1200 ms -> 2500 ms`) ve yedek M3U (`sec_N`) otomatik kanal geçişi yöneticisi.
 class PlaybackWatchdog extends ChangeNotifier {
   static const String defaultUserAgent = 'VLC/3.0.20';
   static const String fallbackIptvUserAgent = 'IPTVSmartersPro';
+  static const List<Duration> defaultFastLiveRetryDelays = <Duration>[
+    Duration(milliseconds: 500),
+    Duration(milliseconds: 1200),
+    Duration(milliseconds: 2500),
+  ];
 
   /// `media_kit` varsayılan `protocol_whitelist` ve `allowed_extensions=ALL` listesini korur;
   /// silinirse yerel/uzak `.m3u8` ve yönlendirmeli segmentler `libmpv` tarafından engellenir.
@@ -536,6 +541,7 @@ class PlaybackWatchdog extends ChangeNotifier {
   final MediaItem? Function()? onFindBackupChannel;
   final Future<void> Function(MediaItem backupChannel)? onSwitchToBackupChannel;
   final void Function(String message)? onNotifyUser;
+  final VoidCallback? onReconnectAttempted;
   final void Function()? onExhausted;
 
   Timer? _pollTimer;
@@ -556,6 +562,7 @@ class PlaybackWatchdog extends ChangeNotifier {
   bool _disposed = false;
 
   int _attempt = 0;
+  int _consecutiveReconnects = 0;
   Duration _lastPosition = Duration.zero;
   DateTime _lastProgressAt = DateTime.now();
   String? _statusMessage;
@@ -568,20 +575,18 @@ class PlaybackWatchdog extends ChangeNotifier {
     this.onFindBackupChannel,
     this.onSwitchToBackupChannel,
     this.onNotifyUser,
+    this.onReconnectAttempted,
     this.onExhausted,
     this.stallThreshold = const Duration(seconds: 6),
     this.pollInterval = const Duration(seconds: 1),
-    this.retryDelays = const [
-      Duration(seconds: 2),
-      Duration(seconds: 4),
-      Duration(seconds: 8),
-    ],
+    this.retryDelays = defaultFastLiveRetryDelays,
     DateTime Function()? clock,
   }) : _now = clock ?? DateTime.now;
 
   bool get isReconnecting => _isReconnecting;
   int get attemptNumber => _attempt;
   int get maxAttempts => retryDelays.length;
+  int get consecutiveReconnects => _consecutiveReconnects;
   String? get statusMessage => _statusMessage;
   bool get triedTsFallback => _triedTsFallback;
   bool get triedUaFallback => _triedUaFallback;
@@ -593,6 +598,7 @@ class PlaybackWatchdog extends ChangeNotifier {
     required bool isLive,
     bool isLocal = false,
     bool initialTriedTsFallback = false,
+    bool preserveReconnectCounter = false,
   }) {
     if (_disposed) return;
     _sessionToken++;
@@ -613,6 +619,9 @@ class PlaybackWatchdog extends ChangeNotifier {
     _usedBackupChannel = false;
     _handlingFailure = false;
     _attempt = 0;
+    if (!preserveReconnectCounter) {
+      _consecutiveReconnects = 0;
+    }
     _lastPosition = Duration.zero;
     _lastProgressAt = _now();
     _statusMessage = null;
@@ -623,6 +632,12 @@ class PlaybackWatchdog extends ChangeNotifier {
       _pollTimer = Timer.periodic(pollInterval, _checkStall);
     }
     notifyListeners();
+  }
+
+  void resetConsecutiveReconnects() {
+    if (_consecutiveReconnects == 0) return;
+    _consecutiveReconnects = 0;
+    if (!_disposed) notifyListeners();
   }
 
   void stopMonitoring() {
@@ -695,27 +710,102 @@ class PlaybackWatchdog extends ChangeNotifier {
     }
   }
 
+  bool _tryScheduleFastSilentRetry(int token) {
+    if (_attempt >= retryDelays.length) return false;
+    final delay = retryDelays[_attempt];
+    _attempt += 1;
+    _consecutiveReconnects += 1;
+    _isReconnecting = true;
+    _statusMessage = 'Yeniden bağlanıyor... ($_attempt/${retryDelays.length})';
+    onReconnectAttempted?.call();
+    notifyListeners();
+
+    _retryTimer = Timer(delay, () {
+      if (_disposed || token != _sessionToken) return;
+      _retryTimer = null;
+      _lastProgressAt = _now();
+      unawaited(() async {
+        try {
+          await onReconnectUrl(_activeUrl);
+        } catch (_) {
+          if (!_disposed && token == _sessionToken) {
+            _handlingFailure = false;
+            _handleFailure();
+            return;
+          }
+        }
+        if (!_disposed && token == _sessionToken) {
+          _handlingFailure = false;
+        }
+      }());
+    });
+    return true;
+  }
+
+  bool _tryAlternateLiveFormatOnce(int token) {
+    if (!_isLive || _triedTsFallback) return false;
+    final altUrl =
+        onBuildTsFallbackUrl?.call() ?? buildAlternateLiveFormatUrl(_activeUrl);
+    if (altUrl == null || altUrl.isEmpty || altUrl == _activeUrl) {
+      return false;
+    }
+    _triedTsFallback = true;
+    _activeUrl = altUrl;
+    _consecutiveReconnects += 1;
+    _isReconnecting = true;
+    _statusMessage = altUrl.toLowerCase().contains('.m3u8')
+        ? 'Yeniden bağlanıyor... (HLS yedek)'
+        : 'Yeniden bağlanıyor... (MPEG-TS yedek)';
+    _lastProgressAt = _now();
+    onReconnectAttempted?.call();
+    notifyListeners();
+    unawaited(() async {
+      try {
+        await onReconnectUrl(altUrl);
+      } catch (_) {
+        if (!_disposed && token == _sessionToken) {
+          _handlingFailure = false;
+          _handleFailure();
+          return;
+        }
+      }
+      if (!_disposed && token == _sessionToken) {
+        _handlingFailure = false;
+      }
+    }());
+    return true;
+  }
+
   void _handleFailure() {
     if (_disposed || _handlingFailure) return;
     _handlingFailure = true;
     final token = _sessionToken;
 
-    // 1) Canlı TV .ts <-> .m3u8 (veya uzantısız -> .m3u8) tek seferlik hızlı yedeği
-    if (_isLive && !_triedTsFallback) {
-      final altUrl =
-          onBuildTsFallbackUrl?.call() ?? buildAlternateLiveFormatUrl(_activeUrl);
-      if (altUrl != null && altUrl.isNotEmpty && altUrl != _activeUrl) {
-        _triedTsFallback = true;
-        _activeUrl = altUrl;
+    // Canlı akış zaten görüntü/ilerleme üretmişse kopma anında format değiştirmeden önce
+    // mevcut çalışan akışı kısa artan aralıklarla (500 ms -> 1200 ms -> 2500 ms) sessizce tazele.
+    if (_isLive && _hasProgressedOnce) {
+      if (_tryScheduleFastSilentRetry(token)) return;
+      if (_tryAlternateLiveFormatOnce(token)) return;
+    } else {
+      // İlk açılışta kare alınamadıysa önce karşı canlı formatı (.ts <-> .m3u8),
+      // ardından hızlı sessiz tazeleme denemelerini (500 ms -> 1200 ms -> 2500 ms) çalıştır.
+      if (_tryAlternateLiveFormatOnce(token)) return;
+
+      // Kullanıcı özel bir UA sabitlemediyse ve sunucu HTTP 403/458/401 veya boş yanıt
+      // döndürdüyse tek seferlik alternatif oynatıcı kimliğiyle (IPTVSmartersPro) tekrar dene.
+      if (!_triedUaFallback &&
+          onReconnectWithUserAgent != null &&
+          (shouldTryUserAgentFallback?.call() ?? false)) {
+        _triedUaFallback = true;
+        _consecutiveReconnects += 1;
         _isReconnecting = true;
-        _statusMessage = altUrl.toLowerCase().contains('.m3u8')
-            ? 'Yeniden bağlanıyor... (HLS yedek)'
-            : 'Yeniden bağlanıyor... (MPEG-TS yedek)';
+        _statusMessage = 'Yeniden bağlanıyor... (Alternatif oynatıcı kimliği)';
         _lastProgressAt = _now();
+        onReconnectAttempted?.call();
         notifyListeners();
         unawaited(() async {
           try {
-            await onReconnectUrl(altUrl);
+            await onReconnectWithUserAgent!(_activeUrl, fallbackIptvUserAgent);
           } catch (_) {
             if (!_disposed && token == _sessionToken) {
               _handlingFailure = false;
@@ -729,66 +819,11 @@ class PlaybackWatchdog extends ChangeNotifier {
         }());
         return;
       }
+
+      if (_tryScheduleFastSilentRetry(token)) return;
     }
 
-    // 1.b) Kullanıcı özel bir UA sabitlemediyse ve sunucu HTTP 403/458/401 veya boş yanıt
-    // döndürdüyse tek seferlik alternatif oynatıcı kimliğiyle (IPTVSmartersPro) tekrar dene
-    if (!_triedUaFallback &&
-        onReconnectWithUserAgent != null &&
-        (shouldTryUserAgentFallback?.call() ?? false)) {
-      _triedUaFallback = true;
-      _isReconnecting = true;
-      _statusMessage = 'Yeniden bağlanıyor... (Alternatif oynatıcı kimliği)';
-      _lastProgressAt = _now();
-      notifyListeners();
-      unawaited(() async {
-        try {
-          await onReconnectWithUserAgent!(_activeUrl, fallbackIptvUserAgent);
-        } catch (_) {
-          if (!_disposed && token == _sessionToken) {
-            _handlingFailure = false;
-            _handleFailure();
-            return;
-          }
-        }
-        if (!_disposed && token == _sessionToken) {
-          _handlingFailure = false;
-        }
-      }());
-      return;
-    }
-
-    // 2) Kademeli bekleme (2s, 4s, 8s — en fazla 3 deneme)
-    if (_attempt < retryDelays.length) {
-      final delay = retryDelays[_attempt];
-      _attempt += 1;
-      _isReconnecting = true;
-      _statusMessage = 'Yeniden bağlanıyor... ($_attempt/${retryDelays.length})';
-      notifyListeners();
-
-      _retryTimer = Timer(delay, () {
-        if (_disposed || token != _sessionToken) return;
-        _retryTimer = null;
-        _lastProgressAt = _now();
-        unawaited(() async {
-          try {
-            await onReconnectUrl(_activeUrl);
-          } catch (_) {
-            if (!_disposed && token == _sessionToken) {
-              _handlingFailure = false;
-              _handleFailure();
-              return;
-            }
-          }
-          if (!_disposed && token == _sessionToken) {
-            _handlingFailure = false;
-          }
-        }());
-      });
-      return;
-    }
-
-    // 3) Ana hat tüm denemelerde başarısızsa yedek M3U (sec_N) kanalına otomatik düş
+    // 3) Ana hat tüm sessiz denemelerde başarısızsa yedek M3U (sec_N) kanalına otomatik düş
     if (_isLive && !_usedBackupChannel) {
       final backup = onFindBackupChannel?.call();
       if (backup != null &&
@@ -810,14 +845,13 @@ class PlaybackWatchdog extends ChangeNotifier {
       }
     }
 
-    // 4) Tüm kurtarma yolları tükendi
+    // 4) Tüm sessiz kurtarma yolları tükendi -> yalnızca bu noktada hata ekranını göster
     _isReconnecting = false;
     _statusMessage = null;
     _pollTimer?.cancel();
     _pollTimer = null;
     _handlingFailure = false;
     notifyListeners();
-    onNotifyUser?.call('Yayın bağlantısı yeniden kurulamadı.');
     onExhausted?.call();
   }
 
@@ -1740,6 +1774,114 @@ class PlaybackWatchdog extends ChangeNotifier {
         : matches;
   }
 
+  /// Canlı yayında HUD içinde "Canlıya Atla" butonunun gösterilip gösterilmeyeceğini belirler:
+  /// Canlı uçtan > 12 sn geri kalındığında VEYA art arda >= 2 yeniden bağlanma sonrasında `true` döner.
+  static bool shouldShowJumpToLiveEdge({
+    required bool isLive,
+    required Duration liveOffset,
+    required Duration accumulatedStallLag,
+    required int consecutiveReconnects,
+    Duration threshold = const Duration(seconds: 12),
+  }) {
+    if (!isLive) return false;
+    if (consecutiveReconnects >= 2) return true;
+    return liveOffset > threshold || accumulatedStallLag > threshold;
+  }
+
+  /// Hata veya log metninde doğrudan yedek akış önerisini tetikleyen HTTP `502` / `503` / `404`
+  /// yanıtı olup olmadığını URL içindeki akış numaralarından (`1404.ts` vb.) etkilenmeden algılar.
+  static bool isImmediateFailoverHttpError(String? rawErrorOrLog) {
+    if (rawErrorOrLog == null || rawErrorOrLog.trim().isEmpty) return false;
+    final stripped = rawErrorOrLog
+        .replaceAll(RegExp(r'https?://\S+', caseSensitive: false), ' ')
+        .toLowerCase();
+    if (RegExp(
+      r'\b(bad\s+gateway|service\s+unavailable|404\s+not\s+found|502\s+bad\s+gateway|503\s+service\s+unavailable)\b',
+    ).hasMatch(stripped)) {
+      return true;
+    }
+    return RegExp(
+      r'(?:http(?:\s+error|\s+status|/[0-9.]+)?|status(?:\s+code)?|response(?:\s+code)?|server\s+returned)\s*[:=]?\s*(?:404|502|503)\b',
+    ).hasMatch(stripped);
+  }
+
+  /// Donma/kopma anında otomatik yedek akış (Auto-Failover) için kararlılık önceliği:
+  /// `HEVC` -> `FHD` -> `HD` -> `Yedek` -> `SD` -> (`Standart`) -> `4K/UHD` (en sonda).
+  static int autoFailoverPriorityRank(LiveChannelAlternative alt) {
+    final upperTitle = alt.item.title.toUpperCase();
+    final upperBadge = alt.qualityBadge.toUpperCase();
+    final combined = '$upperTitle $upperBadge';
+
+    final isUhd4k = combined.contains('UHD') ||
+        combined.contains('4K') ||
+        combined.contains('2160');
+    if (isUhd4k) {
+      return 60;
+    }
+
+    final isSecondaryOpen = alt.item.id.startsWith('sec_') ||
+        upperBadge.contains('AÇIK YAYIN');
+    final isBackup = isSecondaryOpen ||
+        upperTitle.contains('YEDEK') ||
+        upperTitle.contains('BACKUP') ||
+        upperBadge.contains('YEDEK') ||
+        RegExp(r'\b(BCK|ALT)\b').hasMatch(upperTitle);
+
+    final isHevc = combined.contains('HEVC') ||
+        combined.contains('H265') ||
+        combined.contains('H.265') ||
+        combined.contains('X265');
+    final isFhd = combined.contains('FHD') || combined.contains('1080');
+    final isHd =
+        RegExp(r'\bHD\b').hasMatch(combined) || combined.contains('720');
+    final isSd = RegExp(r'\bSD\b').hasMatch(combined) ||
+        combined.contains('480') ||
+        combined.contains('576');
+
+    if (isHevc && !isBackup) {
+      if (isFhd) return 10;
+      if (isHd) return 11;
+      return 12;
+    }
+    if (isFhd && !isBackup) {
+      final isRaw = combined.contains('RAW') ||
+          combined.contains('50FPS') ||
+          combined.contains('60FPS');
+      return isRaw ? 21 : 20;
+    }
+    if (isHd && !isBackup) {
+      return 30;
+    }
+    if (isBackup) {
+      if (isHevc) return 40;
+      if (isFhd) return 41;
+      if (isHd) return 42;
+      if (isSecondaryOpen) return 44;
+      return 43;
+    }
+    if (isSd) {
+      return 50;
+    }
+    return 55;
+  }
+
+  /// Alternatif kanal listesini Auto-Failover kararlılık sırasına (`HEVC -> FHD -> HD -> Yedek -> SD -> 4K/UHD`)
+  /// göre sıralayarak yeni bir liste döndürür.
+  static List<LiveChannelAlternative> rankAlternativesForAutoFailover(
+    List<LiveChannelAlternative> alternatives,
+  ) {
+    final copy = List<LiveChannelAlternative>.from(alternatives);
+    copy.sort((a, b) {
+      final pCmp = autoFailoverPriorityRank(a)
+          .compareTo(autoFailoverPriorityRank(b));
+      if (pCmp != 0) return pCmp;
+      final rCmp = a.rankOrder.compareTo(b.rankOrder);
+      if (rCmp != 0) return rCmp;
+      return a.item.title.compareTo(b.item.title);
+    });
+    return copy;
+  }
+
   /// Kanal başlığından okunabilir kalite/yedek rozeti (`4K UHD`, `FHD HEVC`, `FHD`, `HD`, `SD`, `Yedek`) çıkarır.
   static ({String badge, int rankOrder}) extractLiveQualityTag(
     String rawTitle, {
@@ -2047,6 +2189,249 @@ class AdaptiveLiveBufferTracker extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _stepDownTimer?.cancel();
+    super.dispose();
+  }
+}
+
+/// Canlı yayında 45 sn içinde 3+ takılma/kopma yaşandığında veya HTTP 502/503/404 alındığında
+/// `HEVC -> FHD -> HD -> Yedek -> SD` (`4K/UHD` en sonda) önceliğiyle 3 sn geri sayımlı
+/// otomatik yedek akış geçişini ve 5 dakikalık başarısız URL kara listesini yöneten sınıf.
+class LiveAutoFailoverController extends ChangeNotifier {
+  final Duration incidentWindow;
+  final int requiredIncidentCount;
+  final Duration blacklistTtl;
+  final int countdownSeconds;
+  final Duration dedupeGap;
+  final DateTime Function() _now;
+  final Future<void> Function(LiveChannelAlternative target)? onCommitFailover;
+
+  Timer? _countdownTimer;
+  final List<DateTime> _incidentTimestamps = <DateTime>[];
+  final Map<String, DateTime> _blacklistUntilByKey = <String, DateTime>{};
+
+  LiveChannelAlternative? _pendingAlternative;
+  MediaItem? _pendingOriginItem;
+  String? _pendingOriginUrl;
+  int _countdownRemaining = 0;
+  bool _dismissedForCurrentSession = false;
+  bool _disposed = false;
+
+  LiveAutoFailoverController({
+    this.incidentWindow = const Duration(seconds: 45),
+    this.requiredIncidentCount = 3,
+    this.blacklistTtl = const Duration(minutes: 5),
+    this.countdownSeconds = 3,
+    this.dedupeGap = const Duration(milliseconds: 650),
+    this.onCommitFailover,
+    DateTime Function()? clock,
+  }) : _now = clock ?? DateTime.now;
+
+  LiveChannelAlternative? get pendingAlternative => _pendingAlternative;
+  int get countdownRemaining => _countdownRemaining;
+  bool get isCountdownActive =>
+      _pendingAlternative != null && _countdownRemaining > 0;
+  bool get isDismissedForCurrentSession => _dismissedForCurrentSession;
+
+  static Set<String> _keysForChannel({String? url, String? itemId}) {
+    final keys = <String>{};
+    final trimmedId = itemId?.trim() ?? '';
+    if (trimmedId.isNotEmpty) {
+      keys.add('id|$trimmedId');
+    }
+    final cleanUrl = url != null ? PlaybackWatchdog.sanitizeStreamUrl(url) : '';
+    if (cleanUrl.isNotEmpty) {
+      keys.add('url|$cleanUrl');
+      final fmtNeutral = cleanUrl.replaceFirst(
+        RegExp(r'\.(ts|m3u8)(?=\?|$)', caseSensitive: false),
+        '',
+      );
+      if (fmtNeutral.isNotEmpty) {
+        keys.add('base|$fmtNeutral');
+      }
+    }
+    return keys;
+  }
+
+  void _pruneExpiredBlacklist(DateTime now) {
+    _blacklistUntilByKey.removeWhere((_, expiresAt) => !now.isBefore(expiresAt));
+  }
+
+  /// Denenip takılan kanalı / URL'yi 5 dakika boyunca kara listeye alır.
+  void blacklistChannel({String? url, String? itemId}) {
+    final now = _now();
+    _pruneExpiredBlacklist(now);
+    final expiresAt = now.add(blacklistTtl);
+    for (final k in _keysForChannel(url: url, itemId: itemId)) {
+      _blacklistUntilByKey[k] = expiresAt;
+    }
+  }
+
+  bool isBlacklisted({String? url, String? itemId}) {
+    final now = _now();
+    _pruneExpiredBlacklist(now);
+    for (final k in _keysForChannel(url: url, itemId: itemId)) {
+      final exp = _blacklistUntilByKey[k];
+      if (exp != null && now.isBefore(exp)) return true;
+    }
+    return false;
+  }
+
+  /// Henüz son 5 dakikada denenip kara listeye alınmamış en stabil alternatifi seçer.
+  LiveChannelAlternative? pickBestUntriedAlternative({
+    required MediaItem currentItem,
+    String? activeStreamUrl,
+    required List<LiveChannelAlternative> alternatives,
+  }) {
+    if (alternatives.isEmpty) return null;
+    final now = _now();
+    _pruneExpiredBlacklist(now);
+    final currentKeys = _keysForChannel(
+      url: activeStreamUrl ?? currentItem.directStreamUrl,
+      itemId: currentItem.id,
+    )..addAll(_keysForChannel(url: currentItem.directStreamUrl));
+
+    final ranked = PlaybackWatchdog.rankAlternativesForAutoFailover(alternatives);
+    for (final alt in ranked) {
+      final candUrl = alt.item.directStreamUrl?.trim() ?? '';
+      if (candUrl.isEmpty) continue;
+      final candKeys = _keysForChannel(url: candUrl, itemId: alt.item.id);
+      if (candKeys.any(currentKeys.contains)) continue;
+      if (candKeys.any(_blacklistUntilByKey.containsKey)) continue;
+      return alt;
+    }
+    return null;
+  }
+
+  /// Takılma/kopma veya HTTP 502/503/404 olayını kaydeder; eşiğe ulaşıldığında 3 sn geri sayım başlatır.
+  bool recordStallOrError({
+    required MediaItem currentItem,
+    String? activeStreamUrl,
+    required List<LiveChannelAlternative> alternatives,
+    bool immediateHttpError = false,
+  }) {
+    if (_disposed || _dismissedForCurrentSession || isCountdownActive) {
+      return false;
+    }
+    final now = _now();
+    _incidentTimestamps.removeWhere((t) => now.difference(t) > incidentWindow);
+
+    if (!immediateHttpError) {
+      if (_incidentTimestamps.isNotEmpty &&
+          now.difference(_incidentTimestamps.last) < dedupeGap) {
+        return false;
+      }
+      _incidentTimestamps.add(now);
+      if (_incidentTimestamps.length < requiredIncidentCount) {
+        return false;
+      }
+    }
+
+    final target = pickBestUntriedAlternative(
+      currentItem: currentItem,
+      activeStreamUrl: activeStreamUrl,
+      alternatives: alternatives,
+    );
+    if (target == null) return false;
+
+    _incidentTimestamps.clear();
+    _startCountdown(
+      originItem: currentItem,
+      originUrl: activeStreamUrl,
+      target: target,
+    );
+    return true;
+  }
+
+  void _startCountdown({
+    required MediaItem originItem,
+    required String? originUrl,
+    required LiveChannelAlternative target,
+  }) {
+    _countdownTimer?.cancel();
+    _pendingOriginItem = originItem;
+    _pendingOriginUrl = originUrl;
+    _pendingAlternative = target;
+    _countdownRemaining = countdownSeconds > 0 ? countdownSeconds : 1;
+    notifyListeners();
+
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (_disposed || _pendingAlternative == null) {
+        timer.cancel();
+        return;
+      }
+      if (_countdownRemaining > 1) {
+        _countdownRemaining -= 1;
+        notifyListeners();
+        return;
+      }
+      timer.cancel();
+      _countdownTimer = null;
+      _commitPendingNow();
+    });
+  }
+
+  void _commitPendingNow() {
+    final chosen = _pendingAlternative;
+    if (chosen == null || _disposed) return;
+    final origin = _pendingOriginItem;
+    final originUrl = _pendingOriginUrl;
+
+    // Takılan kaynak akışı (ve hedefi döngü önlemiyle) 5 dk kara listeye al
+    if (origin != null) {
+      blacklistChannel(url: origin.directStreamUrl, itemId: origin.id);
+    }
+    if (originUrl != null && originUrl.isNotEmpty) {
+      blacklistChannel(url: originUrl);
+    }
+    blacklistChannel(
+      url: chosen.item.directStreamUrl,
+      itemId: chosen.item.id,
+    );
+
+    _pendingAlternative = null;
+    _pendingOriginItem = null;
+    _pendingOriginUrl = null;
+    _countdownRemaining = 0;
+    _incidentTimestamps.clear();
+    notifyListeners();
+
+    final cb = onCommitFailover;
+    if (cb != null) {
+      unawaited(cb(chosen));
+    }
+  }
+
+  /// Kullanıcı "[İptal]" butonuna bastığında geri sayımı durdurur ve bu kanal oturumunda tekrar önermez.
+  void cancelByUser() {
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    _pendingAlternative = null;
+    _pendingOriginItem = null;
+    _pendingOriginUrl = null;
+    _countdownRemaining = 0;
+    _incidentTimestamps.clear();
+    _dismissedForCurrentSession = true;
+    if (!_disposed) notifyListeners();
+  }
+
+  /// Kullanıcı manuel olarak başka bir kanala geçtiğinde oturum iptal kilidini ve sayacı sıfırlar
+  /// (5 dakikalık başarısız URL kara listesini korur).
+  void onManualChannelChanged() {
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    _pendingAlternative = null;
+    _pendingOriginItem = null;
+    _pendingOriginUrl = null;
+    _countdownRemaining = 0;
+    _incidentTimestamps.clear();
+    _dismissedForCurrentSession = false;
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _countdownTimer?.cancel();
     super.dispose();
   }
 }

@@ -24,6 +24,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -44,8 +45,12 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
+import okhttp3.ConnectionPool
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
@@ -215,6 +220,24 @@ class AuraExoPlayerBridge(
     private var retriedAlternateContainer: Boolean = false
     private var externalSubUri: String? = null
     private var externalSubLang: String? = null
+
+    private val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val addresses = Dns.SYSTEM.lookup(hostname)
+            if (addresses.size <= 1) return addresses
+            val ipv4 = ArrayList<InetAddress>(addresses.size)
+            val ipv6 = ArrayList<InetAddress>(addresses.size)
+            for (addr in addresses) {
+                if (addr is Inet4Address) {
+                    ipv4.add(addr)
+                } else {
+                    ipv6.add(addr)
+                }
+            }
+            if (ipv4.isEmpty() || ipv6.isEmpty()) return addresses
+            return ipv4 + ipv6
+        }
+    }
 
     private val okHttpClient: OkHttpClient by lazy { buildIptvOkHttpClient() }
 
@@ -440,6 +463,15 @@ class AuraExoPlayerBridge(
                     exoPlayer?.seekTo(ms.coerceAtLeast(0L))
                     result.success(null)
                 }
+                "jumpToLiveEdge" -> {
+                    exoPlayer?.let { player ->
+                        player.seekToDefaultPosition()
+                        player.playWhenReady = true
+                        player.play()
+                        emitStateEvent(player)
+                    }
+                    result.success(null)
+                }
                 "setVolume" -> {
                     val vol = call.argument<Number>("volume")?.toFloat() ?: 1.0f
                     exoPlayer?.volume = vol.coerceIn(0.0f, 1.0f)
@@ -594,8 +626,18 @@ class AuraExoPlayerBridge(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val liveSpeedControl = DefaultLivePlaybackSpeedControl.Builder()
+            .setFallbackMinPlaybackSpeed(0.97f)
+            .setFallbackMaxPlaybackSpeed(1.05f)
+            .setMinUpdateIntervalMs(1_000L)
+            .setProportionalControlFactor(0.1f)
+            .setMaxLiveOffsetErrorMsForUnitSpeed(500L)
+            .setTargetLiveOffsetIncrementOnRebufferMs(500L)
+            .build()
+
         val player = ExoPlayer.Builder(appContext, renderersFactory)
             .setLoadControl(loadControl)
+            .setLivePlaybackSpeedControl(liveSpeedControl)
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -706,8 +748,8 @@ class AuraExoPlayerBridge(
                 .setTargetOffsetMs(2_000L)
                 .setMinOffsetMs(1_000L)
                 .setMaxOffsetMs(4_500L)
-                .setMinPlaybackSpeed(0.98f)
-                .setMaxPlaybackSpeed(1.04f)
+                .setMinPlaybackSpeed(0.97f)
+                .setMaxPlaybackSpeed(1.05f)
                 .build()
             mediaItemBuilder.setLiveConfiguration(liveConfig)
         }
@@ -779,6 +821,8 @@ class AuraExoPlayerBridge(
     @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
     private fun buildIptvOkHttpClient(): OkHttpClient {
         val builder = OkHttpClient.Builder()
+            .dns(ipv4FirstDns)
+            .connectionPool(ConnectionPool(6, 90, TimeUnit.SECONDS))
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -986,6 +1030,12 @@ class AuraExoPlayerBridge(
         }
     }
 
+    private fun resolveLiveOffsetMs(player: ExoPlayer): Long {
+        if (!currentIsLive) return 0L
+        val offset = player.currentLiveOffset
+        return if (offset != C.TIME_UNSET && offset > 0L) offset else 0L
+    }
+
     private fun emitStateEvent(player: ExoPlayer) {
         val state = player.playbackState
         val buffering = state == Player.STATE_BUFFERING
@@ -993,6 +1043,7 @@ class AuraExoPlayerBridge(
         val playing = player.isPlaying || (player.playWhenReady && state == Player.STATE_READY)
         val dur = player.duration.let { if (it == C.TIME_UNSET || it < 0L) 0L else it }
         val pos = player.currentPosition.coerceAtLeast(0L)
+        val liveOffsetMs = resolveLiveOffsetMs(player)
         sendEvent(
             mapOf(
                 "type" to "state",
@@ -1001,6 +1052,7 @@ class AuraExoPlayerBridge(
                 "completed" to ended,
                 "positionMs" to pos,
                 "durationMs" to dur,
+                "liveOffsetMs" to liveOffsetMs,
             )
         )
     }
@@ -1008,11 +1060,13 @@ class AuraExoPlayerBridge(
     private fun emitPositionUpdate(player: ExoPlayer) {
         val dur = player.duration.let { if (it == C.TIME_UNSET || it < 0L) 0L else it }
         val pos = player.currentPosition.coerceAtLeast(0L)
+        val liveOffsetMs = resolveLiveOffsetMs(player)
         sendEvent(
             mapOf(
                 "type" to "position",
                 "positionMs" to pos,
                 "durationMs" to dur,
+                "liveOffsetMs" to liveOffsetMs,
                 "playing" to player.isPlaying,
                 "buffering" to (player.playbackState == Player.STATE_BUFFERING),
             )

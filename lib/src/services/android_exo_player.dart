@@ -135,6 +135,8 @@ class AndroidExoPlayerController extends ChangeNotifier {
       StreamController<int?>.broadcast();
   final StreamController<bool> _bufferProtectionCtrl =
       StreamController<bool>.broadcast();
+  final StreamController<Duration> _liveOffsetCtrl =
+      StreamController<Duration>.broadcast();
   final StreamController<String> _errorCtrl =
       StreamController<String>.broadcast();
 
@@ -146,6 +148,7 @@ class AndroidExoPlayerController extends ChangeNotifier {
   int _bufferProtectionTier = 0;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
+  Duration _liveOffset = Duration.zero;
   int? _width;
   int? _height;
   double _volumePercent = 100.0;
@@ -168,6 +171,7 @@ class AndroidExoPlayerController extends ChangeNotifier {
   int get bufferProtectionTier => _bufferProtectionTier;
   Duration get position => _position;
   Duration get duration => _duration;
+  Duration get liveOffset => _liveOffset;
   int? get width => _width;
   int? get height => _height;
   double get volume => _volumePercent;
@@ -179,6 +183,7 @@ class AndroidExoPlayerController extends ChangeNotifier {
   Stream<bool> get playingStream => _playingCtrl.stream;
   Stream<bool> get bufferingStream => _bufferingCtrl.stream;
   Stream<bool> get bufferProtectionStream => _bufferProtectionCtrl.stream;
+  Stream<Duration> get liveOffsetStream => _liveOffsetCtrl.stream;
   Stream<Duration> get positionStream => _positionCtrl.stream;
   Stream<double> get volumeStream => _volumeCtrl.stream;
   Stream<int?> get widthStream => _widthCtrl.stream;
@@ -231,6 +236,7 @@ class AndroidExoPlayerController extends ChangeNotifier {
     _completed = false;
     _bufferProtectionActive = false;
     _bufferProtectionTier = 0;
+    _liveOffset = Duration.zero;
     await _methodChannel.invokeMethod<void>('open', <String, dynamic>{
       'url': url,
       'headers': headers,
@@ -283,6 +289,16 @@ class AndroidExoPlayerController extends ChangeNotifier {
     await _methodChannel.invokeMethod<void>('seekTo', <String, dynamic>{
       'ms': ms,
     });
+  }
+
+  Future<void> jumpToLiveEdge() async {
+    if (_disposed) return;
+    _liveOffset = Duration.zero;
+    if (!_liveOffsetCtrl.isClosed) {
+      _liveOffsetCtrl.add(Duration.zero);
+    }
+    await _methodChannel.invokeMethod<void>('jumpToLiveEdge');
+    if (!_disposed) notifyListeners();
   }
 
   Future<void> setVolume(double volumePercent) async {
@@ -372,6 +388,14 @@ class AndroidExoPlayerController extends ChangeNotifier {
       final durMs = (raw['durationMs'] as num?)?.toInt() ?? 0;
       _duration = Duration(milliseconds: durMs < 0 ? 0 : durMs);
     }
+    if (raw.containsKey('liveOffsetMs')) {
+      final offsetMs = (raw['liveOffsetMs'] as num?)?.toInt() ?? 0;
+      final nextOffset = Duration(milliseconds: offsetMs < 0 ? 0 : offsetMs);
+      if (nextOffset != _liveOffset) {
+        _liveOffset = nextOffset;
+        if (!_liveOffsetCtrl.isClosed) _liveOffsetCtrl.add(nextOffset);
+      }
+    }
 
     switch (type) {
       case 'videoSize':
@@ -441,6 +465,7 @@ class AndroidExoPlayerController extends ChangeNotifier {
     await _widthCtrl.close();
     await _heightCtrl.close();
     await _bufferProtectionCtrl.close();
+    await _liveOffsetCtrl.close();
     await _errorCtrl.close();
     super.dispose();
   }

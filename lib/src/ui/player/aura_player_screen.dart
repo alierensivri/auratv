@@ -64,6 +64,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   AndroidExoPlayerController? _exoController;
   late final PlaybackWatchdog _watchdog;
   late final AdaptiveLiveBufferTracker _mpvAdaptiveBuffer;
+  late final LiveAutoFailoverController _autoFailover;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
 
   StreamSubscription<Duration>? _posSub;
@@ -77,6 +78,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   StreamSubscription<bool>? _exoPlayingSub;
   StreamSubscription<bool>? _exoBufferingSub;
   StreamSubscription<bool>? _exoBufferProtSub;
+  StreamSubscription<Duration>? _exoLiveOffsetSub;
   StreamSubscription<String>? _exoErrSub;
   StreamSubscription<int?>? _exoWidthSub;
   StreamSubscription<int?>? _exoHeightSub;
@@ -86,6 +88,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   Timer? _relayFollowTimer;
   Timer? _blackScreenTimer;
   Timer? _liveFormatSwapTimer;
+  Timer? _liveLagPollTimer;
 
   final FocusNode _playerSurfaceFocus = FocusNode(debugLabel: 'PlayerSurface');
   late final FocusNode _timelineSliderFocus;
@@ -147,6 +150,10 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   String _cachedAltChannelId = '';
   int _cachedAltPoolSize = -1;
   List<LiveChannelAlternative> _cachedAlternatives = const [];
+  Duration _exoLiveOffset = Duration.zero;
+  Duration _accumulatedWallLiveLag = Duration.zero;
+  DateTime? _liveLagFreezeStartedAt;
+  bool _wasLiveBufferingForFailover = false;
 
   bool get _isAndroidPlatform =>
       widget.isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
@@ -176,12 +183,106 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   }
 
   void _handleBufferingChanged(bool buffering) {
+    final prevBuffering = _wasLiveBufferingForFailover;
+    _wasLiveBufferingForFailover = buffering;
     _activeIsBuffering = buffering;
     if (buffering) {
       _awaitingInitialPlaybackState = false;
     }
+    _syncLiveLagFreezeState();
+    if (_currentItem.kind == MediaKind.live &&
+        _joinedRelay == null &&
+        buffering &&
+        !prevBuffering &&
+        _hasRenderedVideoFrame) {
+      _autoFailover.recordStallOrError(
+        currentItem: _currentItem,
+        activeStreamUrl: _lastUpstreamLiveUrl.isNotEmpty
+            ? _lastUpstreamLiveUrl
+            : _activeStreamUrl,
+        alternatives: _liveChannelAlternatives,
+      );
+    }
     _watchdog.onBufferingChanged(buffering);
     _syncKeepScreenOn();
+  }
+
+  void _resetLiveLagMetrics() {
+    _liveLagFreezeStartedAt = null;
+    _accumulatedWallLiveLag = Duration.zero;
+    _exoLiveOffset = Duration.zero;
+    _wasLiveBufferingForFailover = false;
+  }
+
+  void _syncLiveLagFreezeState() {
+    if (_currentItem.kind != MediaKind.live || !_hasRenderedVideoFrame) {
+      _liveLagFreezeStartedAt = null;
+      return;
+    }
+    final isFrozen = !_activeIsPlaying || _activeIsBuffering;
+    if (isFrozen) {
+      _liveLagFreezeStartedAt ??= DateTime.now();
+    } else if (_liveLagFreezeStartedAt != null) {
+      final delta = DateTime.now().difference(_liveLagFreezeStartedAt!);
+      if (!delta.isNegative) {
+        _accumulatedWallLiveLag += delta;
+      }
+      _liveLagFreezeStartedAt = null;
+    }
+  }
+
+  Duration get _currentAccumulatedLiveLag {
+    final pending = _liveLagFreezeStartedAt != null
+        ? DateTime.now().difference(_liveLagFreezeStartedAt!)
+        : Duration.zero;
+    return _accumulatedWallLiveLag +
+        (pending.isNegative ? Duration.zero : pending);
+  }
+
+  Duration get _mpvLiveBufferAhead {
+    if (_isExoActive || _mpvPlayer == null) return Duration.zero;
+    if (_comfortPrefs.liveBufferProfile == LiveBufferProfile.stable) {
+      return Duration.zero;
+    }
+    final ahead = _mpvPlayer!.state.buffer - _mpvPlayer!.state.position;
+    return ahead > Duration.zero ? ahead : Duration.zero;
+  }
+
+  bool get _shouldShowJumpToLiveEdge =>
+      PlaybackWatchdog.shouldShowJumpToLiveEdge(
+        isLive: _currentItem.kind == MediaKind.live && _joinedRelay == null,
+        liveOffset: _isExoActive ? _exoLiveOffset : _mpvLiveBufferAhead,
+        accumulatedStallLag: _currentAccumulatedLiveLag,
+        consecutiveReconnects: _watchdog.consecutiveReconnects,
+      );
+
+  Future<void> _jumpToLiveEdge() async {
+    if (_currentItem.kind != MediaKind.live) return;
+    _resetLiveLagMetrics();
+    _userExplicitlyPaused = false;
+    _watchdog.resetConsecutiveReconnects();
+    if (mounted) setState(() {});
+
+    if (_isExoActive && _exoController != null) {
+      await _exoController!.jumpToLiveEdge();
+    } else if (_mpvPlayer != null && _activeStreamUrl.isNotEmpty) {
+      final isLocal = !_activeStreamUrl.startsWith('http://') &&
+          !_activeStreamUrl.startsWith('https://');
+      final dur = _activeDuration;
+      if (_activeStreamUrl.toLowerCase().contains('.m3u8') &&
+          dur > const Duration(seconds: 8)) {
+        await _mpvPlayer!.seek(dur - const Duration(seconds: 1));
+        await _mpvPlayer!.play();
+      } else {
+        await _openSource(
+          _activeStreamUrl,
+          isLocal: isLocal,
+          resetWatchdog: false,
+        );
+      }
+    }
+    _syncKeepScreenOn();
+    _showControlsTemporarily();
   }
 
   bool get _isBufferProtectionActive =>
@@ -407,6 +508,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       },
     );
 
+    _autoFailover = LiveAutoFailoverController(
+      onCommitFailover: (targetAlt) async {
+        if (!mounted || _isPopping) return;
+        await _switchLiveChannel(targetAlt.item, fromAutoFailover: true);
+      },
+    );
+
     _watchdog = PlaybackWatchdog(
       stallThreshold: const Duration(seconds: 12),
       onReconnectUrl: (url) =>
@@ -421,8 +529,24 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         _currentItem,
         widget.controller.secondaryLiveStreams,
       ),
-      onSwitchToBackupChannel: _switchLiveChannel,
+      onSwitchToBackupChannel: (backup) =>
+          _switchLiveChannel(backup, fromAutoFailover: true),
       onNotifyUser: _showBannerMessage,
+      onReconnectAttempted: () {
+        if (!mounted) return;
+        if (_currentItem.kind == MediaKind.live &&
+            _joinedRelay == null &&
+            _hasRenderedVideoFrame) {
+          _autoFailover.recordStallOrError(
+            currentItem: _currentItem,
+            activeStreamUrl: _lastUpstreamLiveUrl.isNotEmpty
+                ? _lastUpstreamLiveUrl
+                : _activeStreamUrl,
+            alternatives: _liveChannelAlternatives,
+          );
+        }
+        setState(() {});
+      },
       onExhausted: _handleWatchdogExhausted,
     );
 
@@ -445,6 +569,24 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     _progressSaveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       _persistCurrentProgress();
+    });
+    _liveLagPollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted || _currentItem.kind != MediaKind.live) return;
+      final beforeShow = _shouldShowJumpToLiveEdge;
+      if (_isExoActive &&
+          _activeIsPlaying &&
+          !_activeIsBuffering &&
+          _liveLagFreezeStartedAt == null &&
+          _accumulatedWallLiveLag > Duration.zero) {
+        final nextMs = (_accumulatedWallLiveLag.inMilliseconds - 50).clamp(
+          0,
+          86400000,
+        );
+        _accumulatedWallLiveLag = Duration(milliseconds: nextMs);
+      }
+      if (_shouldShowJumpToLiveEdge != beforeShow) {
+        setState(() {});
+      }
     });
     _scheduleControlsAutoHide();
   }
@@ -495,6 +637,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _exoBufferProtSub = exo.bufferProtectionStream.listen((_) {
       if (mounted) setState(() {});
     });
+    _exoLiveOffsetSub = exo.liveOffsetStream.listen((offset) {
+      final prevShow = _shouldShowJumpToLiveEdge;
+      _exoLiveOffset = offset;
+      if (mounted && _shouldShowJumpToLiveEdge != prevShow) {
+        setState(() {});
+      }
+    });
     _exoPosSub = exo.positionStream.listen(_handlePositionUpdate);
     _exoErrSub = exo.errorStream.listen(_handlePlayerError);
     _exoWidthSub = exo.widthStream.listen(_handleVideoWidthChanged);
@@ -512,6 +661,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await _exoPlayingSub?.cancel();
     await _exoBufferingSub?.cancel();
     await _exoBufferProtSub?.cancel();
+    await _exoLiveOffsetSub?.cancel();
     await _exoErrSub?.cancel();
     await _exoWidthSub?.cancel();
     await _exoHeightSub?.cancel();
@@ -519,6 +669,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _exoPlayingSub = null;
     _exoBufferingSub = null;
     _exoBufferProtSub = null;
+    _exoLiveOffsetSub = null;
     _exoErrSub = null;
     _exoWidthSub = null;
     _exoHeightSub = null;
@@ -631,6 +782,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                 lowerText.contains('mediacodec') ||
                 lowerText.contains('hwdec')))) {
       _lastLogError = '${log.prefix}: $text';
+      if (_currentItem.kind == MediaKind.live &&
+          _joinedRelay == null &&
+          PlaybackWatchdog.isImmediateFailoverHttpError(text)) {
+        _autoFailover.recordStallOrError(
+          currentItem: _currentItem,
+          activeStreamUrl: _lastUpstreamLiveUrl.isNotEmpty
+              ? _lastUpstreamLiveUrl
+              : _activeStreamUrl,
+          alternatives: _liveChannelAlternatives,
+          immediateHttpError: true,
+        );
+      }
     }
   }
 
@@ -703,9 +866,27 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     if (trimmed.isNotEmpty) {
       _lastErrorDetail = trimmed;
     }
-    // Canlı TV'de ilk format hata verirse hata kartına düşmeden sessizce diğer formata (.ts <-> .m3u8) geç
+    if (_currentItem.kind == MediaKind.live && _joinedRelay == null) {
+      final isHttpFailover =
+          PlaybackWatchdog.isImmediateFailoverHttpError(trimmed) ||
+              PlaybackWatchdog.isImmediateFailoverHttpError(_lastLogError);
+      if (isHttpFailover || _hasRenderedVideoFrame) {
+        _autoFailover.recordStallOrError(
+          currentItem: _currentItem,
+          activeStreamUrl: _lastUpstreamLiveUrl.isNotEmpty
+              ? _lastUpstreamLiveUrl
+              : _activeStreamUrl,
+          alternatives: _liveChannelAlternatives,
+          immediateHttpError: isHttpFailover,
+        );
+      }
+    }
+    // Canlı TV'de yalnızca ilk açılışta (henüz görüntü karesi gelmeden) ilk format hata verirse
+    // hata kartına düşmeden sessizce diğer formata (.ts <-> .m3u8) geç;
+    // yayın başladıktan sonraki kopmalarda ise bekçinin hızlı sessiz tazelemesini (500->1200->2500ms) çalıştır.
     if (_currentItem.kind == MediaKind.live &&
         _joinedRelay == null &&
+        !_hasRenderedVideoFrame &&
         !_didSilentLiveFormatSwap &&
         !_isSwappingLiveFormat) {
       final altUrl = _buildLiveTsFallbackIfEligible();
@@ -1088,6 +1269,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     } else if (!_activeIsBuffering) {
       _awaitingInitialPlaybackState = false;
     }
+    _syncLiveLagFreezeState();
     _syncKeepScreenOn();
     _watchdog.onPlayingChanged(playing);
     if (_currentItem.kind == MediaKind.live || _traktStopped) return;
@@ -1153,6 +1335,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       _runtimeMpvFallback =
           _comfortPrefs.androidPlayerEngine == AndroidPlayerEngine.libmpv;
     });
+    _resetLiveLagMetrics();
+    _autoFailover.onManualChannelChanged();
     if (_shouldUseExoEngine) {
       await _ensureExoEngineCreated(
         isLive: mergedItem.kind == MediaKind.live,
@@ -1433,9 +1617,18 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     await _switchLiveChannel(list[wrappedIdx]);
   }
 
-  Future<void> _switchLiveChannel(MediaItem nextChannel) async {
+  Future<void> _switchLiveChannel(
+    MediaItem nextChannel, {
+    bool fromAutoFailover = false,
+  }) async {
     final streamUrl = nextChannel.directStreamUrl;
     if (streamUrl == null || streamUrl.isEmpty) return;
+
+    _resetLiveLagMetrics();
+    _watchdog.resetConsecutiveReconnects();
+    if (!fromAutoFailover) {
+      _autoFailover.onManualChannelChanged();
+    }
 
     // İstemci olarak başka cihazın ortak yayınını izliyorsak:
     // Yedek/açık kanal seçildiyse yerelde bağımsız aç, ana hat kanalı seçildiyse ana cihazdan ortak geçiş iste!
@@ -1482,6 +1675,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       _runtimeMpvFallback =
           _comfortPrefs.androidPlayerEngine == AndroidPlayerEngine.libmpv;
     });
+    _resetLiveLagMetrics();
+    _autoFailover.onManualChannelChanged();
     if (_shouldUseExoEngine) {
       await _ensureExoEngineCreated(isLive: true);
     }
@@ -1504,6 +1699,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _blackScreenTimer?.cancel();
     if (resetWatchdog) {
       _watchdog.stopMonitoring();
+      _resetLiveLagMetrics();
       _didAutoSwFallback = false;
       _userAgentOverride = null;
       _runtimeSwFallback = _comfortPrefs.decoderMode == VideoDecoderMode.software;
@@ -1603,6 +1799,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
             isLocal: isLocal,
             initialTriedTsFallback:
                 startWatchdogAfterSwap || _didSilentLiveFormatSwap,
+            preserveReconnectCounter: !resetWatchdog,
           );
         }
         if (!isLocal && isLive && _joinedRelay == null) {
@@ -1649,6 +1846,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         isLive: isLive,
         isLocal: isLocal,
         initialTriedTsFallback: startWatchdogAfterSwap || _didSilentLiveFormatSwap,
+        preserveReconnectCounter: !resetWatchdog,
       );
     }
     if (!isLocal) {
@@ -2144,6 +2342,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _relayFollowTimer?.cancel();
     _blackScreenTimer?.cancel();
     _liveFormatSwapTimer?.cancel();
+    _liveLagPollTimer?.cancel();
     _posSub?.cancel();
     _playingSub?.cancel();
     _bufferingSub?.cancel();
@@ -2155,9 +2354,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _exoPlayingSub?.cancel();
     _exoBufferingSub?.cancel();
     _exoBufferProtSub?.cancel();
+    _exoLiveOffsetSub?.cancel();
     _exoErrSub?.cancel();
     _exoWidthSub?.cancel();
     _exoHeightSub?.cancel();
+    _autoFailover.dispose();
     _mpvAdaptiveBuffer.dispose();
     _watchdog.dispose();
     _playerSurfaceFocus.dispose();
@@ -2329,6 +2530,24 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                 ),
                 if (_controlsVisible && !_isScreenLocked)
                   _buildOverlayHud(titleText),
+                ListenableBuilder(
+                  listenable: _autoFailover,
+                  builder: (context, _) {
+                    final pending = _autoFailover.pendingAlternative;
+                    if (pending == null ||
+                        !_autoFailover.isCountdownActive ||
+                        _isScreenLocked ||
+                        _playbackExhaustedError != null ||
+                        _currentItem.kind != MediaKind.live) {
+                      return const SizedBox.shrink();
+                    }
+                    return LiveAutoFailoverBanner(
+                      alternative: pending,
+                      remainingSeconds: _autoFailover.countdownRemaining,
+                      onCancel: _autoFailover.cancelByUser,
+                    );
+                  },
+                ),
                 if (_isScreenLocked &&
                     _lockUnlockIconVisible &&
                     _playbackExhaustedError == null)
@@ -3019,13 +3238,42 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                     ),
                   Row(
                     children: [
-                      if (isLive)
+                    if (isLive)
                         Expanded(
                           child: Wrap(
                             spacing: 8,
                             runSpacing: 6,
                             crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
+                              if (_shouldShowJumpToLiveEdge)
+                                FilledButton.tonalIcon(
+                                  key: const ValueKey(
+                                    'player_jump_to_live_btn',
+                                  ),
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: AuraColors.danger
+                                        .withValues(alpha: 0.28),
+                                    side: BorderSide(
+                                      color: AuraColors.danger
+                                          .withValues(alpha: 0.90),
+                                      width: 1.3,
+                                    ),
+                                  ),
+                                  onPressed: _jumpToLiveEdge,
+                                  icon: const Icon(
+                                    Icons.bolt_rounded,
+                                    size: 17,
+                                    color: Colors.white,
+                                  ),
+                                  label: const Text(
+                                    'Canlıya Atla',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
                               OutlinedButton.icon(
                                 onPressed: () {
                                   setState(
@@ -3690,6 +3938,101 @@ class _AuraPrecisionSeekBarState extends State<AuraPrecisionSeekBar> {
             ),
           );
         },
+      ),
+    );
+  }
+}
+
+/// Canlı yayında sık takılma veya HTTP 502/503/404 durumunda gösterilen
+/// 3 saniyelik geri sayımlı otomatik yedek akış bildirim şeridi.
+class LiveAutoFailoverBanner extends StatelessWidget {
+  final LiveChannelAlternative alternative;
+  final int remainingSeconds;
+  final VoidCallback onCancel;
+
+  const LiveAutoFailoverBanner({
+    super.key,
+    required this.alternative,
+    required this.remainingSeconds,
+    required this.onCancel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 58, 16, 0),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 620),
+            child: Container(
+              key: const ValueKey('live_auto_failover_banner'),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: AuraColors.bgSurface.withValues(alpha: 0.95),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: AuraColors.accentCyan.withValues(alpha: 0.85),
+                  width: 1.4,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.45),
+                    blurRadius: 12,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.swap_calls_rounded,
+                    size: 20,
+                    color: AuraColors.accentCyan,
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      'Yayın takılıyor — ${alternative.item.title} (${alternative.qualityBadge}) yedeğine geçiliyor... ($remainingSeconds sn)',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  OutlinedButton(
+                    key: const ValueKey('live_auto_failover_cancel_btn'),
+                    autofocus: true,
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      side: BorderSide(
+                        color: Colors.white.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    onPressed: onCancel,
+                    child: const Text(
+                      'İptal',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

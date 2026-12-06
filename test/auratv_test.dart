@@ -4337,4 +4337,299 @@ http://panel.example.com/movie/u/p/201.mkv
     expect(committedSeeks.single.inSeconds, 2880);
     expect(find.byKey(const ValueKey('seek_bar_scrub_bubble')), findsNothing);
   });
+
+  test(
+      '48. Auto-Failover HEVC -> FHD -> HD -> Yedek -> SD (4K en son) sırasını izler, 5 dk kara liste döngüyü önler ve İptal oturumu susturur',
+      () async {
+    const originRaw = MediaItem(
+      id: '100',
+      title: 'TR: BEIN SPORTS 1 RAW',
+      kind: MediaKind.live,
+      categoryId: '1',
+      directStreamUrl: 'http://panel.example.com:8080/live/u/p/100.ts',
+    );
+    const pool = <MediaItem>[
+      originRaw,
+      MediaItem(
+        id: '101',
+        title: 'TR: BEIN SPORTS 1 4K UHD',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/101.ts',
+      ),
+      MediaItem(
+        id: '102',
+        title: 'TR: BEIN SPORTS 1 SD',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/102.ts',
+      ),
+      MediaItem(
+        id: '103',
+        title: 'TR: BEIN SPORTS 1 YEDEK',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/103.ts',
+      ),
+      MediaItem(
+        id: '104',
+        title: 'TR: BEIN SPORTS 1 HD',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/104.ts',
+      ),
+      MediaItem(
+        id: '105',
+        title: 'TR: BEIN SPORTS 1 FHD',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/105.ts',
+      ),
+      MediaItem(
+        id: '106',
+        title: 'TR: BEIN SPORTS 1 FHD HEVC',
+        kind: MediaKind.live,
+        categoryId: '1',
+        directStreamUrl: 'http://panel.example.com:8080/live/u/p/106.ts',
+      ),
+    ];
+
+    final alts = PlaybackWatchdog.findChannelQualityAlternatives(originRaw, pool);
+    final ranked = PlaybackWatchdog.rankAlternativesForAutoFailover(alts);
+    // Akıllı kalite sırası: HEVC -> FHD -> HD -> Yedek -> SD -> 4K/UHD (en sonda!)
+    expect(
+      ranked.map((a) => a.item.id).toList(),
+      ['106', '105', '104', '103', '102', '101'],
+    );
+
+    // HTTP 502/503/404 algılayıcı URL içindeki kanal ID'lerinden (1404.ts vb.) etkilenmemeli
+    expect(
+      PlaybackWatchdog.isImmediateFailoverHttpError(
+        'HTTP error 502 (ERROR_CODE_IO_BAD_HTTP_STATUS)',
+      ),
+      isTrue,
+    );
+    expect(
+      PlaybackWatchdog.isImmediateFailoverHttpError(
+        'http: Server returned 404 Not Found',
+      ),
+      isTrue,
+    );
+    expect(
+      PlaybackWatchdog.isImmediateFailoverHttpError(
+        'connection reset http://panel.example.com:8502/live/u/p/1404.ts',
+      ),
+      isFalse,
+    );
+
+    var fakeNow = DateTime(2026, 12, 6, 22, 0, 0);
+    final committedIds = <String>[];
+    final failover = LiveAutoFailoverController(
+      countdownSeconds: 1,
+      clock: () => fakeNow,
+      onCommitFailover: (alt) async {
+        committedIds.add(alt.item.id);
+      },
+    );
+    addTearDown(failover.dispose);
+
+    // 45 sn içinde 3 takılma -> ilk 2 takılmada önermez, 3. takılmada HEVC (106) için geri sayım başlatır
+    expect(
+      failover.recordStallOrError(currentItem: originRaw, alternatives: alts),
+      isFalse,
+    );
+    fakeNow = fakeNow.add(const Duration(seconds: 12));
+    expect(
+      failover.recordStallOrError(currentItem: originRaw, alternatives: alts),
+      isFalse,
+    );
+    fakeNow = fakeNow.add(const Duration(seconds: 15));
+    expect(
+      failover.recordStallOrError(currentItem: originRaw, alternatives: alts),
+      isTrue,
+    );
+    expect(failover.isCountdownActive, isTrue);
+    expect(failover.pendingAlternative?.item.id, '106'); // HEVC
+
+    // Geri sayım tamamlanınca otomatik olarak 106'ya (FHD HEVC) geçmeli ve 100 + 106 5 dk kara listeye girmeli
+    await Future<void>.delayed(const Duration(milliseconds: 1150));
+    expect(committedIds, ['106']);
+    expect(failover.isBlacklisted(itemId: '100'), isTrue);
+    expect(failover.isBlacklisted(itemId: '106'), isTrue);
+
+    // Şimdi 106 (HEVC) izlenirken HTTP 502 alınırsa ne 100'e ne 106'ya dönmemeli, sıradaki FHD'yi (105) seçmeli!
+    final hevcItem = pool.firstWhere((c) => c.id == '106');
+    final altsFromHevc =
+        PlaybackWatchdog.findChannelQualityAlternatives(hevcItem, pool);
+    fakeNow = fakeNow.add(const Duration(seconds: 30));
+    expect(
+      failover.recordStallOrError(
+        currentItem: hevcItem,
+        alternatives: altsFromHevc,
+        immediateHttpError: true,
+      ),
+      isTrue,
+    );
+    expect(failover.pendingAlternative?.item.id, '105'); // FHD
+
+    // Kullanıcı [İptal] butonuna basarsa geri sayım durmalı ve aynı kanal oturumunda tekrar önermemeli
+    failover.cancelByUser();
+    expect(failover.isCountdownActive, isFalse);
+    expect(failover.isDismissedForCurrentSession, isTrue);
+    expect(
+      failover.recordStallOrError(
+        currentItem: hevcItem,
+        alternatives: altsFromHevc,
+        immediateHttpError: true,
+      ),
+      isFalse,
+    );
+
+    // Manuel kanal değişimi oturum kilidini sıfırlar; 5 dakikadan sonra kara liste süresi dolar
+    failover.onManualChannelChanged();
+    expect(failover.isDismissedForCurrentSession, isFalse);
+    fakeNow = fakeNow.add(const Duration(minutes: 6));
+    expect(failover.isBlacklisted(itemId: '106'), isFalse);
+  });
+
+  test(
+      '49. Hızlı sessiz yeniden bağlanma (500->1200->2500ms), ExoPlayer liveOffsetMs / jumpToLiveEdge ve Canlıya Atla eşiği doğru çalışır',
+      () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+
+    // 1) Varsayılan hızlı sessiz yeniden bağlanma aralıkları: 500ms -> 1200ms -> 2500ms
+    expect(
+      PlaybackWatchdog.defaultFastLiveRetryDelays,
+      const <Duration>[
+        Duration(milliseconds: 500),
+        Duration(milliseconds: 1200),
+        Duration(milliseconds: 2500),
+      ],
+    );
+
+    // 2) Canlıya Atla görünürlük eşiği (> 12 sn gecikme VEYA >= 2 yeniden bağlanma)
+    expect(
+      PlaybackWatchdog.shouldShowJumpToLiveEdge(
+        isLive: true,
+        liveOffset: const Duration(seconds: 8),
+        accumulatedStallLag: const Duration(seconds: 5),
+        consecutiveReconnects: 1,
+      ),
+      isFalse,
+    );
+    expect(
+      PlaybackWatchdog.shouldShowJumpToLiveEdge(
+        isLive: true,
+        liveOffset: const Duration(seconds: 13),
+        accumulatedStallLag: Duration.zero,
+        consecutiveReconnects: 0,
+      ),
+      isTrue,
+    );
+    expect(
+      PlaybackWatchdog.shouldShowJumpToLiveEdge(
+        isLive: true,
+        liveOffset: Duration.zero,
+        accumulatedStallLag: Duration.zero,
+        consecutiveReconnects: 2,
+      ),
+      isTrue,
+    );
+    expect(
+      PlaybackWatchdog.shouldShowJumpToLiveEdge(
+        isLive: false,
+        liveOffset: const Duration(seconds: 30),
+        accumulatedStallLag: const Duration(seconds: 30),
+        consecutiveReconnects: 5,
+      ),
+      isFalse,
+    );
+
+    // 3) Akış zaten başlamışken kopma olduğunda format değiştirmeden önce mevcut URL 3 kez sessizce tazelenir
+    final refreshedUrls = <String>[];
+    var exhausted = false;
+    final watchdog = PlaybackWatchdog(
+      stallThreshold: const Duration(milliseconds: 80),
+      pollInterval: const Duration(milliseconds: 20),
+      retryDelays: const <Duration>[
+        Duration(milliseconds: 20),
+        Duration(milliseconds: 30),
+        Duration(milliseconds: 40),
+      ],
+      onReconnectUrl: (url) async {
+        refreshedUrls.add(url);
+      },
+      onExhausted: () {
+        exhausted = true;
+      },
+    );
+    addTearDown(watchdog.dispose);
+
+    const liveUrl = 'http://panel.example.com/live/u/p/777.ts';
+    watchdog.startMonitoring(
+      activeUrl: liveUrl,
+      isLive: true,
+      initialTriedTsFallback: true,
+    );
+    watchdog.onPositionChanged(const Duration(seconds: 5));
+    watchdog.onStreamError('network drop');
+
+    final deadline = DateTime.now().add(const Duration(seconds: 2));
+    while (!exhausted && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    expect(refreshedUrls, [liveUrl, liveUrl, liveUrl]);
+    expect(watchdog.consecutiveReconnects, 3);
+    expect(exhausted, isTrue);
+
+    watchdog.resetConsecutiveReconnects();
+    expect(watchdog.consecutiveReconnects, 0);
+
+    // 4) AndroidExoPlayerController liveOffsetMs akışı ve jumpToLiveEdge komutu
+    final invokedMethods = <String>[];
+    const testChannel = MethodChannel('auratv/exoplayer_v143_test');
+    const testEvents = EventChannel('auratv/exoplayer_events_v143_test');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(testChannel, (call) async {
+      invokedMethods.add(call.method);
+      if (call.method == 'create') return <String, dynamic>{'textureId': 11};
+      return null;
+    });
+    messenger.setMockStreamHandler(
+      testEvents,
+      MockStreamHandler.inline(onListen: (_, _) {}),
+    );
+
+    final exo = AndroidExoPlayerController(
+      methodChannel: testChannel,
+      eventChannel: testEvents,
+    );
+    try {
+      await exo.initialize(isLive: true);
+      final observedOffsets = <Duration>[];
+      final sub = exo.liveOffsetStream.listen(observedOffsets.add);
+      exo.handleEventForTest(<String, dynamic>{
+        'type': 'position',
+        'positionMs': 18000,
+        'durationMs': 0,
+        'liveOffsetMs': 14500,
+        'playing': true,
+        'buffering': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(exo.liveOffset, const Duration(milliseconds: 14500));
+      expect(observedOffsets, contains(const Duration(milliseconds: 14500)));
+
+      await exo.jumpToLiveEdge();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(invokedMethods, contains('jumpToLiveEdge'));
+      expect(exo.liveOffset, Duration.zero);
+      await sub.cancel();
+    } finally {
+      await exo.disposeController();
+      messenger.setMockMethodCallHandler(testChannel, null);
+      messenger.setMockStreamHandler(testEvents, null);
+    }
+  });
 }
