@@ -106,6 +106,9 @@ class _HomeShellState extends State<HomeShell> {
 
   Future<void> _handleIncomingLanRemotePlay(LanRemotePlayRequest req) async {
     if (!mounted) return;
+    if (req.item.kind == MediaKind.live) {
+      unawaited(widget.controller.recordRecentLiveChannel(req.item));
+    }
     // Rota kapanmasını beklemeden oynatıcıyı hemen aç ki /remote/play HTTP 200 yanıtı anında dönsün!
     unawaited(
       Navigator.of(context).push(
@@ -208,6 +211,7 @@ class _HomeShellState extends State<HomeShell> {
     List<MediaItem>? livePlaylist,
     ActiveLanBroadcast? joinedRelay,
   }) {
+    unawaited(widget.controller.recordRecentLiveChannel(item));
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => AuraPlayerScreen(
@@ -701,7 +705,13 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget _buildDiscoverTab() {
     final ctrl = widget.controller;
-    final continueList = ctrl.syncService.continueWatching;
+    final rawContinueList = ctrl.syncService.continueWatching;
+    final seenContinueIds = <String>{};
+    final continueList = <WatchProgress>[
+      for (final w in rawContinueList)
+        if (seenContinueIds.add(w.item.id)) w,
+    ];
+    final recentLive = ctrl.recentLiveChannels;
     final favList = ctrl.syncService.favorites;
     final isCompact = MediaQuery.sizeOf(context).width < 600;
     final hPad = isCompact ? 14.0 : 24.0;
@@ -792,14 +802,11 @@ class _HomeShellState extends State<HomeShell> {
 
         _buildActiveLanRelayBanner(),
 
+        if (recentLive.isNotEmpty)
+          _buildRecentLiveChannelsStrip(recentLive, isCompact: isCompact),
+
         if (continueList.isNotEmpty)
-          _buildHorizontalSection(
-            title: 'Kaldığın Yerden Devam Et',
-            items: continueList.map((w) => w.item).toList(),
-            progressLookup: {
-              for (final w in continueList) w.item.id: w.ratio,
-            },
-          ),
+          _buildContinueWatchingSection(continueList, isCompact: isCompact),
 
         if (favList.isNotEmpty)
           _buildHorizontalSection(
@@ -834,6 +841,138 @@ class _HomeShellState extends State<HomeShell> {
           items: ctrl.openArchiveItems,
         ),
       ],
+    );
+  }
+
+  Widget _buildRecentLiveChannelsStrip(
+    List<MediaItem> channels, {
+    required bool isCompact,
+  }) {
+    return Padding(
+      padding: EdgeInsets.only(bottom: isCompact ? 18 : 22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 8,
+                height: 8,
+                decoration: const BoxDecoration(
+                  color: AuraColors.danger,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Son İzlenen Canlı Kanallar',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: isCompact ? 15.5 : 17.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: isCompact ? 68 : 74,
+            child: ListView.separated(
+              key: const ValueKey('discover_recent_live_strip'),
+              scrollDirection: Axis.horizontal,
+              itemCount: channels.length,
+              separatorBuilder: (_, _) => SizedBox(width: isCompact ? 10 : 12),
+              itemBuilder: (context, idx) {
+                final ch = channels[idx];
+                return _RecentLiveChannelPill(
+                  key: ValueKey('recent_live_${ch.id}'),
+                  channel: ch,
+                  compact: isCompact,
+                  lowResourceMode: widget.controller.lowResourceMode,
+                  onTap: () => _openItem(ch, livePlaylist: channels),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildContinueWatchingSection(
+    List<WatchProgress> entries, {
+    required bool isCompact,
+  }) {
+    final cardW = isCompact ? 140.0 : 165.0;
+    final cardH = isCompact ? 204.0 : 245.0;
+    return Padding(
+      padding: EdgeInsets.only(bottom: isCompact ? 20 : 26),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Kaldığın Yerden Devam Et',
+            maxLines: isCompact ? 2 : 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: isCompact ? 16.5 : 19,
+              height: 1.22,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: isCompact ? 270 : 314,
+            child: ListView.separated(
+              key: const ValueKey('discover_continue_watching_list'),
+              scrollDirection: Axis.horizontal,
+              itemCount: entries.length,
+              separatorBuilder: (_, _) => SizedBox(width: isCompact ? 10 : 14),
+              itemBuilder: (context, idx) {
+                final wp = entries[idx];
+                final item = wp.item;
+                final dlId = '${item.kind.name}_${item.id}';
+                final ratio = wp.durationSeconds > 0
+                    ? (wp.positionSeconds / wp.durationSeconds).clamp(0.0, 1.0)
+                    : null;
+                return AuraPosterCard(
+                  item: item,
+                  width: cardW,
+                  height: cardH,
+                  lowResourceMode: widget.controller.lowResourceMode,
+                  progressRatio: ratio,
+                  isDownloaded: widget.controller.downloads
+                          .completedLocalPathFor(dlId) !=
+                      null,
+                  isFavorite:
+                      widget.controller.syncService.isFavorite(item.id),
+                  onTap: () {
+                    if (item.kind == MediaKind.series &&
+                        wp.seasonNumber != null &&
+                        wp.episodeNumber != null) {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => MediaDetailScreen(
+                            controller: widget.controller,
+                            initialItem: item,
+                            initialSeason: wp.seasonNumber,
+                            highlightEpisodeNumber: wp.episodeNumber,
+                          ),
+                        ),
+                      );
+                      return;
+                    }
+                    _openItem(item);
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -924,7 +1063,9 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  /// Aşağı kaydırınca filtre ve başlık barını gizleyen, yukarı kaydırınca anında geri getiren kaydırma yapısı.
+  /// Üst filtre ve başlık barını sabit yapışık tutmak yerine `CustomScrollView`
+  /// listenin tepesinde tutan; aşağı kaydırınca gizleyen, yukarı çıkınca ve D-Pad
+  /// odağı geldiğinde geri getiren kaydırma yapısı.
   Widget _buildFloatingFilterScrollView({
     required bool isCompact,
     required Widget header,
@@ -932,12 +1073,12 @@ class _HomeShellState extends State<HomeShell> {
   }) {
     final hPad = isCompact ? 12.0 : 24.0;
     return CustomScrollView(
-      scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+      scrollCacheExtent: const ScrollCacheExtent.pixels(180),
       slivers: [
-        SliverFloatingHeader(
-          child: FocusTraversalGroup(
-            child: ColoredBox(
-              color: AuraColors.bgPrimary.withValues(alpha: 0.97),
+        SliverToBoxAdapter(
+          child: _ScrollHeaderIntoViewOnFocus(
+            lowResourceMode: widget.controller.lowResourceMode,
+            child: FocusTraversalGroup(
               child: Padding(
                 padding: EdgeInsets.fromLTRB(
                   hPad,
@@ -1590,7 +1731,7 @@ class _HomeShellState extends State<HomeShell> {
         ),
         DownloadStorageQuotaCard(
           controller: widget.controller,
-          compact: true,
+          compact: isCompact,
         ),
       ],
     );
@@ -2095,12 +2236,12 @@ class _HomeShellState extends State<HomeShell> {
               );
             }
             final b = buckets[idx - 1];
+            final badgeVisual = _platformVisualForBucket(b);
             return _LiveFolderCard(
               title: b.name,
               subtitle: b.subtitle,
-              icon: b.id.startsWith('ext_')
-                  ? Icons.cloud_done_rounded
-                  : Icons.apps_rounded,
+              icon: badgeVisual.icon,
+              leadingBadge: badgeVisual.badge,
               accentColor: Color(b.colorHex),
               lowResourceMode: ctrl.lowResourceMode,
               onTap: () => setState(() {
@@ -2432,12 +2573,302 @@ class _HomeShellState extends State<HomeShell> {
     nameCtrl.dispose();
     urlCtrl.dispose();
   }
+
+  static ({IconData icon, Widget? badge}) _platformVisualForBucket(
+    PlatformFolderBucket b,
+  ) {
+    final accent = Color(b.colorHex);
+    if (b.id == 'plt_open_archive') {
+      return (icon: Icons.local_movies_rounded, badge: null);
+    }
+    if (b.id.startsWith('ext_')) {
+      return (icon: Icons.cloud_done_rounded, badge: null);
+    }
+    final monogram = switch (b.id) {
+      'plt_netflix' => 'N',
+      'plt_disney' => 'D+',
+      'plt_prime' => 'Prime',
+      'plt_blutv_max' => 'MAX',
+      'plt_exxen' => 'E',
+      'plt_gain' => 'G',
+      'plt_tabii' => 'tabii',
+      'plt_tod' => 'TOD',
+      'plt_apple' => 'tv+',
+      'plt_mubi' => 'MUBI',
+      'plt_4k' => '4K',
+      _ => null,
+    };
+    if (monogram != null) {
+      return (
+        icon: Icons.local_movies_rounded,
+        badge: _PlatformBrandBadge(
+          key: ValueKey('platform_badge_${b.id}'),
+          monogram: monogram,
+          accentColor: accent,
+        ),
+      );
+    }
+    return (icon: Icons.local_movies_rounded, badge: null);
+  }
+}
+
+class _ScrollHeaderIntoViewOnFocus extends StatelessWidget {
+  final Widget child;
+  final bool lowResourceMode;
+
+  const _ScrollHeaderIntoViewOnFocus({
+    required this.child,
+    this.lowResourceMode = true,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      canRequestFocus: false,
+      onFocusChange: (hasFocus) {
+        if (hasFocus) {
+          Scrollable.ensureVisible(
+            context,
+            alignment: 0.0,
+            duration: lowResourceMode
+                ? const Duration(milliseconds: 80)
+                : const Duration(milliseconds: 160),
+          );
+        }
+      },
+      child: child,
+    );
+  }
+}
+
+class _PlatformBrandBadge extends StatelessWidget {
+  final String monogram;
+  final Color accentColor;
+
+  const _PlatformBrandBadge({
+    super.key,
+    required this.monogram,
+    required this.accentColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isShort = monogram.length <= 2;
+    final isLowerBrand = monogram == 'tabii' || monogram == 'tv+';
+    return Container(
+      width: 48,
+      height: 44,
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            accentColor.withValues(alpha: 0.30),
+            accentColor.withValues(alpha: 0.12),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: accentColor.withValues(alpha: 0.62),
+          width: 1.35,
+        ),
+      ),
+      alignment: Alignment.center,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          monogram,
+          maxLines: 1,
+          style: TextStyle(
+            fontSize: isShort ? 20 : 13.5,
+            fontWeight: FontWeight.w900,
+            letterSpacing: isLowerBrand ? -0.3 : (isShort ? 0.4 : 0.6),
+            color: Colors.white,
+            shadows: [
+              Shadow(
+                color: accentColor.withValues(alpha: 0.65),
+                blurRadius: 6,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RecentLiveChannelPill extends StatefulWidget {
+  final MediaItem channel;
+  final bool compact;
+  final bool lowResourceMode;
+  final VoidCallback onTap;
+
+  const _RecentLiveChannelPill({
+    super.key,
+    required this.channel,
+    required this.compact,
+    required this.lowResourceMode,
+    required this.onTap,
+  });
+
+  @override
+  State<_RecentLiveChannelPill> createState() => _RecentLiveChannelPillState();
+}
+
+class _RecentLiveChannelPillState extends State<_RecentLiveChannelPill> {
+  bool _focused = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final highlighted = _focused || _hovered;
+    final logoUrl = widget.channel.posterUrl;
+    return FocusableActionDetector(
+      onShowFocusHighlight: (v) {
+        setState(() => _focused = v);
+        if (v) {
+          Scrollable.ensureVisible(
+            context,
+            alignment: 0.35,
+            duration: widget.lowResourceMode
+                ? const Duration(milliseconds: 80)
+                : const Duration(milliseconds: 160),
+          );
+        }
+      },
+      onShowHoverHighlight: (v) => setState(() => _hovered = v),
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            widget.onTap();
+            return null;
+          },
+        ),
+      },
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: widget.onTap,
+        child: Container(
+          width: widget.compact ? 196 : 226,
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+          decoration: BoxDecoration(
+            color: highlighted ? AuraColors.bgElevated : AuraColors.bgSurface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: _focused
+                  ? AuraColors.accentCyan
+                  : (highlighted
+                      ? AuraColors.accent.withValues(alpha: 0.7)
+                      : Colors.white.withValues(alpha: 0.10)),
+              width: _focused ? 2.5 : 1.1,
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                padding: const EdgeInsets.all(5),
+                decoration: BoxDecoration(
+                  color: AuraColors.bgElevated,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: (logoUrl != null && logoUrl.isNotEmpty)
+                    ? Image.network(
+                        logoUrl,
+                        fit: BoxFit.contain,
+                        cacheWidth: 110,
+                        filterQuality: FilterQuality.low,
+                        errorBuilder: (_, _, _) => const Icon(
+                          Icons.live_tv_rounded,
+                          color: AuraColors.accentCyan,
+                          size: 22,
+                        ),
+                      )
+                    : const Icon(
+                        Icons.live_tv_rounded,
+                        color: AuraColors.accentCyan,
+                        size: 22,
+                      ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      widget.channel.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.2,
+                        fontWeight: FontWeight.w700,
+                        color: AuraColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AuraColors.danger.withValues(alpha: 0.22),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: const Text(
+                            'CANLI',
+                            style: TextStyle(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w800,
+                              color: AuraColors.danger,
+                            ),
+                          ),
+                        ),
+                        if (widget.channel.categoryName.isNotEmpty) ...[
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              widget.channel.categoryName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: AuraColors.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              Icon(
+                Icons.play_circle_fill_rounded,
+                size: 22,
+                color: highlighted
+                    ? AuraColors.accentCyan
+                    : Colors.white.withValues(alpha: 0.65),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _LiveFolderCard extends StatefulWidget {
   final String title;
   final String subtitle;
   final IconData icon;
+  final Widget? leadingBadge;
   final Color accentColor;
   final bool lowResourceMode;
   final VoidCallback onTap;
@@ -2446,6 +2877,7 @@ class _LiveFolderCard extends StatefulWidget {
     required this.title,
     required this.subtitle,
     required this.icon,
+    this.leadingBadge,
     required this.accentColor,
     this.lowResourceMode = true,
     required this.onTap,
@@ -2489,19 +2921,20 @@ class _LiveFolderCardState extends State<_LiveFolderCard> {
         waitDuration: const Duration(milliseconds: 400),
         child: Row(
           children: [
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                color: widget.accentColor.withValues(alpha: 0.16),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Icon(
-                widget.icon,
-                color: widget.accentColor,
-                size: 24,
-              ),
-            ),
+            widget.leadingBadge ??
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    color: widget.accentColor.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    widget.icon,
+                    color: widget.accentColor,
+                    size: 24,
+                  ),
+                ),
             const SizedBox(width: 12),
             Expanded(
               child: Column(

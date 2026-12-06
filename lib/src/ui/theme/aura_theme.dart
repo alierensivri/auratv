@@ -334,19 +334,19 @@ class _AuraPosterCardState extends State<AuraPosterCard> {
                       if (widget.progressRatio != null &&
                           widget.progressRatio! > 0)
                         Positioned(
-                          left: 8,
-                          right: 8,
-                          bottom: 8,
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(4),
-                            child: LinearProgressIndicator(
-                              value: widget.progressRatio!.clamp(0.04, 1.0),
-                              minHeight: 5,
-                              backgroundColor:
-                                  Colors.white.withValues(alpha: 0.24),
-                              valueColor: const AlwaysStoppedAnimation<Color>(
-                                AuraColors.accentCyan,
-                              ),
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: LinearProgressIndicator(
+                            key: ValueKey(
+                              'poster_progress_${widget.item.id}',
+                            ),
+                            value: widget.progressRatio!.clamp(0.03, 1.0),
+                            minHeight: 4,
+                            backgroundColor:
+                                Colors.white.withValues(alpha: 0.24),
+                            valueColor: const AlwaysStoppedAnimation<Color>(
+                              AuraColors.accentCyan,
                             ),
                           ),
                         ),

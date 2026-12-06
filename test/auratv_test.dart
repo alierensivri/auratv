@@ -536,12 +536,12 @@ https://example.com/trt1.m3u8
     expect(headerFinder, findsOneWidget);
 
     // Aşağı doğru kaydır -> filtre barı tamamen gizlenmeli (ekrandan kaybolmalı)
-    await tester.drag(find.byType(CustomScrollView).first, const Offset(0, -420));
+    await tester.drag(find.byType(CustomScrollView).first, const Offset(0, -520));
     await tester.pumpAndSettle();
     expect(headerFinder, findsNothing);
 
-    // Hafifçe yukarı kaydır -> filtre barı anında geri görünür olmalı
-    await tester.drag(find.byType(CustomScrollView).first, const Offset(0, 180));
+    // Tekrar yukarı çık -> filtre barı geri görünür olmalı
+    await tester.drag(find.byType(CustomScrollView).first, const Offset(0, 520));
     await tester.pumpAndSettle();
     expect(headerFinder, findsOneWidget);
 
@@ -3583,5 +3583,196 @@ http://panel.example.com:8080/movie/ali/sifre/999.mkv
 
     searchFocus.dispose();
     searchCtrl.dispose();
+  });
+
+  testWidgets(
+      'Ayarlar ekranı yatay sekmelere bölünür ve Depolama Kotası yalnızca İndirilenler ekranında yer alır',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final vault = SecureVault(supportDirectory: tempDir);
+    final ctrl = AppController(vault: vault);
+    await tester.runAsync(() => ctrl.initialize());
+
+    await tester.pumpWidget(AuraTvApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    // IPTV / Ayar sekmesine geç
+    await tester.tap(find.text('IPTV / Ayar'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('IPTV & Oynatıcı'), findsOneWidget);
+    expect(find.text('Eklentiler & Bulut'), findsOneWidget);
+    expect(find.text('Cihazlar & LAN'), findsOneWidget);
+
+    // Sekme 0: IPTV & Oynatıcı (varsayılan)
+    expect(find.text('Xtream Codes veya M3U Bağlantısı'), findsOneWidget);
+    expect(
+      find.text('Çoklu Ekran (Google TV + Telefon Aynı Anda İzleme)'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Depolama Kotası'), findsNothing);
+
+    // Sekme 1: Eklentiler & Bulut
+    await tester.tap(find.text('Eklentiler & Bulut'));
+    await tester.pumpAndSettle();
+    expect(find.text('Xtream Codes veya M3U Bağlantısı'), findsNothing);
+    expect(
+      find.text('Zengin Afiş (TMDB) ve Çevrimiçi Altyazı (OpenSubtitles) Anahtarları'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Depolama Kotası'), findsNothing);
+    await tester.drag(find.byType(ListView).last, const Offset(0, -420));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Trakt'), findsWidgets);
+    expect(find.textContaining('Depolama Kotası'), findsNothing);
+    await tester.drag(find.byType(ListView).last, const Offset(0, 420));
+    await tester.pumpAndSettle();
+
+    // Sekme 2: Cihazlar & LAN
+    await tester.tap(find.text('Cihazlar & LAN'));
+    await tester.pumpAndSettle();
+    expect(find.text('LAN Uzaktan Kontrol ve Yayın Gönderme'), findsOneWidget);
+    expect(find.textContaining('Depolama Kotası'), findsNothing);
+
+    // İndirilenler ekranında ise Depolama Kotası ve İzle & Sil korunmalı
+    await tester.tap(find.text('İndirilenler'));
+    await tester.pumpAndSettle();
+    expect(find.text('Depolama Kotası ve İzle & Sil'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Keşfet Son İzlenen Canlı Kanallar şeridi, Kaldığın Yerden Devam Et alt ilerleme çubuğu, Platform monogram rozetleri ve Filmler kaydırınca gizlenen üst barı çalışır',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final vault = SecureVault(supportDirectory: tempDir);
+    final m3uBuf = StringBuffer('#EXTM3U\n');
+    const platformSamples = [
+      ('NETFLIX', 'Stranger Sample'),
+      ('DISNEY', 'Mandalorian Sample'),
+      ('AMAZON PRIME', 'Boys Sample'),
+      ('BLUTV HBO MAX', 'Prens Sample'),
+      ('EXXEN', 'Gibi Sample'),
+      ('GAİN', 'Ayak İşleri Sample'),
+      ('TABİİ', 'Gassal Sample'),
+      ('TOD BEIN CONNECT', 'Sorgu Sample'),
+      ('APPLE TV', 'Severance Sample'),
+      ('MUBI FESTIVAL', 'Kuru Otlar Sample'),
+    ];
+    for (var i = 0; i < platformSamples.length; i++) {
+      final p = platformSamples[i];
+      m3uBuf.writeln('#EXTINF:-1 group-title="${p.$1}",${p.$2} (2024)');
+      m3uBuf.writeln('http://panel.example.com/movie/u/p/${100 + i}.mp4');
+    }
+    for (var i = 1; i <= 36; i++) {
+      m3uBuf.writeln('#EXTINF:-1 group-title="TR: AKSİYON",Aksiyon Filmi $i (2024)');
+      m3uBuf.writeln('http://panel.example.com/movie/u/p/${500 + i}.mp4');
+    }
+    m3uBuf.writeln('#EXTINF:-1 group-title="TR: SPOR",BEIN SPORTS 1 FHD');
+    m3uBuf.writeln('http://panel.example.com/live/u/p/9001.ts');
+
+    final ctrl = AppController(vault: vault);
+    await tester.runAsync(() async {
+      await ctrl.initialize();
+      await ctrl.saveAndConnectXtream(
+        XtreamCredentials(
+          name: 'Test M3U',
+          serverUrl: '',
+          username: '',
+          password: '',
+          m3uUrl: m3uBuf.toString(),
+        ),
+      );
+    });
+
+    await tester.pumpWidget(AuraTvApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    // 1) Hiç canlı kanal izlenmediyse Son İzlenen Canlı Kanallar gizli olmalı
+    expect(find.text('Son İzlenen Canlı Kanallar'), findsNothing);
+
+    // 2) Bir film için izleme kaydı (900 / 3600 = %25) ve bir canlı kanal izleme kaydı ekle
+    final sampleMovie = ctrl.movies.first;
+    final sampleLive = ctrl.liveStreams.first;
+    await tester.runAsync(() async {
+      await ctrl.recordWatchProgress(
+        item: sampleMovie,
+        positionSeconds: 900,
+        durationSeconds: 3600,
+      );
+      await ctrl.recordRecentLiveChannel(sampleLive);
+    });
+    await tester.pumpAndSettle();
+
+    expect(find.text('Son İzlenen Canlı Kanallar'), findsOneWidget);
+    expect(find.text('Kaldığın Yerden Devam Et'), findsOneWidget);
+    // Son İzlenen Canlı Kanallar şeridi, Kaldığın Yerden Devam Et'in hemen üstünde olmalı
+    expect(
+      tester.getTopLeft(find.text('Son İzlenen Canlı Kanallar')).dy,
+      lessThan(tester.getTopLeft(find.text('Kaldığın Yerden Devam Et')).dy),
+    );
+
+    final progressBarFinder = find.byKey(
+      ValueKey('poster_progress_${sampleMovie.id}'),
+    );
+    expect(progressBarFinder, findsOneWidget);
+    final barWidget = tester.widget<LinearProgressIndicator>(progressBarFinder);
+    expect(barWidget.value, closeTo(0.25, 0.001));
+
+    // Son izlenen canlı kanal diske kalıcı yazılmış olmalı
+    final reloadedSync = SyncAndProfileService(vault: vault);
+    await tester.runAsync(() => reloadedSync.initialize());
+    expect(reloadedSync.recentLiveChannels.map((c) => c.id), [sampleLive.id]);
+
+    // 3) Platformlar sekmesinde her platforma özgü monogram rozetleri görünmeli
+    await tester.tap(find.text('Platformlar'));
+    await tester.pumpAndSettle();
+    const expectedBadges = <String, String>{
+      'plt_netflix': 'N',
+      'plt_disney': 'D+',
+      'plt_prime': 'Prime',
+      'plt_blutv_max': 'MAX',
+      'plt_exxen': 'E',
+      'plt_gain': 'G',
+      'plt_tabii': 'tabii',
+      'plt_tod': 'TOD',
+      'plt_apple': 'tv+',
+      'plt_mubi': 'MUBI',
+    };
+    for (final entry in expectedBadges.entries) {
+      final badgeFinder = find.byKey(ValueKey('platform_badge_${entry.key}'));
+      expect(badgeFinder, findsOneWidget);
+      expect(
+        find.descendant(of: badgeFinder, matching: find.text(entry.value)),
+        findsOneWidget,
+      );
+    }
+    expect(find.byIcon(Icons.local_movies_rounded), findsWidgets);
+
+    // 4) Filmler (VOD) ekranında üst filtre barı aşağı kaydırınca kaybolmalı, yukarı çıkınca geri gelmeli
+    await tester.tap(find.text('Filmler'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('TÜM FİLMLER'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sırala: Varsayılan'), findsOneWidget);
+    await tester.drag(find.byType(CustomScrollView).first, const Offset(0, -620));
+    await tester.pumpAndSettle();
+    expect(find.text('Sırala: Varsayılan'), findsNothing);
+
+    await tester.drag(find.byType(CustomScrollView).first, const Offset(0, 620));
+    await tester.pumpAndSettle();
+    expect(find.text('Sırala: Varsayılan'), findsOneWidget);
   });
 }

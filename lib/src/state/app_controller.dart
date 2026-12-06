@@ -112,6 +112,7 @@ class AppController extends ChangeNotifier {
   List<MediaItem> _idxLangSeries = const [];
 
   Map<String, List<MediaItem>> _liveByCatId = const {};
+  Map<String, MediaItem> _liveById = const {};
   Map<String, List<MediaItem>> _moviesByCatId = const {};
   Map<String, List<MediaItem>> _seriesByCatId = const {};
   List<PlatformFolderBucket> _idxPlatformBuckets = const [];
@@ -199,6 +200,11 @@ class AppController extends ChangeNotifier {
 
   /// Öğe bir harici kaynaktan (`ext_<id>`) geliyorsa ilgili kaynağın HTTP başlıklarını döndürür.
   Map<String, String>? externalHeadersForItem(MediaItem item) {
+    if (item.kind == MediaKind.live &&
+        (item.directStreamUrl ?? '').trim().isNotEmpty &&
+        syncService.recentLiveChannels.firstOrNull?.id != item.id) {
+      Future.microtask(() => recordRecentLiveChannel(item));
+    }
     final cat = item.categoryId;
     if (cat.startsWith('ext_')) {
       final srcId = cat.substring(4);
@@ -259,6 +265,27 @@ class AppController extends ChangeNotifier {
   List<MediaItem> get languageFilteredSeries => _idxLangSeries;
 
   List<PlatformFolderBucket> get platformBuckets => _idxPlatformBuckets;
+
+  /// Aktif profilde izlenmiş son canlı kanallar (hiç kanal izlenmediyse boş liste).
+  List<MediaItem> get recentLiveChannels {
+    final raw = syncService.recentLiveChannels;
+    if (raw.isEmpty) return const [];
+    final hideAdult = syncService.activeProfile.restrictAdultCategories;
+    final out = <MediaItem>[];
+    for (final saved in raw) {
+      final fresh = _liveById[saved.id] ?? saved;
+      if (hideAdult && fresh.isAdultContent) continue;
+      if ((fresh.directStreamUrl ?? '').trim().isEmpty) continue;
+      out.add(fresh);
+    }
+    return out;
+  }
+
+  Future<void> recordRecentLiveChannel(MediaItem item) async {
+    if (item.kind != MediaKind.live) return;
+    await syncService.recordRecentLiveChannel(item);
+    notifyListeners();
+  }
 
   List<MediaItem> liveStreamsInCategory(String categoryId) =>
       _liveByCatId[categoryId] ?? const [];
@@ -406,6 +433,9 @@ class AppController extends ChangeNotifier {
     }
 
     _liveByCatId = groupByCat(_idxLangLiveStreams);
+    _liveById = {
+      for (final ch in _idxLiveStreams) ch.id: ch,
+    };
     _moviesByCatId = groupByCat(_idxLangMovies);
     _seriesByCatId = groupByCat(_idxLangSeries);
 

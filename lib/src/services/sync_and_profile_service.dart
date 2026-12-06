@@ -20,6 +20,7 @@ import '../storage/secure_vault.dart';
 ///    kullanıcının kendi `syncGroupKey` parolasıyla şifrelenmiş veri taşır.
 class SyncAndProfileService {
   static const _kStateFile = 'user_state_v1.json';
+  static const int _kMaxRecentLiveChannels = 20;
 
   final SecureVault _vault;
   final Dio _dio;
@@ -33,6 +34,8 @@ class SyncAndProfileService {
   final Map<String, Map<String, WatchProgress>> _progressByProfile = {};
   // profileId -> itemId -> MediaItem
   final Map<String, Map<String, MediaItem>> _favoritesByProfile = {};
+  // profileId -> ordered recent live MediaItems (newest first)
+  final Map<String, List<MediaItem>> _recentLiveByProfile = {};
 
   HttpServer? _lanServer;
   String? _lanPin;
@@ -124,6 +127,33 @@ class SyncAndProfileService {
         _favoritesByProfile[pid] = inner;
       }
     }
+
+    _recentLiveByProfile.clear();
+    final rawRecentLive = map['recentLive'];
+    if (rawRecentLive is Map) {
+      for (final pEntry in rawRecentLive.entries) {
+        final pid = '${pEntry.key}';
+        final items = <MediaItem>[];
+        final seen = <String>{};
+        if (pEntry.value is List) {
+          for (final rawItem in pEntry.value as List) {
+            if (rawItem is Map) {
+              final mi = MediaItem.fromJson(
+                Map<String, dynamic>.from(rawItem),
+              );
+              if (mi.id.isNotEmpty &&
+                  mi.kind == MediaKind.live &&
+                  seen.add(mi.id)) {
+                items.add(mi);
+              }
+            }
+          }
+        }
+        if (items.isNotEmpty) {
+          _recentLiveByProfile[pid] = items;
+        }
+      }
+    }
   }
 
   // --- Profil & PIN İşlemleri ---
@@ -175,6 +205,7 @@ class SyncAndProfileService {
     _profiles.removeWhere((p) => p.id == profileId);
     _progressByProfile.remove(profileId);
     _favoritesByProfile.remove(profileId);
+    _recentLiveByProfile.remove(profileId);
     if (_activeProfileId == profileId) {
       _activeProfileId = _profiles.first.id;
     }
@@ -208,6 +239,28 @@ class SyncAndProfileService {
 
   Future<void> removeWatchProgress(String contentKey) async {
     _progressByProfile[_activeProfileId]?.remove(contentKey);
+    await _persist();
+  }
+
+  // --- Son İzlenen Canlı Kanallar ---
+
+  List<MediaItem> get recentLiveChannels {
+    final list = _recentLiveByProfile[_activeProfileId];
+    if (list == null || list.isEmpty) return const [];
+    return List.unmodifiable(list);
+  }
+
+  Future<void> recordRecentLiveChannel(MediaItem item) async {
+    if (item.kind != MediaKind.live || item.id.trim().isEmpty) return;
+    final current = List<MediaItem>.from(
+      _recentLiveByProfile[_activeProfileId] ?? const <MediaItem>[],
+    );
+    current.removeWhere((existing) => existing.id == item.id);
+    current.insert(0, item);
+    if (current.length > _kMaxRecentLiveChannels) {
+      current.removeRange(_kMaxRecentLiveChannels, current.length);
+    }
+    _recentLiveByProfile[_activeProfileId] = current;
     await _persist();
   }
 
@@ -590,6 +643,12 @@ class SyncAndProfileService {
         (pid, inner) => MapEntry(
           pid,
           inner.map((k, v) => MapEntry(k, v.toJson())),
+        ),
+      ),
+      'recentLive': _recentLiveByProfile.map(
+        (pid, list) => MapEntry(
+          pid,
+          list.map((i) => i.toJson()).toList(),
         ),
       ),
     });

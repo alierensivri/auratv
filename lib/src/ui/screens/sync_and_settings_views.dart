@@ -539,6 +539,7 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
   final _secondaryM3uCtrl = TextEditingController();
   final _tmdbCtrl = TextEditingController();
   final _openSubCtrl = TextEditingController();
+  int _selectedSectionTab = 0; // 0: IPTV & Oynatıcı, 1: Eklentiler & Bulut, 2: Cihazlar & LAN
   bool _saving = false;
   bool _savingSecondary = false;
 
@@ -580,10 +581,488 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
     super.dispose();
   }
 
+  Widget _buildSectionTabsBar(bool isCompact) {
+    const tabs = <({IconData icon, String label})>[
+      (icon: Icons.live_tv_rounded, label: 'IPTV & Oynatıcı'),
+      (icon: Icons.extension_rounded, label: 'Eklentiler & Bulut'),
+      (icon: Icons.cast_connected_rounded, label: 'Cihazlar & LAN'),
+    ];
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          for (var i = 0; i < tabs.length; i++) ...[
+            if (i > 0) const SizedBox(width: 10),
+            _SettingsSectionTabButton(
+              key: ValueKey('settings_tab_$i'),
+              icon: tabs[i].icon,
+              label: tabs[i].label,
+              selected: _selectedSectionTab == i,
+              compact: isCompact,
+              onTap: () => setState(() => _selectedSectionTab = i),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _buildIptvAndPlayerSection({
+    required XtreamAccountStatus? status,
+    required bool isCompact,
+  }) {
+    return [
+      // Güvenlik Şeffaflık Özeti
+      Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: AuraColors.success.withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: AuraColors.success.withValues(alpha: 0.4),
+          ),
+        ),
+        child: const Row(
+          children: [
+            Icon(Icons.verified_user_rounded,
+                color: AuraColors.success, size: 30),
+            SizedBox(width: 14),
+            Expanded(
+              child: Text(
+                ' %100 Güvenli Mimari: Arka plan başlangıç kaydı (CurrentVersion\\Run) YOK • Gizli WebView YOK • Exit-Node / Proxy Tüneli YOK • Kapattığınız anda tamamen kapanır ve şifreleriniz cihazınızda donanım destekli (DPAPI/Keystore) şifreli tutulur.',
+                style: TextStyle(fontSize: 13.5, height: 1.4),
+              ),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 20),
+
+      // Xtream Codes Hesap Kartı
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const Text(
+                    'Xtream Codes veya M3U Bağlantısı',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                  ),
+                  if (status != null)
+                    Chip(
+                      backgroundColor: status.isActive
+                          ? AuraColors.success.withValues(alpha: 0.2)
+                          : AuraColors.danger.withValues(alpha: 0.2),
+                      label: Text(
+                        'Durum: ${status.status} (${status.activeConnections}/${status.maxConnections} aktif)',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _nameCtrl,
+                decoration: const InputDecoration(labelText: 'Hesap Başlığı'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _serverCtrl,
+                decoration: const InputDecoration(
+                  labelText:
+                      'Xtream Sunucu Adresi (ör. http://ornekpanel.com:8080)',
+                ),
+              ),
+              const SizedBox(height: 10),
+              if (isCompact) ...[
+                TextField(
+                  controller: _userCtrl,
+                  decoration: const InputDecoration(labelText: 'Kullanıcı Adı'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _passCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: 'Şifre'),
+                ),
+              ] else
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _userCtrl,
+                        decoration:
+                            const InputDecoration(labelText: 'Kullanıcı Adı'),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextField(
+                        controller: _passCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(labelText: 'Şifre'),
+                      ),
+                    ),
+                  ],
+                ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _m3uCtrl,
+                decoration: const InputDecoration(
+                  labelText:
+                      'Veya Doğrudan M3U / M3U8 Linki (Xtream yerine kullanmak isterseniz)',
+                ),
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 12,
+                children: [
+                  FilledButton.icon(
+                    onPressed: _saving
+                        ? null
+                        : () async {
+                            final creds = XtreamCredentials.smartParse(
+                              name: _nameCtrl.text,
+                              serverUrl: _serverCtrl.text,
+                              username: _userCtrl.text,
+                              password: _passCtrl.text,
+                              m3uUrl: _m3uCtrl.text,
+                            );
+                            _serverCtrl.text = creds.serverUrl;
+                            _userCtrl.text = creds.username;
+                            _passCtrl.text = creds.password;
+                            _m3uCtrl.text = creds.m3uUrl ?? '';
+                            if (!creds.isValid) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Lütfen Xtream bilgilerini veya geçerli bir M3U adresini girin.',
+                                  ),
+                                ),
+                              );
+                              return;
+                            }
+                            setState(() => _saving = true);
+                            try {
+                              await widget.controller
+                                  .saveAndConnectXtream(creds);
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'IPTV bağlantısı doğrulandı ve katalog yüklendi!',
+                                    ),
+                                  ),
+                                );
+                              }
+                            } catch (e) {
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text('$e')),
+                                );
+                              }
+                            } finally {
+                              if (mounted) setState(() => _saving = false);
+                            }
+                          },
+                    icon: _saving
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.link_rounded),
+                    label: Text(_saving ? 'Bağlanıyor...' : 'Doğrula ve Bağlan'),
+                  ),
+                  if (widget.controller.hasIptvAccount)
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        await widget.controller.disconnectXtream();
+                        setState(() {});
+                      },
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      label: const Text('Hesabı Kaldır'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+      const SizedBox(height: 18),
+
+      // Çoklu Ekran (Google TV + Telefon Aynı Anda İzleme), Kumanda Modu, Düşük Donanım & Yedek Hat Kartı
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(
+                    Icons.cast_connected_rounded,
+                    color: AuraColors.accentCyan,
+                  ),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Çoklu Ekran (Google TV + Telefon Aynı Anda İzleme)',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Google TV / Kumanda Modu (D-Pad Arayüzü)',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Durum: ${widget.controller.isTvMode ? 'TV Modu Aktif (Diyalog tabanlı arama + 2.5px kumanda odağı)' : 'Standart Masaüstü / Dokunmatik Mod'}${widget.controller.isDetectedAndroidTv ? ' • Android TV donanımı algılandı' : ''}',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: AuraColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: TvNavigationMode.values.map((mode) {
+                  final selected = widget.controller.tvNavigationMode == mode;
+                  return ChoiceChip(
+                    label: Text(mode.label),
+                    selected: selected,
+                    onSelected: (_) async {
+                      await widget.controller.setTvNavigationMode(mode);
+                      if (mounted) setState(() {});
+                    },
+                  );
+                }).toList(),
+              ),
+              const Divider(height: 18),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: widget.controller.lowResourceMode,
+                onChanged: (val) async {
+                  await widget.controller.setLowResourceMode(val);
+                  if (mounted) setState(() {});
+                },
+                title: const Text(
+                  'Düşük Donanım / Maksimum Hız Modu (Yavaş Android Box & Telefonlar İçin)',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: const Text(
+                  'RAM/GPU tüketen gölge efektlerini kapatır, afişleri küçülterek belleğe alır ve yerel önbellekle anında açılış + hızlı kanal geçişi sağlar.',
+                ),
+              ),
+              const Divider(height: 18),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: widget.controller.lanRelay.relayEnabledPref,
+                onChanged: (val) async {
+                  await widget.controller.setLanRelayEnabled(val);
+                  if (mounted) setState(() {});
+                },
+                title: const Text(
+                  'Ev İçi Ortak Yayın Rölesi (Aynı Yayını Tek Hatla Çoklu Cihazda İzle)',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: const Text(
+                  'Açık olduğunda Google TV / PC sunucudan tek 1 bağlantı çeker ve aynı Wi-Fi ağındaki telefonunuza yayını kesintisiz paylaştırır.',
+                ),
+              ),
+              const Divider(height: 22),
+              const Text(
+                'Farklı Bir Kanalı Aynı Anda İzlemek İçin 2. / Yedek M3U Listesi',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Ana IPTV paketiniz tek bağlantılıysa (1/1), Google TV açıkken telefondan TV\'yi kesmeden farklı kanal izlemek için buraya ikinci bir M3U linki ekleyebilir veya ücretsiz açık ulusal kanalları yükleyebilirsiniz.',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: AuraColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _secondaryM3uCtrl,
+                decoration: const InputDecoration(
+                  labelText:
+                      'Yedek M3U Linki (Ana aboneliğinizden bağımsız çalışır)',
+                ),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: _savingSecondary
+                        ? null
+                        : () async {
+                            setState(() => _savingSecondary = true);
+                            try {
+                              await widget.controller.saveSecondaryM3u(
+                                _secondaryM3uCtrl.text,
+                              );
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Yedek kanal listesi kaydedildi (Canlı TV > Yedek / Açık Kanallar klasörü).',
+                                    ),
+                                  ),
+                                );
+                              }
+                            } finally {
+                              if (mounted) {
+                                setState(() => _savingSecondary = false);
+                              }
+                            }
+                          },
+                    icon: const Icon(Icons.save_rounded, size: 18),
+                    label: Text(
+                      _savingSecondary
+                          ? 'Yükleniyor...'
+                          : 'Yedek Listeyi Kaydet',
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _savingSecondary
+                        ? null
+                        : () async {
+                            _secondaryM3uCtrl.text =
+                                AppController.kPublicTurkishFtaM3uUrl;
+                            setState(() => _savingSecondary = true);
+                            try {
+                              await widget.controller.saveSecondaryM3u(
+                                AppController.kPublicTurkishFtaM3uUrl,
+                              );
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Açık Türkiye kanalları yedek klasör olarak eklendi!',
+                                    ),
+                                  ),
+                                );
+                              }
+                            } finally {
+                              if (mounted) {
+                                setState(() => _savingSecondary = false);
+                              }
+                            }
+                          },
+                    icon: const Icon(Icons.public_rounded, size: 18),
+                    label: const Text(
+                      'Açık Ulusal Kanalları (FTA) Yedek Olarak Yükle',
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _buildAddonsAndCloudSection() {
+    return [
+      StremioAddonsSettingsCard(controller: widget.controller),
+      const SizedBox(height: 18),
+      WebDavSettingsSection(controller: widget.controller),
+      const SizedBox(height: 18),
+      // İsteğe Bağlı TMDB & OpenSubtitles Anahtarları
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Zengin Afiş (TMDB) ve Çevrimiçi Altyazı (OpenSubtitles) Anahtarları',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'İsteğe bağlıdır. Kendi ücretsiz API anahtarlarınızı girdiğinizde Türkçe özetler, yüksek çözünürlüklü afişler ve oynatıcı içi altyazı indirme etkinleşir.',
+                style: TextStyle(color: AuraColors.textSecondary),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _tmdbCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'TMDB API Key (v3)',
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _openSubCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'OpenSubtitles.com REST API Key',
+                ),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.tonalIcon(
+                onPressed: () async {
+                  await widget.controller.vault.saveTmdbApiKey(_tmdbCtrl.text);
+                  await widget.controller.vault
+                      .saveOpenSubtitlesApiKey(_openSubCtrl.text);
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content:
+                            Text('API anahtarları şifreli kasaya kaydedildi.'),
+                      ),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.key_rounded),
+                label: const Text('Anahtarları Kaydet'),
+              ),
+            ],
+          ),
+        ),
+      ),
+      const SizedBox(height: 18),
+      TraktSettingsCard(controller: widget.controller),
+    ];
+  }
+
+  List<Widget> _buildDevicesAndLanSection() {
+    return [
+      LanRemoteSettingsCard(controller: widget.controller),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final status = widget.controller.accountStatus;
     final isCompact = MediaQuery.sizeOf(context).width < 600;
+
+    final sectionChildren = switch (_selectedSectionTab) {
+      1 => _buildAddonsAndCloudSection(),
+      2 => _buildDevicesAndLanSection(),
+      _ => _buildIptvAndPlayerSection(status: status, isCompact: isCompact),
+    };
 
     return ListView(
       padding: EdgeInsets.all(isCompact ? 14 : 24),
@@ -595,444 +1074,112 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
             fontWeight: FontWeight.w800,
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
+        _buildSectionTabsBar(isCompact),
+        const SizedBox(height: 18),
+        ...sectionChildren,
+      ],
+    );
+  }
+}
 
-        // Güvenlik Şeffaflık Özeti
-        Container(
-          padding: const EdgeInsets.all(16),
+class _SettingsSectionTabButton extends StatefulWidget {
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final bool compact;
+  final VoidCallback onTap;
+
+  const _SettingsSectionTabButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.compact,
+    required this.onTap,
+  });
+
+  @override
+  State<_SettingsSectionTabButton> createState() =>
+      _SettingsSectionTabButtonState();
+}
+
+class _SettingsSectionTabButtonState extends State<_SettingsSectionTabButton> {
+  bool _focused = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = widget.selected;
+    final highlighted = _focused || _hovered;
+    return FocusableActionDetector(
+      onShowFocusHighlight: (v) {
+        setState(() => _focused = v);
+        if (v) {
+          Scrollable.ensureVisible(
+            context,
+            alignment: 0.4,
+            duration: const Duration(milliseconds: 120),
+          );
+        }
+      },
+      onShowHoverHighlight: (v) => setState(() => _hovered = v),
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            widget.onTap();
+            return null;
+          },
+        ),
+      },
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: EdgeInsets.symmetric(
+            horizontal: widget.compact ? 12 : 16,
+            vertical: widget.compact ? 9 : 11,
+          ),
           decoration: BoxDecoration(
-            color: AuraColors.success.withValues(alpha: 0.12),
-            borderRadius: BorderRadius.circular(14),
+            color: active
+                ? AuraColors.accent.withValues(alpha: 0.24)
+                : (highlighted
+                    ? AuraColors.bgElevated
+                    : AuraColors.bgSurface),
+            borderRadius: BorderRadius.circular(12),
             border: Border.all(
-              color: AuraColors.success.withValues(alpha: 0.4),
+              color: _focused
+                  ? AuraColors.accentCyan
+                  : (active
+                      ? AuraColors.accentCyan.withValues(alpha: 0.72)
+                      : Colors.white.withValues(alpha: 0.12)),
+              width: _focused ? 2.5 : (active ? 1.6 : 1.0),
             ),
           ),
-          child: const Row(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.verified_user_rounded,
-                  color: AuraColors.success, size: 30),
-              SizedBox(width: 14),
-              Expanded(
-                child: Text(
-                  ' %100 Güvenli Mimari: Arka plan başlangıç kaydı (CurrentVersion\\Run) YOK • Gizli WebView YOK • Exit-Node / Proxy Tüneli YOK • Kapattığınız anda tamamen kapanır ve şifreleriniz cihazınızda donanım destekli (DPAPI/Keystore) şifreli tutulur.',
-                  style: TextStyle(fontSize: 13.5, height: 1.4),
+              Icon(
+                widget.icon,
+                size: widget.compact ? 17 : 19,
+                color: active
+                    ? AuraColors.accentCyan
+                    : (highlighted ? Colors.white : AuraColors.textSecondary),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                widget.label,
+                style: TextStyle(
+                  fontSize: widget.compact ? 13 : 14,
+                  fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+                  color: active ? Colors.white : AuraColors.textSecondary,
                 ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 20),
-
-        // Xtream Codes Hesap Kartı
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(18),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    const Text(
-                      'Xtream Codes veya M3U Bağlantısı',
-                      style:
-                          TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
-                    ),
-                    if (status != null)
-                      Chip(
-                        backgroundColor: status.isActive
-                            ? AuraColors.success.withValues(alpha: 0.2)
-                            : AuraColors.danger.withValues(alpha: 0.2),
-                        label: Text(
-                          'Durum: ${status.status} (${status.activeConnections}/${status.maxConnections} aktif)',
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: _nameCtrl,
-                  decoration: const InputDecoration(labelText: 'Hesap Başlığı'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _serverCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Xtream Sunucu Adresi (ör. http://ornekpanel.com:8080)',
-                  ),
-                ),
-                const SizedBox(height: 10),
-                if (isCompact) ...[
-                  TextField(
-                    controller: _userCtrl,
-                    decoration:
-                        const InputDecoration(labelText: 'Kullanıcı Adı'),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: _passCtrl,
-                    obscureText: true,
-                    decoration: const InputDecoration(labelText: 'Şifre'),
-                  ),
-                ] else
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _userCtrl,
-                          decoration:
-                              const InputDecoration(labelText: 'Kullanıcı Adı'),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: TextField(
-                          controller: _passCtrl,
-                          obscureText: true,
-                          decoration: const InputDecoration(labelText: 'Şifre'),
-                        ),
-                      ),
-                    ],
-                  ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _m3uCtrl,
-                  decoration: const InputDecoration(
-                    labelText:
-                        'Veya Doğrudan M3U / M3U8 Linki (Xtream yerine kullanmak isterseniz)',
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Wrap(
-                  spacing: 12,
-                  children: [
-                    FilledButton.icon(
-                      onPressed: _saving
-                          ? null
-                          : () async {
-                              final creds = XtreamCredentials.smartParse(
-                                name: _nameCtrl.text,
-                                serverUrl: _serverCtrl.text,
-                                username: _userCtrl.text,
-                                password: _passCtrl.text,
-                                m3uUrl: _m3uCtrl.text,
-                              );
-                              _serverCtrl.text = creds.serverUrl;
-                              _userCtrl.text = creds.username;
-                              _passCtrl.text = creds.password;
-                              _m3uCtrl.text = creds.m3uUrl ?? '';
-                              if (!creds.isValid) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text(
-                                      'Lütfen Xtream bilgilerini veya geçerli bir M3U adresini girin.',
-                                    ),
-                                  ),
-                                );
-                                return;
-                              }
-                              setState(() => _saving = true);
-                              try {
-                                await widget.controller
-                                    .saveAndConnectXtream(creds);
-                                if (context.mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                      content: Text(
-                                        'IPTV bağlantısı doğrulandı ve katalog yüklendi!',
-                                      ),
-                                    ),
-                                  );
-                                }
-                              } catch (e) {
-                                if (context.mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text('$e')),
-                                  );
-                                }
-                              } finally {
-                                if (mounted) setState(() => _saving = false);
-                              }
-                            },
-                      icon: _saving
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.link_rounded),
-                      label: Text(_saving ? 'Bağlanıyor...' : 'Doğrula ve Bağlan'),
-                    ),
-                    if (widget.controller.hasIptvAccount)
-                      OutlinedButton.icon(
-                        onPressed: () async {
-                          await widget.controller.disconnectXtream();
-                          setState(() {});
-                        },
-                        icon: const Icon(Icons.delete_outline_rounded),
-                        label: const Text('Hesabı Kaldır'),
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 18),
-
-        // Çoklu Ekran (Google TV + Telefon Aynı Anda İzleme) & Yedek Hat Kartı
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(18),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Row(
-                  children: [
-                    Icon(
-                      Icons.cast_connected_rounded,
-                      color: AuraColors.accentCyan,
-                    ),
-                    SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        'Çoklu Ekran (Google TV + Telefon Aynı Anda İzleme)',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                const Text(
-                  'Google TV / Kumanda Modu (D-Pad Arayüzü)',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Durum: ${widget.controller.isTvMode ? 'TV Modu Aktif (Diyalog tabanlı arama + 2.5px kumanda odağı)' : 'Standart Masaüstü / Dokunmatik Mod'}${widget.controller.isDetectedAndroidTv ? ' • Android TV donanımı algılandı' : ''}',
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    color: AuraColors.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: TvNavigationMode.values.map((mode) {
-                    final selected =
-                        widget.controller.tvNavigationMode == mode;
-                    return ChoiceChip(
-                      label: Text(mode.label),
-                      selected: selected,
-                      onSelected: (_) async {
-                        await widget.controller.setTvNavigationMode(mode);
-                        if (mounted) setState(() {});
-                      },
-                    );
-                  }).toList(),
-                ),
-                const Divider(height: 18),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  value: widget.controller.lowResourceMode,
-                  onChanged: (val) async {
-                    await widget.controller.setLowResourceMode(val);
-                    if (mounted) setState(() {});
-                  },
-                  title: const Text(
-                    'Düşük Donanım / Maksimum Hız Modu (Yavaş Android Box & Telefonlar İçin)',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  subtitle: const Text(
-                    'RAM/GPU tüketen gölge efektlerini kapatır, afişleri küçülterek belleğe alır ve yerel önbellekle anında açılış + hızlı kanal geçişi sağlar.',
-                  ),
-                ),
-                const Divider(height: 18),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  value: widget.controller.lanRelay.relayEnabledPref,
-                  onChanged: (val) async {
-                    await widget.controller.setLanRelayEnabled(val);
-                    if (mounted) setState(() {});
-                  },
-                  title: const Text(
-                    'Ev İçi Ortak Yayın Rölesi (Aynı Yayını Tek Hatla Çoklu Cihazda İzle)',
-                    style: TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: const Text(
-                    'Açık olduğunda Google TV / PC sunucudan tek 1 bağlantı çeker ve aynı Wi-Fi ağındaki telefonunuza yayını kesintisiz paylaştırır.',
-                  ),
-                ),
-                const Divider(height: 22),
-                const Text(
-                  'Farklı Bir Kanalı Aynı Anda İzlemek İçin 2. / Yedek M3U Listesi',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 4),
-                const Text(
-                  'Ana IPTV paketiniz tek bağlantılıysa (1/1), Google TV açıkken telefondan TV\'yi kesmeden farklı kanal izlemek için buraya ikinci bir M3U linki ekleyebilir veya ücretsiz açık ulusal kanalları yükleyebilirsiniz.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: AuraColors.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _secondaryM3uCtrl,
-                  decoration: const InputDecoration(
-                    labelText:
-                        'Yedek M3U Linki (Ana aboneliğinizden bağımsız çalışır)',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: [
-                    FilledButton.tonalIcon(
-                      onPressed: _savingSecondary
-                          ? null
-                          : () async {
-                              setState(() => _savingSecondary = true);
-                              try {
-                                await widget.controller.saveSecondaryM3u(
-                                  _secondaryM3uCtrl.text,
-                                );
-                                if (context.mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                      content: Text(
-                                        'Yedek kanal listesi kaydedildi (Canlı TV > Yedek / Açık Kanallar klasörü).',
-                                      ),
-                                    ),
-                                  );
-                                }
-                              } finally {
-                                if (mounted) {
-                                  setState(() => _savingSecondary = false);
-                                }
-                              }
-                            },
-                      icon: const Icon(Icons.save_rounded, size: 18),
-                      label: Text(
-                        _savingSecondary
-                            ? 'Yükleniyor...'
-                            : 'Yedek Listeyi Kaydet',
-                      ),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _savingSecondary
-                          ? null
-                          : () async {
-                              _secondaryM3uCtrl.text =
-                                  AppController.kPublicTurkishFtaM3uUrl;
-                              setState(() => _savingSecondary = true);
-                              try {
-                                await widget.controller.saveSecondaryM3u(
-                                  AppController.kPublicTurkishFtaM3uUrl,
-                                );
-                                if (context.mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                      content: Text(
-                                        'Açık Türkiye kanalları yedek klasör olarak eklendi!',
-                                      ),
-                                    ),
-                                  );
-                                }
-                              } finally {
-                                if (mounted) {
-                                  setState(() => _savingSecondary = false);
-                                }
-                              }
-                            },
-                      icon: const Icon(Icons.public_rounded, size: 18),
-                      label: const Text(
-                        'Açık Ulusal Kanalları (FTA) Yedek Olarak Yükle',
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 18),
-
-        // Stremio Eklentileri (HTTP VOD) ve WebDAV Bulut Akışı
-        StremioAddonsSettingsCard(controller: widget.controller),
-        const SizedBox(height: 18),
-        WebDavSettingsSection(controller: widget.controller),
-        const SizedBox(height: 18),
-        LanRemoteSettingsCard(controller: widget.controller),
-        const SizedBox(height: 18),
-        TraktSettingsCard(controller: widget.controller),
-        const SizedBox(height: 18),
-        DownloadStorageQuotaCard(controller: widget.controller),
-        const SizedBox(height: 18),
-
-        // İsteğe Bağlı TMDB & OpenSubtitles Anahtarları
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(18),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Zengin Afiş (TMDB) ve Çevrimiçi Altyazı (OpenSubtitles) Anahtarları',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  'İsteğe bağlıdır. Kendi ücretsiz API anahtarlarınızı girdiğinizde Türkçe özetler, yüksek çözünürlüklü afişler ve oynatıcı içi altyazı indirme etkinleşir.',
-                  style: TextStyle(color: AuraColors.textSecondary),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _tmdbCtrl,
-                  obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'TMDB API Key (v3)',
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _openSubCtrl,
-                  obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'OpenSubtitles.com REST API Key',
-                  ),
-                ),
-                const SizedBox(height: 14),
-                FilledButton.tonalIcon(
-                  onPressed: () async {
-                    await widget.controller.vault.saveTmdbApiKey(_tmdbCtrl.text);
-                    await widget.controller.vault
-                        .saveOpenSubtitlesApiKey(_openSubCtrl.text);
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('API anahtarları şifreli kasaya kaydedildi.'),
-                        ),
-                      );
-                    }
-                  },
-                  icon: const Icon(Icons.key_rounded),
-                  label: const Text('Anahtarları Kaydet'),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ],
+      ),
     );
   }
 }
@@ -1205,7 +1352,15 @@ class DownloadStorageQuotaCard extends StatelessWidget {
                           size: 17),
                       label: const Text('İzlenen İndirmeleri Şimdi Temizle'),
                     ),
-                    if (compact)
+                    if (compact) ...[
+                      FilterChip(
+                        visualDensity: VisualDensity.compact,
+                        label: const Text('İzle & Sil'),
+                        selected: policy.autoDeleteWatched,
+                        onSelected: (v) => dlMgr.updatePolicy(
+                          policy.copyWith(autoDeleteWatched: v),
+                        ),
+                      ),
                       ...DownloadStoragePolicy.presetQuotasMb.map((mb) {
                         return ChoiceChip(
                           visualDensity: VisualDensity.compact,
@@ -1217,6 +1372,7 @@ class DownloadStorageQuotaCard extends StatelessWidget {
                           ),
                         );
                       }),
+                    ],
                   ],
                 ),
               ],
