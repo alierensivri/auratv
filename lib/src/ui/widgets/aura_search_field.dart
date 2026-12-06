@@ -814,6 +814,13 @@ class _TvSearchDialogState extends State<_TvSearchDialog> {
     _textCtrl.selection = TextSelection.collapsed(
       offset: _textCtrl.text.length,
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _inputFocus.requestFocus();
+      SystemChannels.textInput
+          .invokeMethod<void>('TextInput.show')
+          .catchError((_) {});
+    });
   }
 
   @override
@@ -930,6 +937,493 @@ class _TvSearchDialogState extends State<_TvSearchDialog> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Ayarlar ve Eşitleme ekranlarındaki metin/şifre alanları için masaüstü,
+/// dokunmatik ve Google TV (D-Pad) uyumlu ortak form giriş bileşeni.
+///
+/// - **Masaüstü / Dokunmatik:** Normal [TextField] olarak çalışır; `textInputAction`
+///   ve `onSubmitted` ile `nextFocus()` geçişini destekler.
+/// - **Google TV / Kumanda Modu (`tvMode == true`):** Sayfada satır içi `TextField`
+///   oluşturmaz; D-Pad yön tuşlarıyla klavye kendiliğinden açılmadan kutular
+///   arasında gezilir. OK / Select / Enter ile metin giriş diyaloğu ve ekran
+///   klavyesi (`TextInput.show`) açılır; Tamam / İleri seçildiğinde değer
+///   kaydedilip odak bir sonraki kutuya/butona (`nextFocus`) aktarılır, Geri
+///   basıldığında odak aynı kutuda kalır.
+class AuraTvFormField extends StatefulWidget {
+  final TextEditingController controller;
+  final FocusNode? focusNode;
+  final String labelText;
+  final String? hintText;
+  final String? errorText;
+  final bool obscureText;
+  final TextInputType? keyboardType;
+  final TextInputAction textInputAction;
+  final bool isDense;
+  final Widget? suffixIcon;
+  final ValueChanged<String>? onChanged;
+  final ValueChanged<String>? onSubmitted;
+  final bool? tvMode;
+
+  const AuraTvFormField({
+    super.key,
+    required this.controller,
+    this.focusNode,
+    required this.labelText,
+    this.hintText,
+    this.errorText,
+    this.obscureText = false,
+    this.keyboardType,
+    this.textInputAction = TextInputAction.next,
+    this.isDense = false,
+    this.suffixIcon,
+    this.onChanged,
+    this.onSubmitted,
+    this.tvMode,
+  });
+
+  @override
+  State<AuraTvFormField> createState() => _AuraTvFormFieldState();
+}
+
+class _AuraTvFormFieldState extends State<AuraTvFormField> {
+  FocusNode? _internalFocusNode;
+  bool _focused = false;
+  bool _hovered = false;
+  bool _dialogOpen = false;
+
+  FocusNode get _effectiveFocusNode =>
+      widget.focusNode ??
+      (_internalFocusNode ??= FocusNode(debugLabel: 'AuraTvForm_${widget.labelText}'));
+
+  bool _resolveTvMode(BuildContext context) =>
+      widget.tvMode ?? AuraTvModeScope.isTvModeOf(context);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onTextChanged);
+    _effectiveFocusNode.addListener(_onFocusChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant AuraTvFormField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onTextChanged);
+      widget.controller.addListener(_onTextChanged);
+    }
+    if (oldWidget.focusNode != widget.focusNode) {
+      (oldWidget.focusNode ?? _internalFocusNode)
+          ?.removeListener(_onFocusChanged);
+      _effectiveFocusNode.addListener(_onFocusChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onTextChanged);
+    _effectiveFocusNode.removeListener(_onFocusChanged);
+    _internalFocusNode?.dispose();
+    super.dispose();
+  }
+
+  void _onTextChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onFocusChanged() {
+    final hasFocus = _effectiveFocusNode.hasFocus;
+    if (mounted && _focused != hasFocus) {
+      setState(() => _focused = hasFocus);
+      if (hasFocus && _resolveTvMode(context)) {
+        Scrollable.ensureVisible(
+          context,
+          alignment: 0.25,
+          duration: const Duration(milliseconds: 120),
+        );
+      }
+    }
+  }
+
+  Future<void> _openTvInputDialog() async {
+    if (_dialogOpen || !mounted) return;
+    _dialogOpen = true;
+    final submittedValue = await showDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dlgCtx) => _TvFormInputDialog(
+        initialValue: widget.controller.text,
+        labelText: widget.labelText,
+        hintText: widget.hintText,
+        obscureText: widget.obscureText,
+        keyboardType: widget.keyboardType,
+        textInputAction: widget.textInputAction,
+      ),
+    );
+    _dialogOpen = false;
+    SystemChannels.textInput
+        .invokeMethod<void>('TextInput.hide')
+        .catchError((_) {});
+    if (!mounted) return;
+
+    if (submittedValue != null) {
+      widget.controller.value = TextEditingValue(
+        text: submittedValue,
+        selection: TextSelection.collapsed(offset: submittedValue.length),
+      );
+      widget.onChanged?.call(submittedValue);
+      widget.onSubmitted?.call(submittedValue);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _effectiveFocusNode.requestFocus();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          _effectiveFocusNode.nextFocus();
+        });
+      });
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _effectiveFocusNode.requestFocus();
+      });
+    }
+  }
+
+  KeyEventResult _handleTvBoxKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.gameButtonA ||
+        key == LogicalKeyboardKey.space) {
+      unawaited(_openTvInputDialog());
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isTv = _resolveTvMode(context);
+    if (!isTv) {
+      return DpadTextFieldEscape(
+        child: TextField(
+          controller: widget.controller,
+          focusNode: _effectiveFocusNode,
+          obscureText: widget.obscureText,
+          keyboardType: widget.keyboardType,
+          textInputAction: widget.textInputAction,
+          onChanged: widget.onChanged,
+          onSubmitted: (val) {
+            widget.onSubmitted?.call(val);
+            FocusScope.of(context).nextFocus();
+          },
+          decoration: InputDecoration(
+            labelText: widget.labelText,
+            hintText: widget.hintText,
+            errorText: widget.errorText,
+            isDense: widget.isDense,
+            suffixIcon: widget.suffixIcon,
+          ),
+        ),
+      );
+    }
+
+    final rawText = widget.controller.text;
+    final hasText = rawText.isNotEmpty;
+    final displayValue = !hasText
+        ? (widget.hintText ?? 'Yazmak için OK tuşuna basın...')
+        : (widget.obscureText
+            ? '•' * rawText.length.clamp(6, 16)
+            : rawText);
+    final highlighted = _focused || _hovered;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Focus(
+          focusNode: _effectiveFocusNode,
+          onKeyEvent: _handleTvBoxKeyEvent,
+          child: MouseRegion(
+            onEnter: (_) => setState(() => _hovered = true),
+            onExit: (_) => setState(() => _hovered = false),
+            child: InkWell(
+              canRequestFocus: false,
+              borderRadius: BorderRadius.circular(12),
+              onTap: _openTvInputDialog,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                width: double.infinity,
+                padding: EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: widget.isDense ? 9 : 11,
+                ),
+                decoration: BoxDecoration(
+                  color: AuraColors.bgElevated,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: _focused
+                        ? AuraColors.accentCyan
+                        : (widget.errorText != null
+                            ? AuraColors.danger
+                            : (highlighted
+                                ? AuraColors.accent.withValues(alpha: 0.65)
+                                : Colors.white.withValues(alpha: 0.14))),
+                    width: _focused ? 2.5 : 1.1,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            widget.labelText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: _focused
+                                  ? AuraColors.accentCyan
+                                  : AuraColors.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            displayValue,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: widget.isDense ? 13.5 : 14.5,
+                              fontWeight:
+                                  hasText ? FontWeight.w600 : FontWeight.w400,
+                              color: hasText
+                                  ? AuraColors.textPrimary
+                                  : AuraColors.textSecondary
+                                      .withValues(alpha: 0.72),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    if (_focused)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AuraColors.accentCyan.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Text(
+                          'OK',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                            color: AuraColors.accentCyan,
+                          ),
+                        ),
+                      )
+                    else
+                      Icon(
+                        widget.obscureText
+                            ? Icons.lock_outline_rounded
+                            : Icons.edit_outlined,
+                        size: 17,
+                        color: AuraColors.textSecondary,
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (widget.errorText != null && widget.errorText!.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(left: 12, top: 4),
+            child: Text(
+              widget.errorText!,
+              style: const TextStyle(fontSize: 11.5, color: AuraColors.danger),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _TvFormInputDialog extends StatefulWidget {
+  final String initialValue;
+  final String labelText;
+  final String? hintText;
+  final bool obscureText;
+  final TextInputType? keyboardType;
+  final TextInputAction textInputAction;
+
+  const _TvFormInputDialog({
+    required this.initialValue,
+    required this.labelText,
+    this.hintText,
+    required this.obscureText,
+    this.keyboardType,
+    required this.textInputAction,
+  });
+
+  @override
+  State<_TvFormInputDialog> createState() => _TvFormInputDialogState();
+}
+
+class _TvFormInputDialogState extends State<_TvFormInputDialog> {
+  late final TextEditingController _textCtrl;
+  final FocusNode _inputFocus = FocusNode(debugLabel: 'TvFormDialogInput');
+  late bool _obscure;
+  bool _closing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _obscure = widget.obscureText;
+    _textCtrl = TextEditingController(text: widget.initialValue);
+    _textCtrl.selection = TextSelection.collapsed(
+      offset: _textCtrl.text.length,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _inputFocus.requestFocus();
+      SystemChannels.textInput
+          .invokeMethod<void>('TextInput.show')
+          .catchError((_) {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _inputFocus.dispose();
+    _textCtrl.dispose();
+    super.dispose();
+  }
+
+  void _confirm() {
+    if (_closing || !mounted) return;
+    _closing = true;
+    Navigator.of(context).pop(_textCtrl.text);
+  }
+
+  void _cancel() {
+    if (_closing || !mounted) return;
+    _closing = true;
+    Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) {
+          _closing = true;
+          return;
+        }
+        _cancel();
+      },
+      child: Focus(
+        canRequestFocus: false,
+        onKeyEvent: (_, event) {
+          final key = event.logicalKey;
+          if (key == LogicalKeyboardKey.escape ||
+              key == LogicalKeyboardKey.goBack ||
+              key == LogicalKeyboardKey.browserBack) {
+            if (event is KeyDownEvent) {
+              _cancel();
+            }
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: AlertDialog(
+          backgroundColor: AuraColors.bgSurface,
+          title: Row(
+            children: [
+              Icon(
+                widget.obscureText
+                    ? Icons.lock_outline_rounded
+                    : Icons.keyboard_alt_outlined,
+                color: AuraColors.accentCyan,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  widget.labelText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 480,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                DpadTextFieldEscape(
+                  child: TextField(
+                    key: const ValueKey('tv_form_dialog_textfield'),
+                    controller: _textCtrl,
+                    focusNode: _inputFocus,
+                    autofocus: true,
+                    obscureText: _obscure,
+                    keyboardType: widget.keyboardType,
+                    textInputAction: widget.textInputAction,
+                    onSubmitted: (_) => _confirm(),
+                    decoration: InputDecoration(
+                      labelText: widget.labelText,
+                      hintText: widget.hintText,
+                      suffixIcon: widget.obscureText
+                          ? IconButton(
+                              tooltip: _obscure ? 'Göster' : 'Gizle',
+                              onPressed: () =>
+                                  setState(() => _obscure = !_obscure),
+                              icon: Icon(
+                                _obscure
+                                    ? Icons.visibility_rounded
+                                    : Icons.visibility_off_rounded,
+                                size: 19,
+                              ),
+                            )
+                          : null,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: _cancel,
+              child: const Text('İptal'),
+            ),
+            FilledButton.icon(
+              onPressed: _confirm,
+              icon: const Icon(Icons.check_rounded, size: 18),
+              label: const Text('Tamam'),
+            ),
+          ],
         ),
       ),
     );

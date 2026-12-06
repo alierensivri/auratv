@@ -47,6 +47,34 @@ class _HomeShellState extends State<HomeShell> {
   final _searchCtrl = TextEditingController();
   String _searchQuery = '';
   int _searchRequestSeq = 0;
+  DateTime? _subRouteReturnCooldownUntil;
+  Timer? _subRouteCooldownClearTimer;
+
+  void _markReturnedFromSubRoute() {
+    if (!mounted) return;
+    _subRouteReturnCooldownUntil =
+        DateTime.now().add(const Duration(milliseconds: 450));
+    _subRouteCooldownClearTimer?.cancel();
+    setState(() {});
+    _subRouteCooldownClearTimer =
+        Timer(const Duration(milliseconds: 470), () {
+      if (mounted) setState(() {});
+    });
+  }
+
+  bool get _isInSubRouteBackCooldown {
+    final localUntil = _subRouteReturnCooldownUntil;
+    if (localUntil != null && DateTime.now().isBefore(localUntil)) {
+      return true;
+    }
+    final lastPlayerPop = AuraPlayerScreen.lastPlayerPopNotifier.value;
+    if (lastPlayerPop != null &&
+        DateTime.now().difference(lastPlayerPop) <
+            const Duration(milliseconds: 450)) {
+      return true;
+    }
+    return false;
+  }
 
   List<GenreBucket> _availableGenresFor(String key, List<MediaItem> source) {
     final cached = _genreBucketsCache[key];
@@ -94,6 +122,8 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void initState() {
     super.initState();
+    AuraPlayerScreen.lastPlayerPopNotifier
+        .addListener(_markReturnedFromSubRoute);
     widget.controller.lanRemote.onIncomingPlayRequest =
         _handleIncomingLanRemotePlay;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -111,22 +141,27 @@ class _HomeShellState extends State<HomeShell> {
     }
     // Rota kapanmasını beklemeden oynatıcıyı hemen aç ki /remote/play HTTP 200 yanıtı anında dönsün!
     unawaited(
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => AuraPlayerScreen(
-            controller: widget.controller,
-            item: req.item,
-            streamUrl: req.streamUrl,
-            episode: req.episode,
-            startPositionSeconds: req.startPositionSeconds,
-          ),
-        ),
-      ),
+      Navigator.of(context)
+          .push(
+            MaterialPageRoute<void>(
+              builder: (_) => AuraPlayerScreen(
+                controller: widget.controller,
+                item: req.item,
+                streamUrl: req.streamUrl,
+                episode: req.episode,
+                startPositionSeconds: req.startPositionSeconds,
+              ),
+            ),
+          )
+          .whenComplete(_markReturnedFromSubRoute),
     );
   }
 
   @override
   void dispose() {
+    _subRouteCooldownClearTimer?.cancel();
+    AuraPlayerScreen.lastPlayerPopNotifier
+        .removeListener(_markReturnedFromSubRoute);
     if (widget.controller.lanRemote.onIncomingPlayRequest ==
         _handleIncomingLanRemotePlay) {
       widget.controller.lanRemote.onIncomingPlayRequest = null;
@@ -195,7 +230,7 @@ class _HomeShellState extends State<HomeShell> {
       return;
     }
 
-    Navigator.of(context).push(
+    await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => MediaDetailScreen(
           controller: widget.controller,
@@ -203,16 +238,17 @@ class _HomeShellState extends State<HomeShell> {
         ),
       ),
     );
+    _markReturnedFromSubRoute();
   }
 
-  void _pushLivePlayer({
+  Future<void> _pushLivePlayer({
     required MediaItem item,
     required String streamUrl,
     List<MediaItem>? livePlaylist,
     ActiveLanBroadcast? joinedRelay,
-  }) {
+  }) async {
     unawaited(widget.controller.recordRecentLiveChannel(item));
-    Navigator.of(context).push(
+    await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => AuraPlayerScreen(
           controller: widget.controller,
@@ -223,6 +259,7 @@ class _HomeShellState extends State<HomeShell> {
         ),
       ),
     );
+    _markReturnedFromSubRoute();
   }
 
   Future<String?> _showMultiScreenChoiceDialog({
@@ -1316,6 +1353,7 @@ class _HomeShellState extends State<HomeShell> {
             (context, idx) {
               final item = visibleStreams[idx];
               return AuraPosterCard(
+                key: ValueKey('live_card_${item.id}'),
                 item: item,
                 expandToCell: true,
                 lowResourceMode: ctrl.lowResourceMode,
@@ -1333,9 +1371,10 @@ class _HomeShellState extends State<HomeShell> {
     }
 
     return PopScope(
-      canPop: !insideFolder,
+      canPop: !insideFolder && !_isInSubRouteBackCooldown,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && insideFolder) {
+        if (didPop || _isInSubRouteBackCooldown) return;
+        if (insideFolder) {
           setState(() {
             _selectedLiveCat = null;
             _catalogFilter = '';
@@ -1643,6 +1682,7 @@ class _HomeShellState extends State<HomeShell> {
               final item = filtered[idx];
               final dlId = '${item.kind.name}_${item.id}';
               return AuraPosterCard(
+                key: ValueKey('${tabKey}_card_${item.id}'),
                 item: item,
                 expandToCell: true,
                 lowResourceMode: ctrl.lowResourceMode,
@@ -1659,9 +1699,10 @@ class _HomeShellState extends State<HomeShell> {
     }
 
     return PopScope(
-      canPop: !insideFolder,
+      canPop: !insideFolder && !_isInSubRouteBackCooldown,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && insideFolder) {
+        if (didPop || _isInSubRouteBackCooldown) return;
+        if (insideFolder) {
           onSelectCat(null);
         }
       },
@@ -2306,9 +2347,10 @@ class _HomeShellState extends State<HomeShell> {
     }
 
     return PopScope(
-      canPop: !insideView,
+      canPop: !insideView && !_isInSubRouteBackCooldown,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && insideView) {
+        if (didPop || _isInSubRouteBackCooldown) return;
+        if (insideView) {
           setState(() {
             _selectedPlatformId = null;
             _platformKindFilter = 'ALL';

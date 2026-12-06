@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../models/media_models.dart';
 import '../../state/app_controller.dart';
 import '../theme/aura_theme.dart';
+import '../widgets/aura_search_field.dart';
 import 'lan_remote_sheet.dart';
 import 'stremio_addons_sheet.dart';
 import 'trakt_auth_dialog.dart';
@@ -57,11 +58,12 @@ class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
         builder: (ctx) => AlertDialog(
           backgroundColor: AuraColors.bgSurface,
           title: Text('${profile.name} PIN Kilidi'),
-          content: TextField(
+          content: AuraTvFormField(
             controller: pinCtrl,
             obscureText: true,
             keyboardType: TextInputType.number,
-            decoration: const InputDecoration(labelText: 'PIN Kodunu Girin'),
+            textInputAction: TextInputAction.done,
+            labelText: 'PIN Kodunu Girin',
           ),
           actions: [
             TextButton(
@@ -104,18 +106,18 @@ class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(
+              AuraTvFormField(
                 controller: nameCtrl,
-                decoration: const InputDecoration(labelText: 'Profil Adı'),
+                labelText: 'Profil Adı',
+                textInputAction: TextInputAction.next,
               ),
               const SizedBox(height: 10),
-              TextField(
+              AuraTvFormField(
                 controller: pinCtrl,
                 obscureText: true,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'İsteğe Bağlı PIN Kilidi',
-                ),
+                textInputAction: TextInputAction.done,
+                labelText: 'İsteğe Bağlı PIN Kilidi',
               ),
               const SizedBox(height: 10),
               SwitchListTile(
@@ -354,21 +356,19 @@ class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
                   children: [
                     SizedBox(
                       width: 240,
-                      child: TextField(
+                      child: AuraTvFormField(
                         controller: _lanHostCtrl,
-                        decoration: const InputDecoration(
-                          labelText: 'Cihaz IP:Port (ör. 192.168.1.25:54120)',
-                        ),
+                        labelText: 'Cihaz IP:Port (ör. 192.168.1.25:54120)',
+                        textInputAction: TextInputAction.next,
                       ),
                     ),
                     SizedBox(
                       width: 150,
-                      child: TextField(
+                      child: AuraTvFormField(
                         controller: _lanPinCtrl,
                         keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: '6 Haneli PIN',
-                        ),
+                        labelText: '6 Haneli PIN',
+                        textInputAction: TextInputAction.done,
                       ),
                     ),
                     FilledButton.tonalIcon(
@@ -439,28 +439,25 @@ class _SyncAndProfilesViewState extends State<SyncAndProfilesView> {
                   style: TextStyle(color: AuraColors.textSecondary),
                 ),
                 const SizedBox(height: 12),
-                TextField(
+                AuraTvFormField(
                   controller: _cloudUrlCtrl,
-                  decoration: const InputDecoration(
-                    labelText:
-                        'Kişisel Firebase / REST URL (ör. https://projem-default-rtdb.firebaseio.com)',
-                  ),
+                  labelText:
+                      'Kişisel Firebase / REST URL (ör. https://projem-default-rtdb.firebaseio.com)',
+                  textInputAction: TextInputAction.next,
                 ),
                 const SizedBox(height: 10),
-                TextField(
+                AuraTvFormField(
                   controller: _cloudKeyCtrl,
                   obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Gizli Grup Şifreleme Parolanız',
-                  ),
+                  labelText: 'Gizli Grup Şifreleme Parolanız',
+                  textInputAction: TextInputAction.next,
                 ),
                 const SizedBox(height: 10),
-                TextField(
+                AuraTvFormField(
                   controller: _cloudTokenCtrl,
                   obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'İsteğe Bağlı Yetki Anahtarı (Bearer Token)',
-                  ),
+                  labelText: 'İsteğe Bağlı Yetki Anahtarı (Bearer Token)',
+                  textInputAction: TextInputAction.done,
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -669,57 +666,59 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
                 ],
               ),
               const SizedBox(height: 14),
-              TextField(
+              AuraTvFormField(
                 controller: _nameCtrl,
-                decoration: const InputDecoration(labelText: 'Hesap Başlığı'),
+                labelText: 'Hesap Başlığı',
+                textInputAction: TextInputAction.next,
               ),
               const SizedBox(height: 10),
-              TextField(
+              AuraTvFormField(
                 controller: _serverCtrl,
-                decoration: const InputDecoration(
-                  labelText:
-                      'Xtream Sunucu Adresi (ör. http://ornekpanel.com:8080)',
-                ),
+                labelText:
+                    'Xtream Sunucu Adresi (ör. http://ornekpanel.com:8080)',
+                textInputAction: TextInputAction.next,
               ),
               const SizedBox(height: 10),
               if (isCompact) ...[
-                TextField(
+                AuraTvFormField(
                   controller: _userCtrl,
-                  decoration: const InputDecoration(labelText: 'Kullanıcı Adı'),
+                  labelText: 'Kullanıcı Adı',
+                  textInputAction: TextInputAction.next,
                 ),
                 const SizedBox(height: 10),
-                TextField(
+                AuraTvFormField(
                   controller: _passCtrl,
                   obscureText: true,
-                  decoration: const InputDecoration(labelText: 'Şifre'),
+                  labelText: 'Şifre',
+                  textInputAction: TextInputAction.next,
                 ),
               ] else
                 Row(
                   children: [
                     Expanded(
-                      child: TextField(
+                      child: AuraTvFormField(
                         controller: _userCtrl,
-                        decoration:
-                            const InputDecoration(labelText: 'Kullanıcı Adı'),
+                        labelText: 'Kullanıcı Adı',
+                        textInputAction: TextInputAction.next,
                       ),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
-                      child: TextField(
+                      child: AuraTvFormField(
                         controller: _passCtrl,
                         obscureText: true,
-                        decoration: const InputDecoration(labelText: 'Şifre'),
+                        labelText: 'Şifre',
+                        textInputAction: TextInputAction.next,
                       ),
                     ),
                   ],
                 ),
               const SizedBox(height: 12),
-              TextField(
+              AuraTvFormField(
                 controller: _m3uCtrl,
-                decoration: const InputDecoration(
-                  labelText:
-                      'Veya Doğrudan M3U / M3U8 Linki (Xtream yerine kullanmak isterseniz)',
-                ),
+                labelText:
+                    'Veya Doğrudan M3U / M3U8 Linki (Xtream yerine kullanmak isterseniz)',
+                textInputAction: TextInputAction.done,
               ),
               const SizedBox(height: 16),
               Wrap(
@@ -899,12 +898,11 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
                 ),
               ),
               const SizedBox(height: 12),
-              TextField(
+              AuraTvFormField(
                 controller: _secondaryM3uCtrl,
-                decoration: const InputDecoration(
-                  labelText:
-                      'Yedek M3U Linki (Ana aboneliğinizden bağımsız çalışır)',
-                ),
+                labelText:
+                    'Yedek M3U Linki (Ana aboneliğinizden bağımsız çalışır)',
+                textInputAction: TextInputAction.done,
               ),
               const SizedBox(height: 12),
               Wrap(
@@ -1005,20 +1003,18 @@ class _SettingsAndIptvViewState extends State<SettingsAndIptvView> {
                 style: TextStyle(color: AuraColors.textSecondary),
               ),
               const SizedBox(height: 12),
-              TextField(
+              AuraTvFormField(
                 controller: _tmdbCtrl,
                 obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'TMDB API Key (v3)',
-                ),
+                labelText: 'TMDB API Key (v3)',
+                textInputAction: TextInputAction.next,
               ),
               const SizedBox(height: 10),
-              TextField(
+              AuraTvFormField(
                 controller: _openSubCtrl,
                 obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'OpenSubtitles.com REST API Key',
-                ),
+                labelText: 'OpenSubtitles.com REST API Key',
+                textInputAction: TextInputAction.done,
               ),
               const SizedBox(height: 14),
               FilledButton.tonalIcon(

@@ -8,12 +8,14 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.speech.RecognizerIntent
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private val voiceChannelName = "com.auratv.app/voice_search"
+    private val wakelockChannelName = "auratv/wakelock"
     private val voiceRequestCode = 49231
     private var pendingVoiceResult: MethodChannel.Result? = null
     private var exoPlayerBridge: AuraExoPlayerBridge? = null
@@ -28,6 +30,19 @@ class MainActivity : FlutterActivity() {
         )
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
+            wakelockChannelName
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "setKeepScreenOn" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    applyKeepScreenOn(enabled)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
             voiceChannelName
         ).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -40,7 +55,22 @@ class MainActivity : FlutterActivity() {
                 "isAndroidTv" -> {
                     result.success(checkIsAndroidTv())
                 }
+                "setKeepScreenOn" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    applyKeepScreenOn(enabled)
+                    result.success(true)
+                }
                 else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun applyKeepScreenOn(enabled: Boolean) {
+        runOnUiThread {
+            if (enabled) {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
         }
     }
@@ -115,6 +145,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         exoPlayerBridge?.disposeAll()
         exoPlayerBridge = null
         super.onDestroy()

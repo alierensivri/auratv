@@ -21,6 +21,7 @@ import 'package:auratv/src/services/webdav_client.dart';
 import 'package:auratv/src/services/xtream_client.dart';
 import 'package:auratv/src/state/app_controller.dart';
 import 'package:auratv/src/storage/secure_vault.dart';
+import 'package:auratv/src/ui/player/aura_player_screen.dart';
 import 'package:auratv/src/ui/player/live_quick_zap_drawer.dart';
 import 'package:auratv/src/ui/player/next_episode_overlay.dart';
 import 'package:auratv/src/ui/theme/aura_theme.dart';
@@ -3774,5 +3775,334 @@ http://panel.example.com:8080/movie/ali/sifre/999.mkv
     await tester.drag(find.byType(CustomScrollView).first, const Offset(0, 620));
     await tester.pumpAndSettle();
     expect(find.text('Sırala: Varsayılan'), findsOneWidget);
+  });
+
+  test(
+      'VodHoldScrubController kısa basışta ±10 sn, basılı tutmada kademeli (10/30/60 sn) ara seek atmadan tek seferde konumlanır',
+      () async {
+    var currentPos = const Duration(minutes: 40, seconds: 40);
+    const totalDur = Duration(hours: 2);
+    var fakeNow = DateTime.utc(2026, 12, 6, 18, 0, 0);
+    final committedSeeks = <Duration>[];
+
+    final scrub = VodHoldScrubController(
+      getCurrentPosition: () => currentPos,
+      getDuration: () => totalDur,
+      onCommitSeek: (target) {
+        committedSeeks.add(target);
+        currentPos = target;
+      },
+      onStateChanged: () {},
+      clock: () => fakeNow,
+      releaseTimeout: const Duration(milliseconds: 80),
+    );
+
+    try {
+      // 1) Kısa tek basış: KeyDown -> KeyUp -> anında tek 1 kez +10 sn seek
+      scrub.onKeyDown(1);
+      expect(scrub.isScrubbing, isFalse);
+      expect(committedSeeks, isEmpty);
+      scrub.onKeyUp();
+      expect(committedSeeks, [const Duration(minutes: 40, seconds: 50)]);
+      committedSeeks.clear();
+
+      // 2) Basılı tutma (KeyRepeat): ara tekrarlarda 0 seek, kademeli 10 -> 30 -> 60 sn artış
+      currentPos = const Duration(minutes: 40, seconds: 40);
+      scrub.onKeyDown(1); // +10 -> 40:50
+      fakeNow = fakeNow.add(const Duration(milliseconds: 500));
+      scrub.onKeyRepeat(1); // < 1.5s: +10 -> 41:00
+      fakeNow = fakeNow.add(const Duration(milliseconds: 500));
+      scrub.onKeyRepeat(1); // < 1.5s: +10 -> 41:10
+      fakeNow = fakeNow.add(const Duration(milliseconds: 600)); // toplam 1.6s
+      scrub.onKeyRepeat(1); // >= 1.5s: +30 -> 41:40
+      fakeNow = fakeNow.add(const Duration(milliseconds: 400)); // toplam 2.0s
+      scrub.onKeyRepeat(1); // >= 1.5s: +30 -> 42:10
+
+      expect(scrub.isScrubbing, isTrue);
+      expect(committedSeeks, isEmpty); // Basılı tutulurken asla seekTo yollanmamalı!
+      expect(
+        VodHoldScrubController.formatScrubPreviewBadge(
+          scrub.targetPosition!,
+          scrub.originPosition!,
+        ),
+        '00:42:10 (+01:30)',
+      );
+
+      fakeNow = fakeNow.add(const Duration(milliseconds: 1700)); // toplam 3.7s
+      scrub.onKeyRepeat(1); // >= 3.5s: +60 -> 43:10
+      expect(scrub.targetPosition, const Duration(minutes: 43, seconds: 10));
+      expect(committedSeeks, isEmpty);
+
+      // Tuş bırakıldığında tek 1 kez birikmiş hedefe konumlanmalı
+      scrub.onKeyUp();
+      expect(scrub.isScrubbing, isFalse);
+      expect(committedSeeks, [const Duration(minutes: 43, seconds: 10)]);
+      committedSeeks.clear();
+
+      // 3) Geri sarma alt sınır (00:00:00) clamp ve 350ms hareketsizlik zaman aşımı ile tekil commit
+      currentPos = const Duration(seconds: 15);
+      scrub.onKeyDown(-1); // 00:05
+      scrub.onKeyRepeat(-1); // 00:00 (clamp)
+      expect(scrub.targetPosition, Duration.zero);
+      expect(
+        VodHoldScrubController.formatScrubPreviewBadge(
+          scrub.targetPosition!,
+          scrub.originPosition!,
+        ),
+        '00:00:00 (-00:15)',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(committedSeeks, [Duration.zero]);
+    } finally {
+      scrub.dispose();
+    }
+  });
+
+  testWidgets(
+      'AuraTvFormField TV modunda D-Pad ile klavyesiz gezer, OK ile TextInput.show çağırıp sonraki alana geçer ve Geri ile aynı alanda kalır',
+      (tester) async {
+    final serverCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    final serverFocus = FocusNode(debugLabel: 'ServerField');
+    final passFocus = FocusNode(debugLabel: 'PassField');
+    final saveBtnFocus = FocusNode(debugLabel: 'SaveBtn');
+    var textInputShowCount = 0;
+
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.textInput, (call) async {
+      if (call.method == 'TextInput.show') {
+        textInputShowCount++;
+      }
+      return null;
+    });
+
+    try {
+      await tester.pumpWidget(
+        AuraTvModeScope(
+          isTvMode: true,
+          child: MaterialApp(
+            shortcuts: <ShortcutActivator, Intent>{
+              ...WidgetsApp.defaultShortcuts,
+              const SingleActivator(LogicalKeyboardKey.select):
+                  const ActivateIntent(),
+            },
+            home: Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  children: [
+                    AuraTvFormField(
+                      controller: serverCtrl,
+                      focusNode: serverFocus,
+                      labelText: 'Xtream Sunucu Adresi',
+                      textInputAction: TextInputAction.next,
+                    ),
+                    const SizedBox(height: 12),
+                    AuraTvFormField(
+                      controller: passCtrl,
+                      focusNode: passFocus,
+                      obscureText: true,
+                      labelText: 'Şifre',
+                      textInputAction: TextInputAction.done,
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      focusNode: saveBtnFocus,
+                      onPressed: () {},
+                      child: const Text('Kaydet'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      serverFocus.requestFocus();
+      await tester.pumpAndSettle();
+
+      // 1) TV modunda ana ekranda satır içi TextField bulunmamalı ve klavye açılmamalı
+      expect(find.byType(TextField), findsNothing);
+      expect(serverFocus.hasFocus, isTrue);
+
+      // 2) Aşağı/Yukarı ok ile kutular arasında klavye açılmadan gezilebilmeli
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(passFocus.hasFocus, isTrue);
+      expect(find.byType(TextField), findsNothing);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(serverFocus.hasFocus, isTrue);
+
+      // 3) OK / Select ile diyalog açılır ve TextInput.show garantili tetiklenir
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.byKey(const ValueKey('tv_form_dialog_textfield')), findsOneWidget);
+      expect(textInputShowCount, greaterThanOrEqualTo(1));
+
+      // 4) Metin yazılıp Tamam/onSubmitted yapıldığında değer yazılır, diyalog kapanır ve odak Şifre kutusuna geçer
+      await tester.enterText(
+        find.byKey(const ValueKey('tv_form_dialog_textfield')),
+        'http://ornek.tv:8080',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.next);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(serverCtrl.text, 'http://ornek.tv:8080');
+      expect(passFocus.hasFocus, isTrue);
+
+      // 5) Şifre kutusunda OK basıp Geri (Escape/goBack) basılınca diyalog kapanır ve odak AYNI kutuda kalır
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      final dlgField = tester.widget<TextField>(
+        find.byKey(const ValueKey('tv_form_dialog_textfield')),
+      );
+      expect(dlgField.obscureText, isTrue);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(passCtrl.text, isEmpty);
+      expect(passFocus.hasFocus, isTrue);
+
+      // 6) Şifre onaylanınca odak bir sonraki Kaydet butonuna geçer
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('tv_form_dialog_textfield')),
+        'gizli123',
+      );
+      await tester.tap(find.text('Tamam'));
+      await tester.pumpAndSettle();
+      expect(passCtrl.text, 'gizli123');
+      expect(saveBtnFocus.hasFocus, isTrue);
+    } finally {
+      messenger.setMockMethodCallHandler(SystemChannels.textInput, null);
+      serverFocus.dispose();
+      passFocus.dispose();
+      saveBtnFocus.dispose();
+      serverCtrl.dispose();
+      passCtrl.dispose();
+    }
+  });
+
+  testWidgets(
+      'Canlı kanal oynatıcıda Android ekran uyanık tutma (setKeepScreenOn) çalışır ve Geri tuşuyla çıkınca aktif klasör korunur',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final wakelockStates = <bool>[];
+    const exoMethod = MethodChannel('auratv/exoplayer');
+    const exoEvents = EventChannel('auratv/exoplayer_events');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    messenger.setMockMethodCallHandler(AuraPlayerScreen.wakelockChannel,
+        (call) async {
+      if (call.method == 'setKeepScreenOn') {
+        final args = Map<String, dynamic>.from(call.arguments as Map);
+        wakelockStates.add(args['enabled'] == true);
+      }
+      return true;
+    });
+    messenger.setMockMethodCallHandler(exoMethod, (call) async {
+      if (call.method == 'create') {
+        return <String, dynamic>{'textureId': 7};
+      }
+      return null;
+    });
+    messenger.setMockStreamHandler(
+      exoEvents,
+      MockStreamHandler.inline(onListen: (_, _) {}),
+    );
+
+    try {
+      final vault = SecureVault(supportDirectory: tempDir);
+      final ctrl = AppController(vault: vault);
+      await tester.runAsync(() async {
+        await ctrl.initialize();
+        await ctrl.saveAndConnectXtream(
+          const XtreamCredentials(
+            name: 'Test Spor M3U',
+            serverUrl: '',
+            username: '',
+            password: '',
+            m3uUrl: '''#EXTM3U
+#EXTINF:-1 group-title="TR: BEIN SPOR",BEIN SPORTS 1 FHD
+http://panel.example.com/live/u/p/101.ts
+#EXTINF:-1 group-title="TR: ULUSAL",TRT 1 HD
+http://panel.example.com/live/u/p/102.ts
+''',
+          ),
+        );
+      });
+
+      await tester.pumpWidget(AuraTvApp(controller: ctrl));
+      await tester.pumpAndSettle();
+
+      // 1) Canlı TV -> BEIN SPOR klasörünün içine gir
+      await tester.tap(find.text('Canlı TV'));
+      await tester.pumpAndSettle();
+      expect(find.text('BEIN SPOR'), findsOneWidget);
+
+      await tester.tap(find.text('BEIN SPOR'));
+      await tester.pumpAndSettle();
+      final liveItem = ctrl.liveStreams.firstWhere(
+        (c) => c.title.contains('BEIN SPORTS 1'),
+      );
+      expect(find.text('BEIN SPOR (1)'), findsOneWidget);
+      expect(find.byKey(ValueKey('live_card_${liveItem.id}')), findsOneWidget);
+
+      // 2) Android modunda canlı oynatıcıyı aç -> setKeepScreenOn(true) çağrılmalı
+      final navContext = tester.element(find.text('BEIN SPOR (1)'));
+      unawaited(
+        Navigator.of(navContext).push(
+          MaterialPageRoute<void>(
+            builder: (_) => AuraPlayerScreen(
+              controller: ctrl,
+              item: liveItem,
+              streamUrl: liveItem.directStreamUrl!,
+              isAndroidOverride: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 80)),
+      );
+      await tester.pump();
+      expect(wakelockStates, contains(true));
+
+      // 3) Kumandadan Geri (goBack KeyDown + KeyUp) VE eşzamanlı Android sistem Pop (handlePopRoute)
+      // geldiğinde oynatıcı yalnızca 1 kez kapanmalı, setKeepScreenOn(false) çağrılmalı ve BEIN SPOR klasörü açık kalmalı!
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+
+      expect(wakelockStates.last, isFalse);
+      expect(find.byType(AuraPlayerScreen), findsNothing);
+      // Hâlâ BEIN SPOR klasörünün içinde olmalı (Canlı TV Klasörleri köküne atmamalı!)
+      expect(find.text('BEIN SPOR (1)'), findsOneWidget);
+      expect(find.byKey(ValueKey('live_card_${liveItem.id}')), findsOneWidget);
+    } finally {
+      messenger.setMockMethodCallHandler(
+        AuraPlayerScreen.wakelockChannel,
+        null,
+      );
+      messenger.setMockMethodCallHandler(exoMethod, null);
+      messenger.setMockStreamHandler(exoEvents, null);
+    }
   });
 }

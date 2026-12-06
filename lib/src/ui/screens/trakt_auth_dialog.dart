@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../services/trakt_sync_service.dart';
 import '../../state/app_controller.dart';
 import '../theme/aura_theme.dart';
+import '../widgets/aura_search_field.dart';
 
 /// Ayarlar ekranı içine gömülen "Trakt.tv Eşitleme ve Sıradaki Bölüm" kartı.
 class TraktSettingsCard extends StatefulWidget {
@@ -143,30 +144,28 @@ class _TraktSettingsCardState extends State<TraktSettingsCard> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                TextField(
+                AuraTvFormField(
                   controller: _clientIdCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Trakt Client ID',
-                    hintText: 'trakt.tv/oauth/applications üzerinden alınır',
-                    isDense: true,
-                  ),
+                  labelText: 'Trakt Client ID',
+                  hintText: 'trakt.tv/oauth/applications üzerinden alınır',
+                  isDense: true,
+                  textInputAction: TextInputAction.next,
                 ),
                 const SizedBox(height: 10),
-                TextField(
+                AuraTvFormField(
                   controller: _clientSecretCtrl,
                   obscureText: _obscureSecret,
-                  decoration: InputDecoration(
-                    labelText: 'Trakt Client Secret',
-                    isDense: true,
-                    suffixIcon: IconButton(
-                      onPressed: () =>
-                          setState(() => _obscureSecret = !_obscureSecret),
-                      icon: Icon(
-                        _obscureSecret
-                            ? Icons.visibility_rounded
-                            : Icons.visibility_off_rounded,
-                        size: 18,
-                      ),
+                  labelText: 'Trakt Client Secret',
+                  isDense: true,
+                  textInputAction: TextInputAction.done,
+                  suffixIcon: IconButton(
+                    onPressed: () =>
+                        setState(() => _obscureSecret = !_obscureSecret),
+                    icon: Icon(
+                      _obscureSecret
+                          ? Icons.visibility_rounded
+                          : Icons.visibility_off_rounded,
+                      size: 18,
                     ),
                   ),
                 ),

@@ -21,6 +21,14 @@ import 'player_comfort_sheet.dart';
 import 'player_quality_sheet.dart';
 
 class AuraPlayerScreen extends StatefulWidget {
+  static const MethodChannel wakelockChannel = MethodChannel('auratv/wakelock');
+  static final ValueNotifier<DateTime?> lastPlayerPopNotifier =
+      ValueNotifier<DateTime?>(null);
+
+  static void markPlayerPoppedNow() {
+    lastPlayerPopNotifier.value = DateTime.now();
+  }
+
   final AppController controller;
   final MediaItem item;
   final String streamUrl;
@@ -30,6 +38,7 @@ class AuraPlayerScreen extends StatefulWidget {
   final ActiveLanBroadcast? joinedLanRelay;
   final int startPositionSeconds;
   final String? initialTempSubtitlePath;
+  final bool? isAndroidOverride;
 
   const AuraPlayerScreen({
     super.key,
@@ -42,6 +51,7 @@ class AuraPlayerScreen extends StatefulWidget {
     this.joinedLanRelay,
     this.startPositionSeconds = 0,
     this.initialTempSubtitlePath,
+    this.isAndroidOverride,
   });
 
   @override
@@ -77,14 +87,24 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   Timer? _blackScreenTimer;
   Timer? _liveFormatSwapTimer;
 
+  final FocusNode _playerSurfaceFocus = FocusNode(debugLabel: 'PlayerSurface');
+  late final FocusNode _timelineSliderFocus;
   final FocusNode _channelSearchFocus = FocusNode();
   final TextEditingController _channelSearchCtrl = TextEditingController();
+  late final VodHoldScrubController _scrubController;
 
   bool _controlsVisible = true;
   bool _isScreenLocked = false;
   bool _lockUnlockIconVisible = false;
   bool _isFullscreen = false;
   bool _channelDrawerOpen = false;
+  bool _isPopping = false;
+  bool _isModalSheetOpen = false;
+  bool _activeIsBuffering = false;
+  bool _awaitingInitialPlaybackState = false;
+  bool _userExplicitlyPaused = false;
+  bool _keepScreenOnSent = false;
+  Duration? _optimisticSeekPosition;
   bool _nextEpisodePromptVisible = false;
   bool _nextEpisodePromptDismissed = false;
   bool _didApplyInitialTempSub = false;
@@ -126,7 +146,41 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   int _cachedAltPoolSize = -1;
   List<LiveChannelAlternative> _cachedAlternatives = const [];
 
-  bool get _isAndroidPlatform => !kIsWeb && Platform.isAndroid;
+  bool get _isAndroidPlatform =>
+      widget.isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
+
+  void _setAndroidKeepScreenOn(bool enabled, {bool force = false}) {
+    if (!_isAndroidPlatform) return;
+    if (!force && _keepScreenOnSent == enabled) return;
+    _keepScreenOnSent = enabled;
+    unawaited(
+      AuraPlayerScreen.wakelockChannel
+          .invokeMethod<void>('setKeepScreenOn', <String, dynamic>{
+            'enabled': enabled,
+          })
+          .catchError((_) {}),
+    );
+  }
+
+  void _syncKeepScreenOn() {
+    if (!_isAndroidPlatform) return;
+    final shouldKeepOn = !_isPopping &&
+        !_userExplicitlyPaused &&
+        _playbackExhaustedError == null &&
+        (_activeIsPlaying ||
+            _activeIsBuffering ||
+            _awaitingInitialPlaybackState);
+    _setAndroidKeepScreenOn(shouldKeepOn);
+  }
+
+  void _handleBufferingChanged(bool buffering) {
+    _activeIsBuffering = buffering;
+    if (buffering) {
+      _awaitingInitialPlaybackState = false;
+    }
+    _watchdog.onBufferingChanged(buffering);
+    _syncKeepScreenOn();
+  }
 
   bool get _isBufferProtectionActive =>
       _currentItem.kind == MediaKind.live &&
@@ -195,19 +249,29 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       : (_mpvPlayer?.stream.volume ?? const Stream<double>.empty());
 
   Future<void> _activePlayOrPause() async {
+    if (_activeIsPlaying) {
+      _userExplicitlyPaused = true;
+      _awaitingInitialPlaybackState = false;
+    } else {
+      _userExplicitlyPaused = false;
+    }
     if (_isExoActive) {
       await _exoController!.playOrPause();
     } else {
       await _mpvPlayer?.playOrPause();
     }
+    _syncKeepScreenOn();
   }
 
   Future<void> _activeStop() async {
+    _awaitingInitialPlaybackState = false;
+    _activeIsBuffering = false;
     if (_isExoActive) {
       await _exoController!.stop();
     } else {
       await _mpvPlayer?.stop();
     }
+    _syncKeepScreenOn();
   }
 
   Future<void> _activeSeek(Duration target) async {
@@ -300,6 +364,33 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _joinedRelay = widget.joinedLanRelay;
     _pendingSeekSeconds = widget.startPositionSeconds;
 
+    _timelineSliderFocus = FocusNode(
+      debugLabel: 'PlayerTimeline',
+      onKeyEvent: _handleTimelineSliderKeyEvent,
+    );
+
+    _scrubController = VodHoldScrubController(
+      getCurrentPosition: () => _optimisticSeekPosition ?? _activePosition,
+      getDuration: () => _activeDuration,
+      onCommitSeek: (target) {
+        _optimisticSeekPosition = target;
+        _activeSeek(target);
+        if (mounted) {
+          setState(() {});
+          _scheduleControlsAutoHide();
+        }
+      },
+      onStateChanged: () {
+        if (!mounted) return;
+        if (_scrubController.isScrubbing) {
+          _hideControlsTimer?.cancel();
+          setState(() => _controlsVisible = true);
+        } else {
+          setState(() {});
+        }
+      },
+    );
+
     final isLiveInitial = _currentItem.kind == MediaKind.live;
 
     _mpvAdaptiveBuffer = AdaptiveLiveBufferTracker(
@@ -379,7 +470,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     _playingSub = player.stream.playing.listen(_handlePlayingChanged);
     _bufferingSub = player.stream.buffering.listen((buffering) {
-      _watchdog.onBufferingChanged(buffering);
+      _handleBufferingChanged(buffering);
       _mpvAdaptiveBuffer.onBufferingChanged(buffering);
     });
     _posSub = player.stream.position.listen(_handlePositionUpdate);
@@ -398,8 +489,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     final exo = AndroidExoPlayerController();
     _exoController = exo;
     _exoPlayingSub = exo.playingStream.listen(_handlePlayingChanged);
-    _exoBufferingSub =
-        exo.bufferingStream.listen(_watchdog.onBufferingChanged);
+    _exoBufferingSub = exo.bufferingStream.listen(_handleBufferingChanged);
     _exoBufferProtSub = exo.bufferProtectionStream.listen((_) {
       if (mounted) setState(() {});
     });
@@ -797,6 +887,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       unawaited(_triggerAndroidLibmpvFallback());
       return;
     }
+    _awaitingInitialPlaybackState = false;
+    _activeIsBuffering = false;
     unawaited(() async {
       final tunnels = await PlaybackWatchdog.detectActiveVpnTunnelNames();
       if (!mounted) return;
@@ -810,6 +902,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         _playbackExhaustedError = detail;
         _controlsVisible = true;
       });
+      _syncKeepScreenOn();
     }());
   }
 
@@ -987,6 +1080,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   }
 
   void _handlePlayingChanged(bool playing) {
+    if (playing) {
+      _userExplicitlyPaused = false;
+      _awaitingInitialPlaybackState = false;
+    } else if (!_activeIsBuffering) {
+      _awaitingInitialPlaybackState = false;
+    }
+    _syncKeepScreenOn();
     _watchdog.onPlayingChanged(playing);
     if (_currentItem.kind == MediaKind.live || _traktStopped) return;
     if (playing && !_traktStarted) {
@@ -1092,12 +1192,16 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         break;
       case 'stop':
         await _activeStop();
-        if (mounted) Navigator.of(context).maybePop();
+        if (mounted) _handleBackRequest();
         break;
     }
   }
 
   void _handlePositionUpdate(Duration pos) {
+    if (_optimisticSeekPosition != null &&
+        (pos - _optimisticSeekPosition!).abs() <= const Duration(seconds: 2)) {
+      _optimisticSeekPosition = null;
+    }
     _watchdog.onPositionChanged(pos);
 
     if (_pendingSeekSeconds > 3 &&
@@ -1422,6 +1526,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     _activeStreamUrl = cleanTarget;
     _hasRenderedVideoFrame = false;
+    _optimisticSeekPosition = null;
+    _scrubController.cancelWithoutCommit();
+    _userExplicitlyPaused = false;
+    _awaitingInitialPlaybackState = true;
+    _syncKeepScreenOn();
     if (mounted) {
       setState(() {
         _videoWidth = null;
@@ -1568,10 +1677,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   void _scheduleControlsAutoHide() {
     _hideControlsTimer?.cancel();
-    if (_isScreenLocked) return;
+    if (_isScreenLocked || _scrubController.isScrubbing) return;
     _hideControlsTimer = Timer(const Duration(seconds: 4), () {
       if (mounted &&
           !_isScreenLocked &&
+          !_scrubController.isScrubbing &&
           _activeIsPlaying &&
           !_channelDrawerOpen) {
         setState(() => _controlsVisible = false);
@@ -1591,6 +1701,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   }
 
   void _engageScreenLock() {
+    _scrubController.cancelWithoutCommit();
     _hideControlsTimer?.cancel();
     _lockIconHideTimer?.cancel();
     setState(() {
@@ -1715,64 +1826,170 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   }
 
   Future<void> _openQualitySheet() async {
+    _scrubController.cancelWithoutCommit();
     _hideControlsTimer?.cancel();
-    await showPlayerQualitySheet(
-      context: context,
-      player: _isExoActive ? null : _mpvPlayer,
-      exoPlayer: _isExoActive ? _exoController : null,
-      activeStreamUrl: _activeStreamUrl,
-      qualityVariants: _activeQualityVariants,
-      onSelectVariant: (variant, resumePos) async {
-        _pendingSeekSeconds = resumePos.inSeconds;
-        if (mounted) {
-          setState(() => _activeSourceLabel = 'Ağ Akışı • ${variant.label}');
-        }
-        await _openSource(variant.url, isLocal: false);
-      },
-    );
+    _isModalSheetOpen = true;
+    try {
+      await showPlayerQualitySheet(
+        context: context,
+        player: _isExoActive ? null : _mpvPlayer,
+        exoPlayer: _isExoActive ? _exoController : null,
+        activeStreamUrl: _activeStreamUrl,
+        qualityVariants: _activeQualityVariants,
+        onSelectVariant: (variant, resumePos) async {
+          _pendingSeekSeconds = resumePos.inSeconds;
+          if (mounted) {
+            setState(() => _activeSourceLabel = 'Ağ Akışı • ${variant.label}');
+          }
+          await _openSource(variant.url, isLocal: false);
+        },
+      );
+    } finally {
+      _isModalSheetOpen = false;
+    }
     _scheduleControlsAutoHide();
   }
 
   Future<void> _openComfortSheet() async {
+    _scrubController.cancelWithoutCommit();
     _hideControlsTimer?.cancel();
-    await showPlayerComfortSheet(
-      context: context,
-      controller: widget.controller,
-      player: _isExoActive ? null : _mpvPlayer,
-      exoPlayer: _isExoActive ? _exoController : null,
-      currentItem: _currentItem,
-      currentEpisode: _currentEpisode,
-      isLive: _currentItem.kind == MediaKind.live,
-      prefs: _comfortPrefs,
-      playbackSpeed: _playbackSpeed,
-      subtitleDelaySeconds: _subtitleDelaySeconds,
-      secondarySubtitleTrackId: _secondarySubTrackId,
-      onPrefsChanged: _applyAndSaveComfortPrefs,
-      onSpeedChanged: (spd) async {
-        await _activeSetRate(spd);
-        if (mounted) setState(() => _playbackSpeed = spd);
-      },
-      onSubtitleDelayChanged: (delay) async {
-        if (mounted) setState(() => _subtitleDelaySeconds = delay);
-        if (_mpvPlayer != null) {
-          await PlaybackWatchdog.applySubtitleDelay(_mpvPlayer!, delay);
-        }
-      },
-      onSecondarySubtitleChanged: (trackId) async {
-        if (mounted) setState(() => _secondarySubTrackId = trackId);
-        if (_mpvPlayer != null) {
-          await PlaybackWatchdog.applySecondarySubtitleTrack(
-            _mpvPlayer!,
-            trackId,
-          );
-        }
-      },
-    );
+    _isModalSheetOpen = true;
+    try {
+      await showPlayerComfortSheet(
+        context: context,
+        controller: widget.controller,
+        player: _isExoActive ? null : _mpvPlayer,
+        exoPlayer: _isExoActive ? _exoController : null,
+        currentItem: _currentItem,
+        currentEpisode: _currentEpisode,
+        isLive: _currentItem.kind == MediaKind.live,
+        prefs: _comfortPrefs,
+        playbackSpeed: _playbackSpeed,
+        subtitleDelaySeconds: _subtitleDelaySeconds,
+        secondarySubtitleTrackId: _secondarySubTrackId,
+        onPrefsChanged: _applyAndSaveComfortPrefs,
+        onSpeedChanged: (spd) async {
+          await _activeSetRate(spd);
+          if (mounted) setState(() => _playbackSpeed = spd);
+        },
+        onSubtitleDelayChanged: (delay) async {
+          if (mounted) setState(() => _subtitleDelaySeconds = delay);
+          if (_mpvPlayer != null) {
+            await PlaybackWatchdog.applySubtitleDelay(_mpvPlayer!, delay);
+          }
+        },
+        onSecondarySubtitleChanged: (trackId) async {
+          if (mounted) setState(() => _secondarySubTrackId = trackId);
+          if (_mpvPlayer != null) {
+            await PlaybackWatchdog.applySecondarySubtitleTrack(
+              _mpvPlayer!,
+              trackId,
+            );
+          }
+        },
+      );
+    } finally {
+      _isModalSheetOpen = false;
+    }
     _scheduleControlsAutoHide();
   }
 
+  void _handleBackRequest() {
+    if (_isPopping || !mounted) return;
+    _scrubController.cancelWithoutCommit();
+    if (_isScreenLocked) {
+      _revealLockedIconTemporarily();
+      return;
+    }
+    if (_nextEpisodePromptVisible) {
+      setState(() {
+        _nextEpisodePromptVisible = false;
+        _nextEpisodePromptDismissed = true;
+      });
+      return;
+    }
+    if (_channelDrawerOpen) {
+      if (_channelSearchFocus.hasFocus) {
+        _channelSearchFocus.unfocus();
+      }
+      setState(() => _channelDrawerOpen = false);
+      return;
+    }
+    if (_isFullscreen) {
+      _toggleFullscreen();
+      return;
+    }
+    final route = ModalRoute.of(context);
+    if (_isModalSheetOpen || (route != null && !route.isCurrent)) {
+      return;
+    }
+    _isPopping = true;
+    AuraPlayerScreen.markPlayerPoppedNow();
+    _setAndroidKeepScreenOn(false, force: true);
+    final nav = Navigator.of(context);
+    if (nav.canPop()) {
+      nav.pop();
+    }
+  }
+
+  static int? _vodSeekDirectionForKey(LogicalKeyboardKey key) {
+    if (key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.mediaFastForward) {
+      return 1;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.mediaRewind) {
+      return -1;
+    }
+    return null;
+  }
+
+  bool get _canInterceptVodSeekKeys {
+    if (_currentItem.kind == MediaKind.live) return false;
+    if (_isScreenLocked ||
+        _channelDrawerOpen ||
+        _isModalSheetOpen ||
+        _playbackExhaustedError != null) {
+      return false;
+    }
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return false;
+    return true;
+  }
+
+  KeyEventResult _handleTimelineSliderKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_canInterceptVodSeekKeys) return KeyEventResult.ignored;
+    final dir = _vodSeekDirectionForKey(event.logicalKey);
+    if (dir == null) return KeyEventResult.ignored;
+    return _dispatchVodSeekKeyEvent(event, dir);
+  }
+
+  KeyEventResult _dispatchVodSeekKeyEvent(KeyEvent event, int direction) {
+    if (event is KeyDownEvent) {
+      _showControlsTemporarily();
+      if (_activeDuration > Duration.zero) {
+        _scrubController.onKeyDown(direction);
+      } else {
+        _activeSeek(_activePosition + Duration(seconds: 10 * direction));
+      }
+      return KeyEventResult.handled;
+    }
+    if (event is KeyRepeatEvent) {
+      if (_activeDuration > Duration.zero) {
+        _scrubController.onKeyRepeat(direction);
+      }
+      return KeyEventResult.handled;
+    }
+    if (event is KeyUpEvent) {
+      if (_scrubController.hasPendingTarget) {
+        _scrubController.onKeyUp();
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
 
     final focusCtx = FocusManager.instance.primaryFocus?.context;
@@ -1781,18 +1998,29 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         focusCtx?.findAncestorWidgetOfExactType<EditableText>() != null;
     final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
     if (insideEditable || _channelSearchFocus.hasFocus || keyboardOpen) {
-      if (!keyboardOpen &&
+      if (event is KeyDownEvent &&
+          !keyboardOpen &&
           _channelSearchFocus.hasFocus &&
-          key == LogicalKeyboardKey.escape) {
+          (key == LogicalKeyboardKey.escape ||
+              key == LogicalKeyboardKey.goBack)) {
         _channelSearchFocus.unfocus();
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
     }
 
-    if (_playbackExhaustedError != null &&
-        key != LogicalKeyboardKey.escape &&
-        key != LogicalKeyboardKey.goBack) {
+    // Tekil Geri (Back / Escape) yönetimi: yalnızca KeyDown anında 1 kez işle,
+    // KeyRepeat ve KeyUp olaylarını çift pop üretmemesi için tüket.
+    if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.goBack ||
+        key == LogicalKeyboardKey.browserBack) {
+      if (event is KeyDownEvent) {
+        _handleBackRequest();
+      }
+      return KeyEventResult.handled;
+    }
+
+    if (_playbackExhaustedError != null) {
       return KeyEventResult.ignored;
     }
 
@@ -1804,9 +2032,30 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
               key == LogicalKeyboardKey.gameButtonA)) {
         return KeyEventResult.ignored;
       }
-      _revealLockedIconTemporarily();
+      if (event is KeyDownEvent) {
+        _revealLockedIconTemporarily();
+      }
       return KeyEventResult.handled;
     }
+
+    // VOD D-Pad basılı tutarak toplu sarma (Hold-to-Seek) ve kısa -10/+10 sn atlama:
+    // HUD açıkken odak başka bir kontrol butonunun üstündeyse Sol/Sağ okları D-Pad
+    // odak gezintisine bırak, yalnızca medya sarma tuşlarını veya yüzey/zaman çizelgesi odağını yakala.
+    final vodDir = _vodSeekDirectionForKey(key);
+    if (vodDir != null && _canInterceptVodSeekKeys) {
+      final isDedicatedMediaKey = key == LogicalKeyboardKey.mediaFastForward ||
+          key == LogicalKeyboardKey.mediaRewind;
+      final onSurfaceOrTimeline = !_controlsVisible ||
+          _scrubController.hasPendingTarget ||
+          _playerSurfaceFocus.hasPrimaryFocus ||
+          _timelineSliderFocus.hasFocus ||
+          FocusManager.instance.primaryFocus == null;
+      if (isDedicatedMediaKey || onSurfaceOrTimeline) {
+        return _dispatchVodSeekKeyEvent(event, vodDir);
+      }
+    }
+
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
 
     _showControlsTemporarily();
 
@@ -1848,39 +2097,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           return KeyEventResult.handled;
         }
       }
-    } else {
-      if (key == LogicalKeyboardKey.arrowRight) {
-        final target = _activePosition + const Duration(seconds: 10);
-        _activeSeek(target);
-        return KeyEventResult.handled;
-      }
-      if (key == LogicalKeyboardKey.arrowLeft) {
-        final target = _activePosition - const Duration(seconds: 10);
-        _activeSeek(target);
-        return KeyEventResult.handled;
-      }
     }
     if (key == LogicalKeyboardKey.keyF || key == LogicalKeyboardKey.f11) {
       _toggleFullscreen();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack) {
-      if (_nextEpisodePromptVisible) {
-        setState(() {
-          _nextEpisodePromptVisible = false;
-          _nextEpisodePromptDismissed = true;
-        });
-        return KeyEventResult.handled;
-      }
-      if (_channelDrawerOpen) {
-        setState(() => _channelDrawerOpen = false);
-        return KeyEventResult.handled;
-      }
-      if (_isFullscreen) {
-        _toggleFullscreen();
-        return KeyEventResult.handled;
-      }
-      Navigator.of(context).maybePop();
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -1888,6 +2107,9 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
   @override
   void dispose() {
+    _isPopping = true;
+    _setAndroidKeepScreenOn(false, force: true);
+    _scrubController.dispose();
     widget.controller.lanRemote.unregisterActivePlayer(_lanRemoteBridge);
     if (_traktStarted && !_traktStopped && _currentItem.kind != MediaKind.live) {
       _traktStopped = true;
@@ -1927,6 +2149,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _exoHeightSub?.cancel();
     _mpvAdaptiveBuffer.dispose();
     _watchdog.dispose();
+    _playerSurfaceFocus.dispose();
+    _timelineSliderFocus.dispose();
     _channelSearchFocus.dispose();
     _channelSearchCtrl.dispose();
     final tempSub = widget.initialTempSubtitlePath;
@@ -2038,12 +2262,22 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         ? '${_currentItem.title} • S${_currentEpisode!.seasonNumber}B${_currentEpisode!.episodeNumber} - ${_currentEpisode!.title}'
         : _currentItem.title;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Focus(
-        autofocus: true,
-        onKeyEvent: _handleKeyEvent,
-        child: MouseRegion(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) {
+          _isPopping = true;
+          return;
+        }
+        _handleBackRequest();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Focus(
+          focusNode: _playerSurfaceFocus,
+          autofocus: true,
+          onKeyEvent: _handleKeyEvent,
+          child: MouseRegion(
           onHover: (_) {
             if (!_isScreenLocked) _showControlsTemporarily();
           },
@@ -2111,6 +2345,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -2234,7 +2469,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                         label: const Text('Yazılım (SW) Çözücü ile Dene'),
                       ),
                     OutlinedButton.icon(
-                      onPressed: () => Navigator.of(context).maybePop(),
+                      onPressed: _handleBackRequest,
                       icon: const Icon(Icons.arrow_back_rounded, size: 18),
                       label: const Text('Geri Dön'),
                     ),
@@ -2309,7 +2544,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                       Icons.arrow_back_rounded,
                       size: isNarrow ? 24 : 28,
                     ),
-                    onPressed: () => Navigator.of(context).maybePop(),
+                    onPressed: _handleBackRequest,
                   ),
                   const SizedBox(width: 4),
                   Expanded(
@@ -2455,25 +2690,31 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                     visualDensity:
                         isNarrow ? VisualDensity.compact : VisualDensity.standard,
                     tooltip: 'TV / PC\'ye Gönder',
-                    onPressed: () {
+                    onPressed: () async {
+                      _scrubController.cancelWithoutCommit();
                       final outboundUrl =
                           _activeStreamUrl.isNotEmpty &&
                                   !_activeStreamUrl.startsWith('http://127.0.0.1')
                               ? _activeStreamUrl
                               : (_currentItem.directStreamUrl ??
                                   widget.streamUrl);
-                      showCastToDeviceDialog(
-                        context: context,
-                        controller: widget.controller,
-                        item: _currentItem,
-                        streamUrl: outboundUrl,
-                        episode: _currentEpisode,
-                        startPositionSeconds: _activePosition.inSeconds,
-                        onStopLocalPlayback: () async {
-                          await _activeStop();
-                          if (mounted) Navigator.of(context).maybePop();
-                        },
-                      );
+                      _isModalSheetOpen = true;
+                      try {
+                        await showCastToDeviceDialog(
+                          context: context,
+                          controller: widget.controller,
+                          item: _currentItem,
+                          streamUrl: outboundUrl,
+                          episode: _currentEpisode,
+                          startPositionSeconds: _activePosition.inSeconds,
+                          onStopLocalPlayback: () async {
+                            await _activeStop();
+                            if (mounted) _handleBackRequest();
+                          },
+                        );
+                      } finally {
+                        _isModalSheetOpen = false;
+                      }
                     },
                     icon: Icon(
                       Icons.cast_rounded,
@@ -2572,21 +2813,78 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                     StreamBuilder<Duration>(
                       stream: _activePositionStream,
                       builder: (context, snapshot) {
-                        final pos = snapshot.data ?? _activePosition;
+                        final rawPos = _optimisticSeekPosition ??
+                            snapshot.data ??
+                            _activePosition;
+                        final isScrubbing = _scrubController.isScrubbing &&
+                            _scrubController.targetPosition != null;
+                        final effectivePos = isScrubbing
+                            ? _scrubController.targetPosition!
+                            : rawPos;
                         final dur = _activeDuration;
                         final maxSec =
                             dur.inSeconds > 0 ? dur.inSeconds.toDouble() : 1.0;
                         final curSec =
-                            pos.inSeconds.toDouble().clamp(0.0, maxSec);
+                            effectivePos.inSeconds.toDouble().clamp(0.0, maxSec);
                         final isSeriesContent = _currentEpisode != null ||
                             _currentItem.kind == MediaKind.series;
-                        final showFloatingIntroSkip = isSeriesContent &&
+                        final showFloatingIntroSkip = !isScrubbing &&
+                            isSeriesContent &&
                             dur.inSeconds > 180 &&
-                            pos.inSeconds >= 3 &&
-                            pos.inSeconds <= 210;
+                            rawPos.inSeconds >= 3 &&
+                            rawPos.inSeconds <= 210;
                         return Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
+                            if (isScrubbing &&
+                                _scrubController.originPosition != null)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Container(
+                                  key: const ValueKey(
+                                    'player_scrub_preview_badge',
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.84),
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                      color: AuraColors.accentCyan
+                                          .withValues(alpha: 0.78),
+                                      width: 1.4,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        effectivePos >=
+                                                _scrubController.originPosition!
+                                            ? Icons.fast_forward_rounded
+                                            : Icons.fast_rewind_rounded,
+                                        size: 18,
+                                        color: AuraColors.accentCyan,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        VodHoldScrubController
+                                            .formatScrubPreviewBadge(
+                                          effectivePos,
+                                          _scrubController.originPosition!,
+                                        ),
+                                        style: const TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w800,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
                             if (showFloatingIntroSkip)
                               Align(
                                 alignment: Alignment.centerRight,
@@ -2631,18 +2929,32 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                             Row(
                               children: [
                                 Text(
-                                  _fmtDuration(pos),
-                                  style: const TextStyle(fontSize: 12.5),
+                                  _fmtDuration(effectivePos),
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: isScrubbing
+                                        ? FontWeight.w800
+                                        : FontWeight.w400,
+                                    color: isScrubbing
+                                        ? AuraColors.accentCyan
+                                        : Colors.white,
+                                  ),
                                 ),
                                 Expanded(
                                   child: Slider(
+                                    focusNode: _timelineSliderFocus,
                                     value: curSec,
                                     max: maxSec,
-                                    activeColor: AuraColors.accent,
+                                    activeColor: isScrubbing
+                                        ? AuraColors.accentCyan
+                                        : AuraColors.accent,
                                     inactiveColor:
                                         Colors.white.withValues(alpha: 0.24),
                                     onChanged: (v) {
-                                      _activeSeek(Duration(seconds: v.round()));
+                                      final target =
+                                          Duration(seconds: v.round());
+                                      _optimisticSeekPosition = target;
+                                      _activeSeek(target);
                                       _showControlsTemporarily();
                                     },
                                   ),
@@ -2826,5 +3138,160 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
     }
     return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+  }
+}
+
+/// Google TV / Android TV kumandası ve klavye ile VOD içeriklerde D-Pad basılı
+/// tutarak kademeli hızlanan toplu sarma (Hold-to-Seek Scrubbing) yöneticisi.
+///
+/// - Kısa tek basışta (`KeyDown` -> `KeyUp`) mevcut -10 / +10 sn atlamayı uygular.
+/// - Basılı tutmada (`KeyRepeatEvent`) oynatıcıya ara `seekTo` yollamaz; yalnızca
+///   hedef konumu kademeli hızlandırarak (`10s` -> `30s` -> `60s`) günceller ve
+///   tuş bırakıldığında (`KeyUpEvent` veya 350 ms hareketsizlikte) tek 1 kez
+///   `onCommitSeek` çağırır.
+class VodHoldScrubController {
+  final Duration Function() getCurrentPosition;
+  final Duration Function() getDuration;
+  final ValueChanged<Duration> onCommitSeek;
+  final VoidCallback onStateChanged;
+  final DateTime Function() clock;
+  final Duration releaseTimeout;
+
+  Duration? _originPosition;
+  Duration? _targetPosition;
+  DateTime? _keyDownAt;
+  bool _sawRepeat = false;
+  Timer? _releaseTimer;
+
+  VodHoldScrubController({
+    required this.getCurrentPosition,
+    required this.getDuration,
+    required this.onCommitSeek,
+    required this.onStateChanged,
+    DateTime Function()? clock,
+    this.releaseTimeout = const Duration(milliseconds: 350),
+  }) : clock = clock ?? DateTime.now;
+
+  bool get isScrubbing => _sawRepeat && _targetPosition != null;
+  bool get hasPendingTarget => _targetPosition != null;
+  Duration? get originPosition => _originPosition;
+  Duration? get targetPosition => _targetPosition;
+
+  static Duration stepForHoldElapsed(Duration elapsed) {
+    if (elapsed >= const Duration(milliseconds: 3500)) {
+      return const Duration(seconds: 60);
+    }
+    if (elapsed >= const Duration(milliseconds: 1500)) {
+      return const Duration(seconds: 30);
+    }
+    return const Duration(seconds: 10);
+  }
+
+  static Duration clampPosition(Duration target, Duration duration) {
+    if (target.isNegative) return Duration.zero;
+    if (duration > Duration.zero && target > duration) return duration;
+    return target;
+  }
+
+  static String formatScrubPreviewBadge(Duration target, Duration origin) {
+    final targetSec = target.inSeconds < 0 ? 0 : target.inSeconds;
+    final th = (targetSec ~/ 3600).toString().padLeft(2, '0');
+    final tm = ((targetSec % 3600) ~/ 60).toString().padLeft(2, '0');
+    final ts = (targetSec % 60).toString().padLeft(2, '0');
+
+    final diffSec = targetSec - origin.inSeconds;
+    final sign = diffSec >= 0 ? '+' : '-';
+    final absDiff = diffSec.abs();
+    final dh = absDiff ~/ 3600;
+    final dm = ((absDiff % 3600) ~/ 60).toString().padLeft(2, '0');
+    final ds = (absDiff % 60).toString().padLeft(2, '0');
+    final deltaStr = dh > 0
+        ? '$sign${dh.toString().padLeft(2, '0')}:$dm:$ds'
+        : '$sign$dm:$ds';
+
+    return '$th:$tm:$ts ($deltaStr)';
+  }
+
+  void onKeyDown(int direction) {
+    final dur = getDuration();
+    if (dur <= Duration.zero) return;
+    if (_targetPosition != null) {
+      onKeyRepeat(direction);
+      return;
+    }
+    final origin = clampPosition(getCurrentPosition(), dur);
+    _originPosition = origin;
+    _keyDownAt = clock();
+    _sawRepeat = false;
+    _targetPosition = clampPosition(
+      origin + Duration(seconds: 10 * direction),
+      dur,
+    );
+    _armReleaseTimer();
+  }
+
+  void onKeyRepeat(int direction) {
+    final dur = getDuration();
+    if (dur <= Duration.zero) return;
+    final now = clock();
+    if (_originPosition == null) {
+      _originPosition = clampPosition(getCurrentPosition(), dur);
+      _keyDownAt = now;
+      _targetPosition = _originPosition;
+    }
+    _sawRepeat = true;
+    final elapsed = now.difference(_keyDownAt ?? now);
+    final step = stepForHoldElapsed(elapsed);
+    _targetPosition = clampPosition(
+      (_targetPosition ?? _originPosition!) +
+          Duration(seconds: step.inSeconds * direction),
+      dur,
+    );
+    _armReleaseTimer();
+    onStateChanged();
+  }
+
+  void onKeyUp() {
+    commitNow();
+  }
+
+  void commitNow() {
+    _releaseTimer?.cancel();
+    _releaseTimer = null;
+    final target = _targetPosition;
+    final wasScrubbing = _sawRepeat;
+    _originPosition = null;
+    _targetPosition = null;
+    _keyDownAt = null;
+    _sawRepeat = false;
+    if (target != null) {
+      onCommitSeek(target);
+    }
+    if (wasScrubbing) {
+      onStateChanged();
+    }
+  }
+
+  void cancelWithoutCommit() {
+    _releaseTimer?.cancel();
+    _releaseTimer = null;
+    final wasScrubbing = _sawRepeat;
+    _originPosition = null;
+    _targetPosition = null;
+    _keyDownAt = null;
+    _sawRepeat = false;
+    if (wasScrubbing) {
+      onStateChanged();
+    }
+  }
+
+  void _armReleaseTimer() {
+    _releaseTimer?.cancel();
+    _releaseTimer = Timer(releaseTimeout, commitNow);
+  }
+
+  void dispose() {
+    _releaseTimer?.cancel();
+    _releaseTimer = null;
   }
 }
