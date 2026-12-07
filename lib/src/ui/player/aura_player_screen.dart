@@ -117,11 +117,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   double _playbackSpeed = 1.0;
   double _subtitleDelaySeconds = 0.0;
   List<SubtitleSearchResult> _autoSubAlternatives = const [];
-  int _autoSubActiveIndex = 0;
-  String? _autoSubOriginalPath;
-  int _subSyncOffsetMs = 0;
-  bool _subSyncBusy = false;
-  bool _subSyncDirty = false;
+  int _autoSubActiveIndex = -1;
   final Set<String> _autoSubTempFiles = <String>{};
   String? _secondarySubTrackId;
   String _activeStreamUrl = '';
@@ -1733,12 +1729,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     if (_hasOpenedAnyMedia) {
       try {
         await _activeStop();
-        // ExoPlayer köprüsü stop()+clearMediaItems() ile soketi anında keser;
-        // canlı Exo geçişinde ek bekleme yapma.
-        final fastExoLive = _currentItem.kind == MediaKind.live &&
-            _shouldUseExoEngine &&
-            _exoController != null;
-        if (!isLocal && !fastExoLive) {
+        if (!isLocal) {
           await Future<void>.delayed(const Duration(milliseconds: 220));
         }
       } catch (_) {}
@@ -2036,10 +2027,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       _nextEpisodePromptVisible = false;
       _nextEpisodePromptDismissed = false;
     });
-    _autoSubOriginalPath = null;
     _autoSubAlternatives = const [];
-    _autoSubActiveIndex = 0;
-    _subSyncOffsetMs = 0;
+    _autoSubActiveIndex = -1;
     await _startPlayback(next.directUrl!);
     _showControlsTemporarily();
     unawaited(_maybeAutoTurkishSubtitle());
@@ -2109,6 +2098,13 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       if (!mounted || contentKey != _downloadKey) return;
       if (_hasEmbeddedTurkishSubtitle()) return;
       _autoSubAlternatives = results.take(8).toList();
+      _autoSubActiveIndex = -1;
+      if (_isExoActive) {
+        // ExoPlayer'da dış altyazı bağlamak kaynağı yeniden hazırlar (ses kayması riski);
+        // bu yüzden yalnızca kullanıcı altyazı seçtiğinde uygulanır.
+        if (mounted) setState(() {});
+        return;
+      }
       await _bindAutoSubtitleAlternative(0, contentKey: contentKey);
     } catch (_) {}
   }
@@ -2132,110 +2128,58 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       return;
     }
     _autoSubTempFiles.add(path);
-    _autoSubOriginalPath = path;
     _autoSubActiveIndex = index;
-    _subSyncOffsetMs = 0;
     await _applyExternalSubtitleFile(path, sub.releaseName);
     if (mounted) setState(() {});
   }
 
-  Future<void> _changeSubtitleSync(int? deltaMs) async {
-    final original = _autoSubOriginalPath;
-    if (original == null) return;
-    _showControlsTemporarily();
-    _subSyncOffsetMs = deltaMs == null
-        ? 0
-        : (_subSyncOffsetMs + deltaMs).clamp(-120000, 120000);
-    if (mounted) setState(() {});
-    if (_subSyncBusy) {
-      _subSyncDirty = true;
-      return;
-    }
-    _subSyncBusy = true;
-    try {
-      do {
-        _subSyncDirty = false;
-        final offset = _subSyncOffsetMs;
-        final path = await widget.controller.metadataService
-            .writeShiftedSubtitleCopy(original, offset);
-        if (!mounted) return;
-        if (path != original) _autoSubTempFiles.add(path);
-        await _applyExternalSubtitleFile(path, 'Türkçe (${_fmtSyncOffset(offset)})');
-      } while (_subSyncDirty && mounted);
-    } catch (_) {
-    } finally {
-      _subSyncBusy = false;
-    }
-  }
-
-  static String _fmtSyncOffset(int ms) {
-    final s = ms / 1000.0;
-    return '${s > 0 ? '+' : ''}${s.toStringAsFixed(1)}s';
-  }
-
   Widget _buildAutoSubtitleControls() {
-    if (_autoSubOriginalPath == null) return const SizedBox.shrink();
-    final offsetLabel = _fmtSyncOffset(_subSyncOffsetMs);
-    final resetLabel = _subSyncOffsetMs == 0
-        ? '0.0s (Sıfırla)'
-        : '$offsetLabel (Sıfırla)';
+    if (_autoSubAlternatives.isEmpty) return const SizedBox.shrink();
+    final count = _autoSubAlternatives.length;
+    final label = _autoSubActiveIndex < 0
+        ? 'Türkçe Altyazı ($count)'
+        : 'Türkçe (${_autoSubActiveIndex + 1}/$count)';
     return Wrap(
       spacing: 8,
       runSpacing: 6,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         const Icon(Icons.subtitles_rounded, size: 18, color: AuraColors.accentCyan),
-        OutlinedButton(
-          key: const ValueKey('player_sub_sync_minus_btn'),
-          onPressed: () => _changeSubtitleSync(-500),
-          child: const Text('-0.5s', style: TextStyle(fontSize: 12.5)),
-        ),
-        OutlinedButton(
-          key: const ValueKey('player_sub_sync_reset_btn'),
-          onPressed: () => _changeSubtitleSync(null),
-          child: Text(resetLabel, style: const TextStyle(fontSize: 12.5)),
-        ),
-        OutlinedButton(
-          key: const ValueKey('player_sub_sync_plus_btn'),
-          onPressed: () => _changeSubtitleSync(500),
-          child: const Text('+0.5s', style: TextStyle(fontSize: 12.5)),
-        ),
-        if (_autoSubAlternatives.length > 1)
-          PopupMenuButton<int>(
-            key: const ValueKey('player_sub_alternatives_btn'),
-            tooltip: 'Diğer Türkçe Altyazılar',
-            color: AuraColors.bgSurface,
-            onOpened: () => _hideControlsTimer?.cancel(),
-            onCanceled: _scheduleControlsAutoHide,
-            onSelected: (i) {
-              _scheduleControlsAutoHide();
-              unawaited(_bindAutoSubtitleAlternative(i).catchError((_) {}));
-            },
-            itemBuilder: (ctx) => [
-              for (var i = 0; i < _autoSubAlternatives.length; i++)
-                PopupMenuItem<int>(
-                  value: i,
-                  child: Text(
-                    '${i == _autoSubActiveIndex ? '✓ ' : ''}${_autoSubAlternatives[i].releaseName}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 13),
-                  ),
+        PopupMenuButton<int>(
+          key: const ValueKey('player_sub_alternatives_btn'),
+          tooltip: 'Türkçe Altyazılar',
+          color: AuraColors.bgSurface,
+          onOpened: () => _hideControlsTimer?.cancel(),
+          onCanceled: _scheduleControlsAutoHide,
+          onSelected: (i) {
+            _scheduleControlsAutoHide();
+            unawaited(_bindAutoSubtitleAlternative(i).catchError((_) {}));
+          },
+          itemBuilder: (ctx) => [
+            for (var i = 0; i < _autoSubAlternatives.length; i++)
+              PopupMenuItem<int>(
+                value: i,
+                child: Text(
+                  '${i == _autoSubActiveIndex ? '✓ ' : ''}${_autoSubAlternatives[i].releaseName}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13),
                 ),
-            ],
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: Colors.white24),
               ),
-              child: Text(
-                'Türkçe (${_autoSubActiveIndex + 1}/${_autoSubAlternatives.length})',
-                style: const TextStyle(fontSize: 12.5, color: Colors.white),
-              ),
+          ],
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: Colors.white24),
+            ),
+            child: Text(
+              label,
+              style: const TextStyle(fontSize: 12.5, color: Colors.white),
             ),
           ),
+        ),
       ],
     );
   }

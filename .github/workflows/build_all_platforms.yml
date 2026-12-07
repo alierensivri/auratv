@@ -279,7 +279,7 @@ jobs:
       - name: Update Latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.4
+          tag_name: v1.4.5
           name: "AuraTV v1.4.3 (Canlı Uca Tutunma, Akıllı HEVC/FHD Yedek Akış & Hızlı Zapping • PC + Telefon + Google TV)"
           make_latest: true
           files: |
