@@ -69,11 +69,18 @@ import kotlin.math.max
  */
 @OptIn(UnstableApi::class)
 private class AdaptiveLiveLoadControl(initialTier: Int = 0) : LoadControl {
+    private companion object {
+        // İlk açılış / kanal değişimi için hızlı ilk kare eşiği: 900 ms (tüm kademelerde sabit,
+        // her kademenin rebuffer eşiğinden (1200+ ms) ve minBuffer'dan (2000+ ms) küçük).
+        const val FAST_START_MS = 900L
+        const val FAST_START_US = FAST_START_MS * 1_000L
+    }
+
     private val allocator = DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE)
 
     @Volatile private var minBufferUs: Long = 2_000_000L
     @Volatile private var maxBufferUs: Long = 6_000_000L
-    @Volatile private var bufferForPlaybackUs: Long = 500_000L
+    @Volatile private var bufferForPlaybackUs: Long = FAST_START_US
     @Volatile private var bufferForPlaybackAfterRebufferUs: Long = 1_200_000L
     @Volatile private var targetBytes: Int = C.DEFAULT_BUFFER_SEGMENT_SIZE * 256
     @Volatile private var isLoading: Boolean = false
@@ -87,19 +94,19 @@ private class AdaptiveLiveLoadControl(initialTier: Int = 0) : LoadControl {
             0 -> {
                 minBufferUs = 2_000_000L
                 maxBufferUs = 6_000_000L
-                bufferForPlaybackUs = 500_000L
+                bufferForPlaybackUs = FAST_START_US
                 bufferForPlaybackAfterRebufferUs = 1_200_000L
             }
             1 -> {
                 minBufferUs = 6_000_000L
                 maxBufferUs = 16_000_000L
-                bufferForPlaybackUs = 1_400_000L
+                bufferForPlaybackUs = FAST_START_US
                 bufferForPlaybackAfterRebufferUs = 2_600_000L
             }
             else -> {
                 minBufferUs = 12_000_000L
                 maxBufferUs = 30_000_000L
-                bufferForPlaybackUs = 2_000_000L
+                bufferForPlaybackUs = FAST_START_US
                 bufferForPlaybackAfterRebufferUs = 4_000_000L
             }
         }

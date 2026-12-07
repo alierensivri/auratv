@@ -398,6 +398,61 @@ class StremioAddonHubService {
     return '$cleanImdb:$s:$e';
   }
 
+  /// VOD için IMDb ID (`tt...` / `ttID:sezon:bölüm`) ile aktif `subtitles` destekli Stremio
+  /// eklentilerinden (OpenSubtitles v3 öncelikli) Türkçe altyazıları sessizce sorgular.
+  /// Hata veya zaman aşımında boş liste döner; oynatımı asla bozmaz.
+  Future<List<SubtitleSearchResult>> fetchTurkishSubtitlesForVod({
+    required MediaItem item,
+    EpisodeItem? episode,
+    List<StremioAddonConfig> configuredAddons = const [],
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    if (item.kind == MediaKind.live) return const [];
+    try {
+      return await _fetchTurkishSubtitlesInner(
+        item: item,
+        episode: episode,
+        configuredAddons: configuredAddons,
+        timeout: timeout,
+      ).timeout(timeout);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<List<SubtitleSearchResult>> _fetchTurkishSubtitlesInner({
+    required MediaItem item,
+    EpisodeItem? episode,
+    required List<StremioAddonConfig> configuredAddons,
+    required Duration timeout,
+  }) async {
+    final imdb = await resolveImdbId(item, configuredAddons: configuredAddons);
+    if (imdb == null || imdb.isEmpty) return const [];
+    final isSeries = item.kind == MediaKind.series || episode != null;
+    final queryId = buildStreamQueryId(
+      imdbId: imdb,
+      isSeries: isSeries,
+      seasonNumber: episode?.seasonNumber,
+      episodeNumber: episode?.episodeNumber,
+    );
+    final addons = configuredAddons
+        .where((a) => a.enabled && a.supportsResource('subtitles'))
+        .toList()
+      ..sort((a, b) {
+        final ap = a.id == openSubtitlesV3Id ? 0 : 1;
+        final bp = b.id == openSubtitlesV3Id ? 0 : 1;
+        return ap.compareTo(bp);
+      });
+    if (addons.isEmpty) return const [];
+    final all = await client.fetchAggregatedSubtitles(
+      addons,
+      type: isSeries ? 'series' : 'movie',
+      stremioId: queryId,
+      perAddonTimeout: timeout,
+    );
+    return all.where((s) => s.language.toUpperCase() == 'TR').toList();
+  }
+
   /// Verilen film veya dizinin IMDb kimliği (`tt...`) eksikse arka planda önce yerel bellek
   /// önbelleğinden, ardından TMDB (yapılandırılmışsa) ve Cinemeta aramasından çözümler.
   Future<String?> resolveImdbId(

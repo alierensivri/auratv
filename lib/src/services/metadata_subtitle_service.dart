@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -231,5 +232,117 @@ class MetadataSubtitleService {
         '${subDir.path}${Platform.pathSeparator}sub_${sub.fileId}_${sub.language.toLowerCase()}.srt';
     await _dio.download(dlLink, outPath);
     return outPath;
+  }
+
+  static final RegExp _timestampRegex =
+      RegExp(r'(?:(\d{1,2}):)?(\d{2}):(\d{2})([,.])(\d{3})');
+
+  /// Saf Dart: `.srt` / `.vtt` içeriğindeki tüm `-->` satırı zaman damgalarını
+  /// [offsetMs] kadar kaydırır (0 ms altına düşürmez).
+  static String shiftSubtitleContent(String content, int offsetMs) {
+    if (offsetMs == 0) return content;
+    final lines = content.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      if (!lines[i].contains('-->')) continue;
+      lines[i] = lines[i].replaceAllMapped(_timestampRegex, (m) {
+        final h = int.tryParse(m.group(1) ?? '0') ?? 0;
+        final min = int.parse(m.group(2)!);
+        final sec = int.parse(m.group(3)!);
+        final ms = int.parse(m.group(5)!);
+        var total = ((h * 60 + min) * 60 + sec) * 1000 + ms + offsetMs;
+        if (total < 0) total = 0;
+        final nh = total ~/ 3600000;
+        final nm = (total % 3600000) ~/ 60000;
+        final ns = (total % 60000) ~/ 1000;
+        final nms = total % 1000;
+        return '${nh.toString().padLeft(2, '0')}:'
+            '${nm.toString().padLeft(2, '0')}:'
+            '${ns.toString().padLeft(2, '0')}'
+            '${m.group(4)}${nms.toString().padLeft(3, '0')}';
+      });
+    }
+    return lines.join('\n');
+  }
+
+  static String _decodeSubtitleBytes(List<int> bytes) {
+    try {
+      var data = bytes;
+      if (data.length >= 3 &&
+          data[0] == 0xEF &&
+          data[1] == 0xBB &&
+          data[2] == 0xBF) {
+        data = data.sublist(3);
+      }
+      return utf8.decode(data);
+    } catch (_) {
+      // Eski Türkçe altyazılar için Windows-1254 yaklaşık çözümü.
+      const cp1254 = <int, String>{
+        0xD0: 'Ğ',
+        0xDD: 'İ',
+        0xDE: 'Ş',
+        0xF0: 'ğ',
+        0xFD: 'ı',
+        0xFE: 'ş',
+      };
+      final sb = StringBuffer();
+      for (final b in bytes) {
+        sb.write(cp1254[b] ?? String.fromCharCode(b));
+      }
+      return sb.toString();
+    }
+  }
+
+  static Directory _tempSubtitleDir() => Directory(
+      '${Directory.systemTemp.path}${Platform.pathSeparator}auratv_subs');
+
+  /// Uzak `.srt` / `.vtt` altyazıyı geçici yerel dosyaya (UTF-8) indirir; yolunu döndürür.
+  Future<String> downloadSubtitleToTemp(
+    String url, {
+    required String tag,
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    final res = await _dio
+        .get<List<int>>(
+          url,
+          options: Options(
+            responseType: ResponseType.bytes,
+            sendTimeout: timeout,
+            receiveTimeout: timeout,
+          ),
+        )
+        .timeout(timeout);
+    final bytes = res.data;
+    if (bytes == null || bytes.isEmpty) {
+      throw const FormatException('Altyazı dosyası boş.');
+    }
+    final text = _decodeSubtitleBytes(bytes);
+    final isVtt = text.trimLeft().startsWith('WEBVTT') ||
+        url.toLowerCase().split('?').first.endsWith('.vtt');
+    final dir = _tempSubtitleDir();
+    if (!await dir.exists()) await dir.create(recursive: true);
+    final safeTag = tag.replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '_');
+    final path = '${dir.path}${Platform.pathSeparator}'
+        'auto_${safeTag}_${DateTime.now().microsecondsSinceEpoch}'
+        '.${isVtt ? 'vtt' : 'srt'}';
+    await File(path).writeAsString(text);
+    return path;
+  }
+
+  /// [sourcePath] altyazısını [offsetMs] kadar kaydırılmış yeni bir geçici dosya olarak yazar.
+  /// `offsetMs == 0` ise kaynak yol aynen döner.
+  Future<String> writeShiftedSubtitleCopy(
+    String sourcePath,
+    int offsetMs,
+  ) async {
+    if (offsetMs == 0) return sourcePath;
+    final text = await File(sourcePath).readAsString();
+    final shifted = shiftSubtitleContent(text, offsetMs);
+    final dot = sourcePath.lastIndexOf('.');
+    final base = dot > 0 ? sourcePath.substring(0, dot) : sourcePath;
+    final ext = dot > 0 ? sourcePath.substring(dot) : '.srt';
+    final path =
+        '${base}_shift${offsetMs < 0 ? 'm' : 'p'}${offsetMs.abs()}_${DateTime.now().microsecondsSinceEpoch}$ext';
+    await File(path).writeAsString(shifted);
+    return path;
   }
 }
