@@ -93,6 +93,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   final FocusNode _playerSurfaceFocus = FocusNode(debugLabel: 'PlayerSurface');
   late final FocusNode _timelineSliderFocus;
   final FocusNode _channelSearchFocus = FocusNode();
+  final FocusNode _hudBottomFocus = FocusNode(debugLabel: 'HudBottomFirst');
+  final FocusNode _hudJumpFocus = FocusNode(debugLabel: 'HudJumpToLive');
   final TextEditingController _channelSearchCtrl = TextEditingController();
   late final VodHoldScrubController _scrubController;
 
@@ -150,9 +152,6 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
   String? _lastErrorDetail;
   String? _lastLogError;
   String? _playbackExhaustedError;
-  String _cachedAltChannelId = '';
-  int _cachedAltPoolSize = -1;
-  List<LiveChannelAlternative> _cachedAlternatives = const [];
   Duration _exoLiveOffset = Duration.zero;
   Duration _accumulatedWallLiveLag = Duration.zero;
   DateTime? _liveLagFreezeStartedAt;
@@ -254,7 +253,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     return ahead > Duration.zero ? ahead : Duration.zero;
   }
 
+  bool get _deepProtectionActive =>
+      _isExoActive && (_exoController?.bufferProtectionTier ?? 0) >= 3;
+
   bool get _shouldShowJumpToLiveEdge =>
+      !_deepProtectionActive &&
       PlaybackWatchdog.shouldShowJumpToLiveEdge(
         isLive: _currentItem.kind == MediaKind.live && _joinedRelay == null,
         liveOffset: _isExoActive ? _exoLiveOffset : _mpvLiveBufferAhead,
@@ -297,30 +300,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           ? (_exoController?.bufferProtectionActive ?? false)
           : _mpvAdaptiveBuffer.isProtectionActive);
 
-  List<LiveChannelAlternative> get _liveChannelAlternatives {
-    if (_currentItem.kind != MediaKind.live) return const [];
-    final primaryPool = widget.controller.liveStreams;
-    final secondaryPool = widget.controller.secondaryLiveStreams;
-    final playlistPool = widget.livePlaylist ?? const <MediaItem>[];
-    final totalSize =
-        primaryPool.length + secondaryPool.length + playlistPool.length;
-    if (_cachedAltChannelId == _currentItem.id &&
-        _cachedAltPoolSize == totalSize) {
-      return _cachedAlternatives;
-    }
-    final combined = <MediaItem>[
-      ...primaryPool,
-      ...secondaryPool,
-      if (primaryPool.isEmpty) ...playlistPool,
-    ];
-    _cachedAltChannelId = _currentItem.id;
-    _cachedAltPoolSize = totalSize;
-    _cachedAlternatives = PlaybackWatchdog.findChannelQualityAlternatives(
-      _currentItem,
-      combined,
-    );
-    return _cachedAlternatives;
-  }
+  /// Alternatif / yedek kanal geçişi iptal edildi; her zaman boş döner.
+  List<LiveChannelAlternative> get _liveChannelAlternatives => const [];
 
   bool get _shouldUseExoEngine =>
       _isAndroidPlatform &&
@@ -531,12 +512,6 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
         _userAgentOverride = fallbackUa;
         await _openSource(url, isLocal: false, resetWatchdog: false);
       },
-      onFindBackupChannel: () => PlaybackWatchdog.findBestBackupChannel(
-        _currentItem,
-        widget.controller.secondaryLiveStreams,
-      ),
-      onSwitchToBackupChannel: (backup) =>
-          _switchLiveChannel(backup, fromAutoFailover: true),
       onNotifyUser: _showBannerMessage,
       onReconnectAttempted: () {
         if (!mounted) return;
@@ -1693,6 +1668,11 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _autoFailover.onManualChannelChanged();
     if (_shouldUseExoEngine) {
       await _ensureExoEngineCreated(isLive: true);
+      // Yeni kanal: köprüdeki takılma sayacı ve Derin Koruma seviyesini sıfırla.
+      try {
+        await _exoController
+            ?.setBufferProfile(_comfortPrefs.liveBufferProfile.name);
+      } catch (_) {}
     }
     await _startPlayback(streamUrl);
     _loadLiveEpgIfNeeded();
@@ -2440,6 +2420,31 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
 
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
 
+    final hudWasVisible = _controlsVisible;
+    final isSelectKey = key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.gameButtonA;
+
+    // Kumandadaki Menü / Bilgi / Ayarlar tuşları doğrudan oynatıcı ayarlarını açar.
+    if (key == LogicalKeyboardKey.contextMenu ||
+        key == LogicalKeyboardKey.info ||
+        key == LogicalKeyboardKey.settings) {
+      if (!_isModalSheetOpen) unawaited(_openComfortSheet());
+      return KeyEventResult.handled;
+    }
+
+    // HUD kapalıyken OK/Select: HUD açılır ve odak alt çubuktaki ilk butona yerleşir.
+    if (!hudWasVisible &&
+        isSelectKey &&
+        !_channelDrawerOpen &&
+        !_nextEpisodePromptVisible &&
+        !_isModalSheetOpen) {
+      _showControlsTemporarily();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _focusFirstHudButton());
+      return KeyEventResult.handled;
+    }
+
     _showControlsTemporarily();
 
     if (key == LogicalKeyboardKey.space ||
@@ -2460,22 +2465,23 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
       return KeyEventResult.handled;
     }
     if (_currentItem.kind == MediaKind.live) {
-      if (key == LogicalKeyboardKey.keyC ||
-          key == LogicalKeyboardKey.keyL ||
-          key == LogicalKeyboardKey.contextMenu) {
+      if (key == LogicalKeyboardKey.keyC || key == LogicalKeyboardKey.keyL) {
         setState(() => _channelDrawerOpen = !_channelDrawerOpen);
         return KeyEventResult.handled;
       }
       if (!_channelDrawerOpen) {
+        // HUD açıkken ok tuşları yutulmaz (yalnızca butonlar arasında gezinir);
+        // yukarı/aşağı ok ile kanal değiştirme yalnızca HUD kapalıyken çalışır.
+        final arrowsStepChannel = !hudWasVisible;
         if (key == LogicalKeyboardKey.channelUp ||
             key == LogicalKeyboardKey.pageUp ||
-            key == LogicalKeyboardKey.arrowUp) {
+            (arrowsStepChannel && key == LogicalKeyboardKey.arrowUp)) {
           _stepLiveChannel(1);
           return KeyEventResult.handled;
         }
         if (key == LogicalKeyboardKey.channelDown ||
             key == LogicalKeyboardKey.pageDown ||
-            key == LogicalKeyboardKey.arrowDown) {
+            (arrowsStepChannel && key == LogicalKeyboardKey.arrowDown)) {
           _stepLiveChannel(-1);
           return KeyEventResult.handled;
         }
@@ -2538,6 +2544,8 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     _playerSurfaceFocus.dispose();
     _timelineSliderFocus.dispose();
     _channelSearchFocus.dispose();
+    _hudBottomFocus.dispose();
+    _hudJumpFocus.dispose();
     _channelSearchCtrl.dispose();
     final tempSub = widget.initialTempSubtitlePath;
     final ctrl = widget.controller;
@@ -2696,7 +2704,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                _buildActiveVideoSurface(),
+                RepaintBoundary(child: _buildActiveVideoSurface()),
                 ListenableBuilder(
                   listenable: _watchdog,
                   builder: (context, _) {
@@ -2711,24 +2719,6 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                 ),
                 if (_controlsVisible && !_isScreenLocked)
                   _buildOverlayHud(titleText),
-                ListenableBuilder(
-                  listenable: _autoFailover,
-                  builder: (context, _) {
-                    final pending = _autoFailover.pendingAlternative;
-                    if (pending == null ||
-                        !_autoFailover.isCountdownActive ||
-                        _isScreenLocked ||
-                        _playbackExhaustedError != null ||
-                        _currentItem.kind != MediaKind.live) {
-                      return const SizedBox.shrink();
-                    }
-                    return LiveAutoFailoverBanner(
-                      alternative: pending,
-                      remainingSeconds: _autoFailover.countdownRemaining,
-                      onCancel: _autoFailover.cancelByUser,
-                    );
-                  },
-                ),
                 if (_isScreenLocked &&
                     _lockUnlockIconVisible &&
                     _playbackExhaustedError == null)
@@ -2888,34 +2878,6 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                     ),
                   ],
                 ),
-                if (_currentItem.kind == MediaKind.live &&
-                    _liveChannelAlternatives.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  const Text(
-                    'Aynı Kanalın Alternatif / Yedek Kaliteleri:',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: AuraColors.textSecondary,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: _liveChannelAlternatives.take(4).map((alt) {
-                      return ActionChip(
-                        avatar: const Icon(
-                          Icons.layers_rounded,
-                          size: 15,
-                          color: AuraColors.accentCyan,
-                        ),
-                        label: Text('${alt.qualityBadge} • ${alt.item.title}'),
-                        onPressed: () => _switchLiveChannel(alt.item),
-                      );
-                    }).toList(),
-                  ),
-                ],
               ],
             ),
           ),
@@ -2924,10 +2886,52 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
     );
   }
 
+  void _focusFirstHudButton() {
+    if (!mounted || !_controlsVisible) return;
+    final isLive = _currentItem.kind == MediaKind.live;
+    final candidates = isLive
+        ? <FocusNode>[_hudJumpFocus, _hudBottomFocus]
+        : <FocusNode>[_timelineSliderFocus];
+    for (final n in candidates) {
+      if (n.context != null && n.canRequestFocus) {
+        n.requestFocus();
+        return;
+      }
+    }
+    FocusScope.of(context).nextFocus();
+  }
+
+  Widget _wrapHud(Widget child) {
+    final base = Theme.of(context);
+    final iconStyle = (base.iconButtonTheme.style ?? const ButtonStyle()).copyWith(
+      side: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.focused)) {
+          return const BorderSide(color: AuraColors.accentCyan, width: 2.5);
+        }
+        return null;
+      }),
+      backgroundColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.focused)) {
+          return Colors.white.withValues(alpha: 0.18);
+        }
+        return null;
+      }),
+    );
+    return FocusTraversalGroup(
+      policy: ReadingOrderTraversalPolicy(),
+      child: Theme(
+        data: base.copyWith(
+          iconButtonTheme: IconButtonThemeData(style: iconStyle),
+        ),
+        child: RepaintBoundary(child: child),
+      ),
+    );
+  }
+
   Widget _buildOverlayHud(String titleText) {
     final isLive = _currentItem.kind == MediaKind.live;
     final isNarrow = MediaQuery.sizeOf(context).width < 620;
-    return Container(
+    return _wrapHud(Container(
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
@@ -3383,6 +3387,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                                   key: const ValueKey(
                                     'player_jump_to_live_btn',
                                   ),
+                                  focusNode: _hudJumpFocus,
                                   style: FilledButton.styleFrom(
                                     backgroundColor: AuraColors.danger
                                         .withValues(alpha: 0.28),
@@ -3408,6 +3413,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                                   ),
                                 ),
                               OutlinedButton.icon(
+                                focusNode: _hudBottomFocus,
                                 onPressed: () {
                                   setState(
                                     () =>
@@ -3441,11 +3447,6 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
                                     'Format: ${_currentOpenedLiveFormat.shortLabel}',
                                     style: const TextStyle(fontSize: 12.5),
                                   ),
-                                ),
-                              if (_liveChannelAlternatives.isNotEmpty)
-                                ChannelAlternativesMenuButton(
-                                  alternatives: _liveChannelAlternatives,
-                                  onSelectAlternative: _switchLiveChannel,
                                 ),
                             ],
                           ),
@@ -3522,7 +3523,7 @@ class _AuraPlayerScreenState extends State<AuraPlayerScreen> {
           ],
         ),
       ),
-    );
+    ));
   }
 
   Widget _buildLiveChannelDrawer() {

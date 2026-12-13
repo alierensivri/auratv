@@ -736,18 +736,20 @@ https://example.com/trt1.m3u8
       expect(watchdog.triedTsFallback, isTrue);
       expect(reconnectUrls, ['http://panel.example.com/live/u/p/501.m3u8']);
 
-      // Akış ilerlemezse bekçi 3 kademeli denemeyi yapıp sec_2 yedeğine düşmeli
+      // Yedek kanala geçiş bilinçli olarak kapalı: bekçi yalnızca mevcut kanalı yeniden dener.
       final deadline = DateTime.now().add(const Duration(seconds: 3));
-      while (switchedBackup == null && DateTime.now().isBefore(deadline)) {
+      while (reconnectUrls.length < 4 && DateTime.now().isBefore(deadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 30));
       }
+      await Future<void>.delayed(const Duration(milliseconds: 300));
 
+      expect(PlaybackWatchdog.alternativeSwitchEnabled, isFalse);
       expect(reconnectUrls.length, 4); // 1 HLS geçişi + 3 kademeli yeniden bağlanma
-      expect(switchedBackup?.id, 'sec_2');
-      expect(watchdog.usedBackupChannel, isTrue);
+      expect(switchedBackup, isNull);
+      expect(watchdog.usedBackupChannel, isFalse);
       expect(
         notifications.any((m) => m.contains('TRT 1 Açık Yayın')),
-        isTrue,
+        isFalse,
       );
     } finally {
       watchdog.dispose();
@@ -4435,31 +4437,23 @@ http://panel.example.com/movie/u/p/201.mkv
     );
     addTearDown(failover.dispose);
 
-    // 45 sn içinde 3 takılma -> ilk 2 takılmada önermez, 3. takılmada HEVC (106) için geri sayım başlatır
-    expect(
-      failover.recordStallOrError(currentItem: originRaw, alternatives: alts),
-      isFalse,
-    );
-    fakeNow = fakeNow.add(const Duration(seconds: 12));
-    expect(
-      failover.recordStallOrError(currentItem: originRaw, alternatives: alts),
-      isFalse,
-    );
-    fakeNow = fakeNow.add(const Duration(seconds: 15));
-    expect(
-      failover.recordStallOrError(currentItem: originRaw, alternatives: alts),
-      isTrue,
-    );
-    expect(failover.isCountdownActive, isTrue);
-    expect(failover.pendingAlternative?.item.id, '106'); // HEVC
-
-    // Geri sayım tamamlanınca otomatik olarak 106'ya (FHD HEVC) geçmeli ve 100 + 106 5 dk kara listeye girmeli
+    // Alternatif / yedek kanal geçişi bilinçli olarak kapalı: hiçbir takılma geri sayım başlatmaz.
+    expect(PlaybackWatchdog.alternativeSwitchEnabled, isFalse);
+    for (var i = 0; i < 4; i++) {
+      expect(
+        failover.recordStallOrError(currentItem: originRaw, alternatives: alts),
+        isFalse,
+      );
+      fakeNow = fakeNow.add(const Duration(seconds: 12));
+    }
+    expect(failover.isCountdownActive, isFalse);
+    expect(failover.pendingAlternative, isNull);
     await Future<void>.delayed(const Duration(milliseconds: 1150));
-    expect(committedIds, ['106']);
-    expect(failover.isBlacklisted(itemId: '100'), isTrue);
-    expect(failover.isBlacklisted(itemId: '106'), isTrue);
+    expect(committedIds, isEmpty);
+    expect(failover.isBlacklisted(itemId: '100'), isFalse);
+    expect(failover.isBlacklisted(itemId: '106'), isFalse);
 
-    // Şimdi 106 (HEVC) izlenirken HTTP 502 alınırsa ne 100'e ne 106'ya dönmemeli, sıradaki FHD'yi (105) seçmeli!
+    // HTTP 502 gibi anlık hatalarda da başka kanala geçilmemeli.
     final hevcItem = pool.firstWhere((c) => c.id == '106');
     final altsFromHevc =
         PlaybackWatchdog.findChannelQualityAlternatives(hevcItem, pool);
@@ -4470,9 +4464,9 @@ http://panel.example.com/movie/u/p/201.mkv
         alternatives: altsFromHevc,
         immediateHttpError: true,
       ),
-      isTrue,
+      isFalse,
     );
-    expect(failover.pendingAlternative?.item.id, '105'); // FHD
+    expect(failover.pendingAlternative, isNull);
 
     // Kullanıcı [İptal] butonuna basarsa geri sayım durmalı ve aynı kanal oturumunda tekrar önermemeli
     failover.cancelByUser();

@@ -145,7 +145,43 @@ class _HomeShellState extends State<HomeShell> {
       if (widget.controller.isTvMode) {
         unawaited(widget.controller.ensureTvDefaultLanRemoteReceiver());
       }
+      _requestInitialTvSidebarFocus(0);
     });
+  }
+
+  bool _initialSidebarFocusDone = false;
+  bool _suppressSidebarAutoSwitch = false;
+
+  /// TV / D-Pad modunda ilk açılışta (tek seferlik) odak içerik raflarına değil sol
+  /// kenar çubuğundaki "Canlı TV" öğesine verilir; sekme otomatik değiştirilmez.
+  void _requestInitialTvSidebarFocus(int attempt) {
+    if (!mounted || _initialSidebarFocusDone) return;
+    if (!(widget.controller.isTvMode || AuraTvModeScope.isTvModeOf(context))) {
+      return;
+    }
+    const liveTabIndex = 1;
+    final node = _sidebarFocusNodes[liveTabIndex];
+    final anyFocusedInSidebar = _sidebarFocusNodes.any((n) => n.hasPrimaryFocus);
+    if (anyFocusedInSidebar) {
+      _initialSidebarFocusDone = true;
+      return;
+    }
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
+    if (node.context != null && node.canRequestFocus) {
+      _initialSidebarFocusDone = true;
+      _suppressSidebarAutoSwitch = true;
+      node.requestFocus();
+      Future<void>.microtask(() {
+        _suppressSidebarAutoSwitch = false;
+      });
+      return;
+    }
+    if (attempt < 5) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _requestInitialTvSidebarFocus(attempt + 1),
+      );
+    }
   }
 
   Future<void> _handleIncomingLanRemotePlay(LanRemotePlayRequest req) async {
@@ -734,6 +770,10 @@ class _HomeShellState extends State<HomeShell> {
 
   void _handleSidebarTileFocusChange(int index, bool hasFocus) {
     if (!_isTvSidebarAutoSwitchActive(context)) return;
+    if (_suppressSidebarAutoSwitch) {
+      if (hasFocus) _suppressSidebarAutoSwitch = false;
+      return;
+    }
     if (!hasFocus) {
       if (_pendingTvSidebarIndex == index) {
         _tvSidebarDebounceTimer?.cancel();

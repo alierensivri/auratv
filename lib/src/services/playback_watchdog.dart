@@ -558,6 +558,9 @@ class PlaybackWatchdog extends ChangeNotifier {
   bool _triedTsFallback = false;
   bool _triedUaFallback = false;
   bool _usedBackupChannel = false;
+
+  /// Yedek / alternatif kanala otomatik geçiş anahtarı (iptal edildi; her zaman kapalı).
+  static bool alternativeSwitchEnabled = false;
   bool _handlingFailure = false;
   bool _disposed = false;
 
@@ -823,8 +826,8 @@ class PlaybackWatchdog extends ChangeNotifier {
       if (_tryScheduleFastSilentRetry(token)) return;
     }
 
-    // 3) Ana hat tüm sessiz denemelerde başarısızsa yedek M3U (sec_N) kanalına otomatik düş
-    if (_isLive && !_usedBackupChannel) {
+    // 3) Yedek / alternatif kanala geçiş iptal edildi (varsayılan kapalı); yalnızca mevcut kanal yeniden denenir.
+    if (alternativeSwitchEnabled && _isLive && !_usedBackupChannel) {
       final backup = onFindBackupChannel?.call();
       if (backup != null &&
           backup.directStreamUrl != null &&
@@ -2309,7 +2312,10 @@ class LiveAutoFailoverController extends ChangeNotifier {
     required List<LiveChannelAlternative> alternatives,
     bool immediateHttpError = false,
   }) {
-    if (_disposed || _dismissedForCurrentSession || isCountdownActive) {
+    if (!PlaybackWatchdog.alternativeSwitchEnabled ||
+        _disposed ||
+        _dismissedForCurrentSession ||
+        isCountdownActive) {
       return false;
     }
     final now = _now();

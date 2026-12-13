@@ -29,6 +29,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.LivePlaybackSpeedControl
 import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MediaSource
@@ -76,7 +77,38 @@ private class AdaptiveLiveLoadControl(initialTier: Int = 0) : LoadControl {
     @Volatile private var bufferForPlaybackUs: Long = 500_000L
     @Volatile private var bufferForPlaybackAfterRebufferUs: Long = 1_200_000L
     @Volatile private var targetBytes: Int = C.DEFAULT_BUFFER_SEGMENT_SIZE * 256
+    @Volatile private var baseTargetBytes: Int = C.DEFAULT_BUFFER_SEGMENT_SIZE * 256
     @Volatile private var isLoading: Boolean = false
+
+    // Derin Koruma (3. takılmadan itibaren): normal kademelerden bağımsız, üstüne yazan değerler.
+    @Volatile private var deepLevel: Int = 0
+    @Volatile private var deepMinUs: Long = 0L
+    @Volatile private var deepMaxUs: Long = 0L
+    @Volatile private var deepRebufferUs: Long = 0L
+    @Volatile private var deepTargetBytes: Int = 0
+
+    fun applyDeepProtection(
+        level: Int,
+        minMs: Long,
+        maxMs: Long,
+        rebufferMs: Long,
+        targetBytesCap: Int,
+    ) {
+        deepMaxUs = maxMs * 1_000L
+        deepMinUs = minOf(minMs, maxMs) * 1_000L
+        deepRebufferUs = minOf(rebufferMs, minMs) * 1_000L
+        deepTargetBytes = targetBytesCap
+        targetBytes = targetBytesCap
+        allocator.setTargetBufferSize(targetBytesCap)
+        deepLevel = level.coerceAtLeast(1)
+    }
+
+    fun clearDeepProtection() {
+        if (deepLevel == 0) return
+        deepLevel = 0
+        targetBytes = baseTargetBytes
+        allocator.setTargetBufferSize(baseTargetBytes)
+    }
 
     init {
         applyTier(initialTier)
@@ -123,7 +155,8 @@ private class AdaptiveLiveLoadControl(initialTier: Int = 0) : LoadControl {
                 else -> 512 * 1024
             }
         }
-        targetBytes = max(bytes, C.DEFAULT_BUFFER_SEGMENT_SIZE * 128)
+        baseTargetBytes = max(bytes, C.DEFAULT_BUFFER_SEGMENT_SIZE * 128)
+        targetBytes = if (deepLevel > 0) deepTargetBytes else baseTargetBytes
         allocator.setTargetBufferSize(targetBytes)
     }
 
@@ -145,19 +178,21 @@ private class AdaptiveLiveLoadControl(initialTier: Int = 0) : LoadControl {
 
     override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
         val targetSizeReached = allocator.totalBytesAllocated >= targetBytes
-        var currentMinUs = minBufferUs
+        val deep = deepLevel > 0
+        val effMaxUs = if (deep) deepMaxUs else maxBufferUs
+        var currentMinUs = if (deep) deepMinUs else minBufferUs
         val speed = parameters.playbackSpeed
         if (speed > 1f) {
             currentMinUs = minOf(
                 Util.getMediaDurationForPlayoutDuration(currentMinUs, speed),
-                maxBufferUs,
+                effMaxUs,
             )
         }
         currentMinUs = max(currentMinUs, 500_000L)
         val bufferedUs = parameters.bufferedDurationUs
         if (bufferedUs < currentMinUs) {
             isLoading = !targetSizeReached
-        } else if (bufferedUs >= maxBufferUs || targetSizeReached) {
+        } else if (bufferedUs >= effMaxUs || targetSizeReached) {
             isLoading = false
         }
         return isLoading
@@ -168,18 +203,43 @@ private class AdaptiveLiveLoadControl(initialTier: Int = 0) : LoadControl {
             parameters.bufferedDurationUs,
             parameters.playbackSpeed,
         )
+        val deep = deepLevel > 0
         var thresholdUs = if (parameters.rebuffering) {
-            bufferForPlaybackAfterRebufferUs
+            if (deep) deepRebufferUs else bufferForPlaybackAfterRebufferUs
         } else {
             bufferForPlaybackUs
         }
-        if (parameters.targetLiveOffsetUs != C.TIME_UNSET) {
+        if (!deep && parameters.targetLiveOffsetUs != C.TIME_UNSET) {
             thresholdUs = minOf(thresholdUs, parameters.targetLiveOffsetUs / 2)
         }
         return thresholdUs <= 0L ||
             playoutBufferedUs >= thresholdUs ||
             allocator.totalBytesAllocated >= targetBytes
     }
+}
+
+/**
+ * Derin Koruma devreye girdiğinde canlı uca yetişme (catch-up) hızlandırmasını kapatan
+ * [LivePlaybackSpeedControl] sarıcısı: [disabled] iken hız her zaman 1.0x döner.
+ */
+@OptIn(UnstableApi::class)
+private class GatedLiveSpeedControl(
+    private val delegate: LivePlaybackSpeedControl,
+) : LivePlaybackSpeedControl {
+    @Volatile var disabled: Boolean = false
+
+    override fun setLiveConfiguration(liveConfiguration: MediaItem.LiveConfiguration) =
+        delegate.setLiveConfiguration(liveConfiguration)
+
+    override fun setTargetLiveOffsetOverrideUs(liveOffsetUs: Long) =
+        delegate.setTargetLiveOffsetOverrideUs(liveOffsetUs)
+
+    override fun notifyRebuffer() = delegate.notifyRebuffer()
+
+    override fun getAdjustedPlaybackSpeed(liveOffsetUs: Long, bufferedDurationUs: Long): Float =
+        if (disabled) 1.0f else delegate.getAdjustedPlaybackSpeed(liveOffsetUs, bufferedDurationUs)
+
+    override fun getTargetLiveOffsetUs(): Long = delegate.getTargetLiveOffsetUs()
 }
 
 @OptIn(UnstableApi::class)
@@ -195,6 +255,16 @@ class AuraExoPlayerBridge(
         private const val DEFAULT_USER_AGENT = "VLC/3.0.20"
         private const val REBUFFER_WINDOW_MS = 60_000L
         private const val STEP_DOWN_SMOOTH_MS = 180_000L
+
+        // Derin Koruma: 3. takılmada max=30 sn, sonraki her takılmada +10 sn (tavan 90 sn).
+        private const val DEEP_START_STALL = 3
+        private const val DEEP_BASE_MAX_MS = 30_000L
+        private const val DEEP_STEP_MAX_MS = 10_000L
+        private const val DEEP_CAP_MAX_MS = 90_000L
+        private const val DEEP_BASE_REBUFFER_MS = 3_000L
+        private const val DEEP_STEP_REBUFFER_MS = 1_000L
+        private const val DEEP_CAP_REBUFFER_MS = 8_000L
+        private const val DEEP_TARGET_BYTES = 80 * 1024 * 1024
     }
 
     private val methodChannel = MethodChannel(messenger, METHOD_CHANNEL)
@@ -204,6 +274,10 @@ class AuraExoPlayerBridge(
     private var eventSink: EventChannel.EventSink? = null
     private var exoPlayer: ExoPlayer? = null
     private var liveLoadControl: AdaptiveLiveLoadControl? = null
+    private var liveSpeedGate: GatedLiveSpeedControl? = null
+    private var liveStallCount: Int = 0
+    private var deepProtectionLevel: Int = 0
+    private var currentChannelKey: String = ""
     private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var boundSurface: Surface? = null
 
@@ -251,7 +325,9 @@ class AuraExoPlayerBridge(
 
     private val stepDownTierRunnable = object : Runnable {
         override fun run() {
-            if (!currentIsLive || currentBufferProfile != "adaptive" || adaptiveTier <= 0) {
+            if (!currentIsLive || currentBufferProfile != "adaptive" || adaptiveTier <= 0 ||
+                deepProtectionLevel > 0
+            ) {
                 return
             }
             val player = exoPlayer ?: return
@@ -422,7 +498,7 @@ class AuraExoPlayerBridge(
                     val isLive = call.argument<Boolean>("isLive") ?: true
                     val rawProfile = call.argument<String>("bufferProfile")
                     if (!rawProfile.isNullOrBlank()) {
-                        applyBufferProfileInternal(rawProfile)
+                        applyBufferProfileInternal(rawProfile, resetDeep = false)
                     }
                     val startPosNumber = call.argument<Number>("startPositionMs")
                     val startPosMs = startPosNumber?.toLong() ?: 0L
@@ -465,7 +541,7 @@ class AuraExoPlayerBridge(
                 }
                 "jumpToLiveEdge" -> {
                     exoPlayer?.let { player ->
-                        player.seekToDefaultPosition()
+                        if (deepProtectionLevel == 0) player.seekToDefaultPosition()
                         player.playWhenReady = true
                         player.play()
                         emitStateEvent(player)
@@ -521,8 +597,9 @@ class AuraExoPlayerBridge(
         }
     }
 
-    private fun applyBufferProfileInternal(profile: String) {
+    private fun applyBufferProfileInternal(profile: String, resetDeep: Boolean = true) {
         currentBufferProfile = profile
+        if (resetDeep) resetDeepProtection()
         mainHandler.removeCallbacks(stepDownTierRunnable)
         recentRebufferTimestampsMs.clear()
         adaptiveTier = initialTierForProfile(profile)
@@ -530,7 +607,50 @@ class AuraExoPlayerBridge(
         emitBufferProtectionEvent()
     }
 
+    private fun resetDeepProtection() {
+        liveStallCount = 0
+        deepProtectionLevel = 0
+        liveLoadControl?.clearDeepProtection()
+        liveSpeedGate?.disabled = false
+    }
+
+    private fun channelKeyOf(url: String): String {
+        val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return url
+        val host = parsed.host ?: return url.substringBefore('?')
+        val port = if (parsed.port > 0) ":${parsed.port}" else ""
+        val path = (parsed.path ?: "")
+            .replace(Regex("\\.(ts|m3u8)$", RegexOption.IGNORE_CASE), "")
+        return "$host$port$path"
+    }
+
+    private fun enterOrRaiseDeepProtection() {
+        val level = (liveStallCount - DEEP_START_STALL + 1).coerceAtLeast(1)
+        val maxMs = (DEEP_BASE_MAX_MS + (level - 1) * DEEP_STEP_MAX_MS)
+            .coerceAtMost(DEEP_CAP_MAX_MS)
+        val minMs = (maxMs / 2).coerceIn(15_000L, 30_000L).coerceAtMost(maxMs)
+        val rebufferMs = (DEEP_BASE_REBUFFER_MS + (level - 1) * DEEP_STEP_REBUFFER_MS)
+            .coerceAtMost(DEEP_CAP_REBUFFER_MS)
+            .coerceAtMost(minMs)
+        deepProtectionLevel = level
+        mainHandler.removeCallbacks(stepDownTierRunnable)
+        liveLoadControl?.applyDeepProtection(
+            level = level,
+            minMs = minMs,
+            maxMs = maxMs,
+            rebufferMs = rebufferMs,
+            targetBytesCap = DEEP_TARGET_BYTES,
+        )
+        // Canlı uca yetişme hızlandırmasını kapat; biriken tampon boşaltılmasın.
+        liveSpeedGate?.disabled = true
+        emitBufferProtectionEvent()
+    }
+
     private fun recordLiveRebufferStall() {
+        liveStallCount++
+        if (liveStallCount >= DEEP_START_STALL) {
+            enterOrRaiseDeepProtection()
+            return
+        }
         if (currentBufferProfile != "adaptive") return
         val now = SystemClock.elapsedRealtime()
         while (recentRebufferTimestampsMs.isNotEmpty() &&
@@ -554,14 +674,15 @@ class AuraExoPlayerBridge(
     }
 
     private fun emitBufferProtectionEvent() {
-        val isProtectionActive = currentIsLive &&
+        val isDeep = currentIsLive && deepProtectionLevel > 0
+        val isProtectionActive = isDeep || (currentIsLive &&
             currentBufferProfile == "adaptive" &&
-            adaptiveTier > 0
+            adaptiveTier > 0)
         sendEvent(
             mapOf(
                 "type" to "bufferProtection",
                 "active" to isProtectionActive,
-                "tier" to adaptiveTier,
+                "tier" to (if (isDeep) 3 else adaptiveTier),
             )
         )
     }
@@ -575,6 +696,7 @@ class AuraExoPlayerBridge(
         hasRenderedFirstFrame = false
         wasBuffering = false
         recentRebufferTimestampsMs.clear()
+        resetDeepProtection()
 
         val producer = textureRegistry.createSurfaceProducer()
         surfaceProducer = producer
@@ -626,14 +748,17 @@ class AuraExoPlayerBridge(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        val liveSpeedControl = DefaultLivePlaybackSpeedControl.Builder()
-            .setFallbackMinPlaybackSpeed(0.97f)
-            .setFallbackMaxPlaybackSpeed(1.05f)
-            .setMinUpdateIntervalMs(1_000L)
-            .setProportionalControlFactor(0.1f)
-            .setMaxLiveOffsetErrorMsForUnitSpeed(500L)
-            .setTargetLiveOffsetIncrementOnRebufferMs(500L)
-            .build()
+        val liveSpeedControl = GatedLiveSpeedControl(
+            DefaultLivePlaybackSpeedControl.Builder()
+                .setFallbackMinPlaybackSpeed(0.97f)
+                .setFallbackMaxPlaybackSpeed(1.05f)
+                .setMinUpdateIntervalMs(1_000L)
+                .setProportionalControlFactor(0.1f)
+                .setMaxLiveOffsetErrorMsForUnitSpeed(500L)
+                .setTargetLiveOffsetIncrementOnRebufferMs(500L)
+                .build()
+        )
+        liveSpeedGate = liveSpeedControl
 
         val player = ExoPlayer.Builder(appContext, renderersFactory)
             .setLoadControl(loadControl)
@@ -681,6 +806,13 @@ class AuraExoPlayerBridge(
         }
 
         currentUrl = url
+        // Başka bir kanala geçildiyse takılma sayacı ve Derin Koruma tamamen sıfırlanır;
+        // aynı kanalın yumuşak yeniden denemelerinde (ör. .ts ↔ .m3u8) korunur.
+        val newChannelKey = channelKeyOf(url)
+        if (!isLive || newChannelKey != currentChannelKey) {
+            resetDeepProtection()
+        }
+        currentChannelKey = newChannelKey
         currentHeaders = headers
         currentIsLive = isLive
         externalSubUri = subtitleUri
@@ -823,8 +955,8 @@ class AuraExoPlayerBridge(
         val builder = OkHttpClient.Builder()
             .dns(ipv4FirstDns)
             .connectionPool(ConnectionPool(6, 90, TimeUnit.SECONDS))
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
